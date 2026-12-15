@@ -1,6 +1,8 @@
 """Offline tests for the fork's Actions queue."""
 
+import subprocess
 import unittest
+from typing import ClassVar
 from unittest.mock import call, patch
 
 import queue_prs as queue
@@ -66,6 +68,28 @@ class Selection(unittest.TestCase):
             self.assertFalse(queue.checked(18, "a" * 40))
 
     @patch.object(queue, "checked", return_value=True)
+    @patch.object(queue, "merge_base", return_value="b" * 40)
+    @patch.object(queue.subprocess, "run")
+    def test_only_prior_skip_only_reports_are_rechecked(self, run, merge_base, checked):
+        head = "a" * 40
+        old = f"/commit/{head})\n| 0 new failures · 0 missing IDs · 2 new skips |\n| 9 of 9 passed |"
+        saved = {"17": {"head": head, "verdict": "Review needed", "run": 123}}
+        for body, expected in [
+            (old, 1),
+            (old.replace("new skips", "blocking skips"), 0),
+            (old.replace("new skips", "unverified"), 0),
+            (old.replace("9 of 9", "8 of 9"), 0),
+            (old.replace(head, "b" * 40), 0),
+            (old + "\n| 1 missing IDs |", 0),
+            (old + "\n| 18 new failures |", 0),
+        ]:
+            run.return_value = subprocess.CompletedProcess([], 0, body)
+            self.assertEqual(len(queue.plan([pull()], reports=saved)[0]), expected)
+        merge_base.assert_called_once()
+        run.return_value = subprocess.CompletedProcess([], 1, "")
+        self.assertEqual(queue.plan([pull()], reports=saved)[0], [])
+
+    @patch.object(queue, "checked", return_value=True)
     @patch.object(queue, "merge_base")
     def test_existing_checks_recover_pending_missing_or_stale_panels_only(self, merge_base, _):
         recover: list[dict] = []
@@ -79,7 +103,7 @@ class Selection(unittest.TestCase):
 
 
 class Publishing(unittest.TestCase):
-    row = {"number": 17, "head": "a" * 40, "base": "b" * 40}
+    row: ClassVar[dict] = {"number": 17, "head": "a" * 40, "base": "b" * 40}
 
     @patch.object(queue, "append")
     @patch.object(queue, "api")
@@ -87,7 +111,7 @@ class Publishing(unittest.TestCase):
         for result in ("success", "failure"):
             jobs = [{"name": "PR 17 / Linux", "conclusion": "success"},
                     {"name": "PR 17 / Windows", "conclusion": result}]
-            queue.publish([self.row], jobs, "run")
+            queue.publish([self.row], jobs, "run", {"17": "passed"})
             path, body = api.call_args.args
             self.assertEqual(path, f"repos/{queue.FORK}/statuses/{self.row['head']}")
             self.assertEqual(body["state"], result)
@@ -96,5 +120,29 @@ class Publishing(unittest.TestCase):
     @patch.object(queue, "api")
     def test_interrupted_run_never_marked_complete(self, api, _):
         with self.assertRaises(RuntimeError):
-            queue.publish([self.row], [{"name": "PR 17 / Linux", "conclusion": "success"}], "run")
+            queue.publish([self.row], [{"name": "PR 17 / Linux", "conclusion": "success"}], "run",
+                          {"17": "passed"})
         api.assert_not_called()
+
+    @patch.object(queue, "append")
+    @patch.object(queue, "api")
+    def test_missing_duplicate_or_superseded_results_never_publish_success(self, api, _):
+        jobs = [{"name": "PR 17 / " + platform, "conclusion": "success"} for platform in queue.PLATFORMS]
+        for decisions in ({}, {"17": "unknown"}, {"18": "passed"}):
+            with self.assertRaisesRegex(RuntimeError, "17"):
+                queue.publish([self.row], jobs, "run", decisions)
+        with self.assertRaisesRegex(RuntimeError, "17"):
+            queue.publish([self.row], jobs + jobs[:1], "run", {"17": "passed"})
+        queue.publish([self.row], jobs, "run", {"17": "superseded"})
+        api.assert_not_called()
+
+    @patch.object(queue, "append")
+    @patch.object(queue, "api")
+    def test_unverified_skips_fail_the_run_without_affecting_other_prs(self, api, summary):
+        rows = [self.row, dict(self.row, number=18, head="c" * 40)]
+        jobs = [{"name": f"PR {n} / {platform}", "conclusion": "success"}
+                for n in (17, 18) for platform in queue.PLATFORMS]
+        with self.assertRaisesRegex(RuntimeError, r"review for PRs \[17\]"):
+            queue.publish(rows, jobs, "run", {"17": "review", "18": "passed"})
+        self.assertEqual([item.args[1]["state"] for item in api.call_args_list], ["failure", "success"])
+        self.assertIn("Review needed", summary.call_args.args[1])

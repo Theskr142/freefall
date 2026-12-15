@@ -8,6 +8,10 @@ on:
       rows:
         required: true
         type: string
+    outputs:
+      decisions:
+        description: Verified per-PR results for the fork status publisher
+        value: ${{ jobs.report.outputs.decisions }}
   workflow_dispatch:
 
 permissions:
@@ -20,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency: fork-reports
+    outputs:
+      decisions: ${{ steps.refresh.outputs.decisions }}
     permissions:
       actions: read
       contents: write
@@ -32,6 +38,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/fork_checks
       - name: Refresh the dedicated fork report branch
+        id: refresh
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ inputs.source || 'sync' }}

@@ -1,16 +1,17 @@
 """Refresh commit-specific PR panels in one fast-forward on the fork."""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 import html
 import json
 import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from typing import NamedTuple
 
-from queue_prs import FORK, UPSTREAM, api, context, ours, pages, sha
+from queue_prs import FORK, UPSTREAM, api, append, context, ours, pages, sha
 
 REPO = f"repos/{FORK}"
 WEB = f"https://github.com/{FORK}"
@@ -42,9 +43,9 @@ def previous_run(number, head):
 def job_logs(job_id):
     # Parse only fixed identifiers and numeric fields. Never render raw job text.
     cmd = ["gh", "api", f"{REPO}/actions/jobs/{int(job_id)}/logs"]
-    result = subprocess.run(cmd, capture_output=True)
+    result = subprocess.run(cmd, capture_output=True, check=False)
     if result.returncode and b"--allow-escape-sequences" in result.stderr:
-        result = subprocess.run([*cmd, "--allow-escape-sequences"], capture_output=True)
+        result = subprocess.run([*cmd, "--allow-escape-sequences"], capture_output=True, check=False)
     result.check_returncode()
     return result.stdout.decode("utf-8", errors="replace")
 
@@ -56,12 +57,42 @@ def one(pattern, data):
     return matches[0]
 
 
-def comparison(data):
+class Evidence(NamedTuple):
+    passed: set[str]
+    conditional: set[str]
+
+
+def paired_evidence(data, platform, added, conditional):
+    """Read only typed, counted hashes from the two jobs for this revision."""
+    operating_system = one(r"## Tests on (\w+)", data)
+    if operating_system != {"Windows": "win32", "Linux": "linux"}[platform]:
+        raise ValueError("Unexpected runner platform")
+    entries = re.findall(
+        r"(?m)^(?:[0-9T:.\-]+Z )?FFPAIR1 (passed|conditional) ([0-9a-f]{64})\r?$", data
+    )
+    passed = {key for state, key in entries if state == "passed"}
+    pending = {key for state, key in entries if state == "conditional"}
+    if (len(entries) != data.count("FFPAIR1 ") or len(entries) != added + conditional
+            or len(passed) != added or len(pending) != conditional or passed & pending):
+        raise ValueError("Incomplete or ambiguous test identities")
+    return Evidence(passed, pending)
+
+
+def comparison(data, platform):
     before = one(r"\| Base \| (\d+) \| (\d+) \| (\d+) \|", data)
     after = one(r"\| Candidate \| (\d+) \| (\d+) \| (\d+) \|", data)
     new, shared, fixed, added = one(
         r"New failures: (\d+)\*\* . (\d+) failing on both . (\d+) now passing . Added passes: (\d+)", data)
-    missing, skips, excluded = one(r"(\d+) missing IDs . (\d+) new skips . (\d+) desktop exclusions", data)
+    missing, skips, conditional, excluded = one(
+        r"(\d+) missing IDs . (\d+) (?:new skips|blocking skips . (\d+) conditional additions) . "
+        r"(\d+) desktop exclusions", data)
+    evidence = None
+    if conditional != "":
+        if int(added) > int(after[0]) or int(skips) + int(conditional) > int(after[2]):
+            raise ValueError("Inconsistent test counts")
+        evidence = paired_evidence(data, platform, int(added), int(conditional))
+    elif "FFPAIR1 " in data:
+        raise ValueError("Unexpected pairing data in a legacy report")
     if int(after[1]) != int(new) + int(shared):
         raise ValueError("Inconsistent failure counts")
     delta = int(after[0]) - int(before[0])
@@ -69,14 +100,16 @@ def comparison(data):
     short += f"{shared} existing failures" if int(shared) else "0 failed"
     if int(new):
         short = f"{after[0]} passed · {new} new failures · {shared} existing"
-    details = (f"{before[0]} passed on the base. {added} new tests passed. "
+    added_label = "new test" if added == "1" else "new tests"
+    details = (f"{before[0]} passed on the base. {added} {added_label} passed. "
                f"{after[2]} skipped or expected failures. {excluded} desktop checks excluded.")
     if int(fixed):
         details += f" {fixed} previously failing tests passed."
     if int(missing) or int(skips):
-        short = f"{new} new failures · {missing} missing IDs · {skips} new skips"
+        label = "blocking skips" if evidence is not None else "new skips"
+        short = f"{new} new failures · {missing} missing IDs · {skips} {label}"
         details += f" {after[0]} passed. {shared} failures were already present. Check for renamed or platform-specific tests."
-    return short, details, any(map(int, (new, missing, skips)))
+    return short, details, any(map(int, (new, missing, skips))), evidence
 
 
 @lru_cache(maxsize=128)
@@ -88,9 +121,10 @@ def jobs_for(run_id):
     return list(pages(f"{REPO}/actions/runs/{run_id}/jobs?filter=latest", "jobs"))
 
 
-def collect(number, run_id, head, expected_base=None):
+def collect(number, run_id, head, expected_base=None, *, require_paired=False):
     jobs = jobs_for(run_id)
     rows, base, verdict = [], None, PASSED
+    proofs = {}
     for platform in PLATFORMS:
         selected = [j for j in jobs if j["name"] == f"PR {number} / {platform}"]
         if len(selected) != 1:
@@ -108,10 +142,36 @@ def collect(number, run_id, head, expected_base=None):
         if (base and target != base) or (expected_base and target != expected_base):
             raise ValueError("Mixed baselines")
         base = target
-        short, details, alert = comparison(data)
+        short, details, alert, proof = comparison(data, platform)
+        if proof is not None:
+            proofs[platform] = proof
         if alert:
             verdict = REVIEW
         rows.append((platform, short, details, link))
+    # Historical runs keep their original verdict. New runs must supply both
+    # platforms, even when neither has a conditional addition.
+    if require_paired or proofs:
+        if set(proofs) != set(PLATFORMS):
+            raise ValueError("Missing paired comparison")
+        for i, (platform, short, details, url) in enumerate(rows):
+            other = "Windows" if platform == "Linux" else "Linux"
+            pending = proofs[platform].conditional
+            if not pending:
+                continue
+            unverified = pending - proofs[other].passed
+            if unverified:
+                verdict = REVIEW
+                label = f"{len(unverified)} unverified"
+                missing = "conditional skip lacks" if len(unverified) == 1 else "conditional skips lack"
+                details += f" {len(unverified)} {missing} a matching pass on {other}."
+            else:
+                label = f"{len(pending)} OS-specific"
+                cases = "case" if len(pending) == 1 else "cases"
+                details += f" {len(pending)} new {cases} skipped here and passed on {other}."
+            # Keep the fixed-width panel readable when a row already lists blockers.
+            if len(short) + len(label) <= 57:
+                short += f" · {label}"
+            rows[i] = (platform, short, details, url)
     # Safety and both advisory steps run in the Linux job.
     safety = re.findall(r"\| [^|\r\n]+ \| (passed|failed|missing|skipped) \|", data)
     if len(safety) != 9:
@@ -215,6 +275,7 @@ def refresh(source, selected):
     previous, tree, manifest = snapshot()
     heads = open_heads()
     batch = {int(row["number"]): row for row in selected}
+    final = source.isdecimal()
     targets = sorted(heads if source == "sync" else heads.keys() & batch.keys())
 
     def result(number):
@@ -230,7 +291,10 @@ def refresh(source, selected):
         if not run:
             return number, None, (PENDING, None, []), False
         try:
-            evidence = collect(number, run, head, expected_base)
+            if final:
+                evidence = collect(number, run, head, expected_base, require_paired=True)
+            else:
+                evidence = collect(number, run, head, expected_base)
             return number, run, evidence, False
         except (ValueError, subprocess.CalledProcessError, KeyError, IndexError, TypeError):
             # An incomplete job is never green. Don't discard other PRs' valid results.
@@ -239,9 +303,13 @@ def refresh(source, selected):
 
     files = {}
     errors = []
+    decisions = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(result, targets))
     latest = open_heads()
+    if final:
+        # Closed PRs and moved heads must never inherit another revision's result.
+        decisions = {str(n): "superseded" for n in batch if latest.get(n) != batch[n]["head"]}
     for number, run, evidence, error in results:
         if number not in latest:
             continue
@@ -251,6 +319,11 @@ def refresh(source, selected):
         if error:
             errors.append(number)
         verdict, base, rows = evidence
+        if final and head == batch[number]["head"]:
+            if verdict == PASSED and base == batch[number]["base"] and run == int(source):
+                decisions[str(number)] = "passed"
+            elif verdict == REVIEW:
+                decisions[str(number)] = "review"
         manifest[str(number)] = {"head": head, "base": base, "verdict": verdict, "run": run}
         for filename, body in render(number, head, verdict, base, rows, run).items():
             files[f"{number}/{filename}"] = body
@@ -259,11 +332,15 @@ def refresh(source, selected):
         files["README.md"] = index(latest, manifest)
         publish(files, previous, tree)
     print(f"Refreshed {len(results)} fork reports")
-    if errors:
+    if errors and not final:
         raise RuntimeError(f"Review missing evidence on PRs {errors}")
+    return decisions
 
 
 if __name__ == "__main__":
     if os.environ["GITHUB_REPOSITORY"] != FORK or os.environ["GITHUB_REF"] != "refs/heads/main":
         raise SystemExit("Fork main only")
-    refresh(sys.argv[1], json.loads(os.environ.get("ROWS") or "[]"))
+    verified = refresh(sys.argv[1], json.loads(os.environ.get("ROWS") or "[]"))
+    if sys.argv[1].isdecimal():
+        # The status job receives only fixed decisions keyed by numeric PR IDs.
+        append("GITHUB_OUTPUT", "decisions=" + json.dumps(verified, separators=(",", ":")))

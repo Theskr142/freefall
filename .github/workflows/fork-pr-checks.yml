@@ -78,7 +78,7 @@ jobs:
       - name: Load the pinned comparison tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c4ac05dbc229b39994d78ddf8fa806ef92e9ed10
+          ref: 723eb97daa7327a2696abe6d77bcb338a076c82f
           path: pilot
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -126,7 +126,7 @@ jobs:
         run: python pilot/scripts/quality_pilot/pilot.py safety base candidate
       - name: Regression comparison
         if: "!cancelled() && steps.ready.outcome == 'success'"
-        run: python pilot/scripts/quality_pilot/pilot.py tests base candidate
+        run: python pilot/scripts/quality_pilot/pilot.py tests base candidate --paired
 
   reports:
     needs: [discover, check, pending_reports]
@@ -143,7 +143,7 @@ jobs:
 
   publish:
     name: Record results on the fork
-    needs: [discover, check]
+    needs: [discover, check, reports]
     if: "!cancelled() && needs.discover.result == 'success' && needs.discover.outputs.rows != '[]'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -155,8 +155,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Record each revision using GitHub job results
+      - name: Record each revision using job results and the verified platform comparison
         env:
           GH_TOKEN: ${{ github.token }}
           ROWS: ${{ needs.discover.outputs.rows }}
+          DECISIONS: ${{ needs.reports.outputs.decisions }}
         run: python .github/fork_checks/queue_prs.py publish

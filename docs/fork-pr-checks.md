@@ -16,7 +16,7 @@ commit, so intermediate pushes and PRs closed between scans may be missed.
 
 Each run pins the candidate SHA and its merge base with the PR target. This
 compares the branch's changes in isolation, not the hypothetical merge result.
-The [pilot](https://github.com/Theskr142/freefall/blob/c4ac05dbc229b39994d78ddf8fa806ef92e9ed10/docs/quality-pilot.md)
+The [pilot](https://github.com/Theskr142/freefall/blob/723eb97daa7327a2696abe6d77bcb338a076c82f/docs/quality-pilot.md)
 runs the Python regression comparison on both platforms. The Linux job also runs
 the nine safety cases and advisory Ruff and mypy comparisons. A changed dependency
 set stops the comparison. Desktop-specific exclusions, new skips and missing IDs
@@ -24,17 +24,33 @@ are shown in the job summaries. A green comparison can include failures shared
 with the baseline. A red job can indicate a setup error. This does not exercise
 Rust, Swift, macOS or physical hardware.
 
+For a newly added test that skips during setup under an active boolean
+`pytest.mark.skipif`, the fork checks whether the same new case passed on the
+other OS. It matches the full pytest ID, including parameters, using SHA-256
+digests from both jobs for the same PR, base and head. A Windows-only test
+that passes on Windows can therefore skip on Linux. Open the report to see
+which platform verified the case.
+
+Two successful jobs still need a verified comparison. An unmatched conditional
+skip, a test skipped on both platforms, an unconditional new skip, a new
+expected failure or a previously running test that starts skipping requires
+review. New failures, missing test IDs and the nine safety checks keep their
+existing rules. Standalone pilot runs keep treating all new skips as failures.
+
 ## Operating the queue
 
 - Use **Run workflow** on the fork's main branch. Leave the field blank to
   check all outstanding revisions, or enter an open upstream PR number to force
   a fresh comparison after a failure or an update to the checks.
 - Already tested heads, including failures, are skipped until the next push or
-  an explicit recheck. Interrupted comparisons without a final status are
+  an explicit recheck. The first scan after the paired comparison upgrade
+  rechecks older skip-only alerts once using fresh jobs. It leaves the
+  original runs intact. Interrupted comparisons without a final status are
   eligible again. Up to 80 PRs are selected per scan with at most 10 simultaneous
   test jobs. One scan runs at a time.
-- Only the final job can publish commit statuses, only in this fork. It reads
-  GitHub job conclusions and never executes candidate code. Candidate jobs have
+- Only the final job can publish commit statuses, only in this fork. It requires
+  both GitHub job conclusions and the verified report for each PR. It never
+  executes candidate code. Candidate jobs have
   read-only contents access and no saved checkout credentials. No comments,
   PR branch edits, labels or upstream settings changes are made.
 - To pause or resume, disable or enable **My Freefall PR checks** in the

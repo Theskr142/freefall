@@ -59,17 +59,36 @@ def checked(number, head):
                for item in statuses)
 
 
+def needs_platform_recheck(number, head, saved):
+    """Rerun legacy skip-only alerts once. Never reinterpret a prior job as passing."""
+    if saved.get("head") != head or saved.get("verdict") != "Review needed" or not saved.get("run"):
+        return False
+    # Discovery already fetches all branches. New reports say "blocking skips"
+    # or "unverified", so this can only select the old comparison format.
+    report = subprocess.run(
+        ["git", "show", f"refs/remotes/origin/pr-results:{number}/README.md"],
+        capture_output=True, encoding="utf-8", check=False,
+    )
+    if report.returncode or f"/commit/{head})" not in report.stdout:
+        return False
+    return (
+        "9 of 9 passed" in report.stdout
+        and re.search(r"\| 0 new failures · 0 missing IDs · [1-9]\d* new skips \|", report.stdout) is not None
+        and not re.search(r"\b[1-9]\d* (?:new failures|missing IDs)\b", report.stdout)
+    )
+
+
 def merge_base(pr):
     # Only run a head that is still the tip of the named branch on our fork.
     ref = "refs/remotes/origin/" + pr["head"]["ref"]
     head = sha(pr["head"]["sha"])
     target = sha(pr["base"]["sha"])
-    if subprocess.run(["git", "check-ref-format", ref]).returncode:
+    if subprocess.run(["git", "check-ref-format", ref], check=False).returncode:
         raise ValueError("Invalid branch")
-    current = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True)
+    current = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True, check=False)
     if current.returncode or current.stdout.strip() != head:
         return None  # Branch moved since checkout. Pick it up on the next scan.
-    if subprocess.run(["git", "cat-file", "-e", target]).returncode:
+    if subprocess.run(["git", "cat-file", "-e", target], check=False).returncode:
         subprocess.run(["git", "fetch", "--no-tags", f"https://github.com/{UPSTREAM}.git", target], check=True)
     return sha(subprocess.check_output(["git", "merge-base", target, head], text=True).strip())
 
@@ -83,11 +102,11 @@ def plan(pulls, requested=None, *, recover=None, reports=None):
             continue
         seen.add(number)
         head = sha(pr["head"]["sha"])
-        if not requested and checked(number, head):
+        saved = (reports or {}).get(str(number), {})
+        if not requested and checked(number, head) and not needs_platform_recheck(number, head, saved):
             # A previous comparison may have finished without a report, e.g.
             # during a rollout. Repair it from the existing jobs, without
             # spending two more runners or publishing a second commit status.
-            saved = (reports or {}).get(str(number), {})
             if recover is not None and (saved.get("head") != head or not saved.get("run")):
                 recover.append({"number": number, "head": head, "restore": True})
             continue
@@ -133,32 +152,44 @@ def discover():
     print(f"Scanned {scanned} matching PRs. Selected {len(rows)}. Recovering {len(recover)} reports.")
 
 
-def publish(rows, jobs, run):
-    # Only this trusted job can write statuses. Read conclusions from Actions,
-    # never from a file or job output supplied by the code under test.
-    outcomes = {job["name"]: job["conclusion"] for job in jobs}
-    lines = ["## PR results", "", "| PR | Base | Head | Linux | Windows |", "|---|---|---|---|---|"]
+def publish(rows, jobs, run, decisions):
+    # A trusted comparison can veto success. It cannot override a failed job.
+    outcomes = {}
+    for job in jobs:
+        name = job["name"]
+        outcomes[name] = job["conclusion"] if name not in outcomes else None
+    lines = ["## PR results", "", "| PR | Base | Head | Linux | Windows | Comparison |", "|---|---|---|---|---|---|"]
     incomplete = []
+    review = []
     for row in rows:
         number = int(row["number"])
         head, base = sha(row["head"]), sha(row["base"])
+        decision = decisions.get(str(number))
+        if decision == "superseded":
+            lines.append(f"| {link(row)} | {base[:8]} | {head[:8]} | — | — | Superseded |")
+            continue
         results = [outcomes.get(f"PR {number} / {platform}") for platform in PLATFORMS]
-        if not all(state in ("success", "failure") for state in results):
+        if decision not in ("passed", "review") or not all(state in ("success", "failure") for state in results):
             incomplete.append(number)
             continue  # Don't mark unfinished work as checked.
-        ok = all(state == "success" for state in results)
+        jobs_passed = all(state == "success" for state in results)
+        ok = jobs_passed and decision == "passed"
+        if jobs_passed and not ok:
+            review.append(number)
         api(f"repos/{FORK}/statuses/{head}", {
             "state": "success" if ok else "failure",
             "context": context(number),
-            "description": "Regression and safety checks passed. Lint and types advisory." if ok
-                           else "Review failed fork checks in the run summary.",
+            "description": "Regression, platform and safety checks passed. Lint and types advisory." if ok
+                           else "Review the fork's test and platform comparisons in the run summary.",
             "target_url": run,
         })
         lines.append(f"| {link(row)} | {base[:8]} | [{head[:8]}](https://github.com/{FORK}/commit/{head}) "
-                     f"| {results[0]} | {results[1]} |")
+                     f"| {results[0]} | {results[1]} | {'Passed' if ok else 'Review needed'} |")
     append("GITHUB_STEP_SUMMARY", "\n".join(lines))
     if incomplete:
-        raise RuntimeError(f"Missing or interrupted jobs for PRs {incomplete}. The next scan will retry.")
+        raise RuntimeError(f"Missing jobs or comparison evidence for PRs {incomplete}. The next scan will retry.")
+    if review:
+        raise RuntimeError(f"Cross-platform comparison requires review for PRs {review}.")
 
 
 def main():
@@ -169,7 +200,8 @@ def main():
     elif sys.argv[1:] == ["publish"]:
         run_id = int(os.environ["GITHUB_RUN_ID"])
         jobs = pages(f"repos/{FORK}/actions/runs/{run_id}/jobs?filter=latest", "jobs")
-        publish(json.loads(os.environ["ROWS"]), jobs, f"https://github.com/{FORK}/actions/runs/{run_id}")
+        decisions = json.loads(os.environ.get("DECISIONS") or "{}")
+        publish(json.loads(os.environ["ROWS"]), jobs, f"https://github.com/{FORK}/actions/runs/{run_id}", decisions)
     else:
         raise SystemExit("Expected discover or publish")
 
