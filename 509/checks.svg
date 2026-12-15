@@ -1,8 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="680" height="76" viewBox="0 0 680 76" role="img">
-<title>PR 509   /   Commit 09bb1a7e · Awaiting checks</title>
-<rect width="680" height="76" rx="10" fill="#f3f6f9"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="246" viewBox="0 0 680 246" role="img">
+<title>PR 509   /   Commit 09bb1a7e   /   Base 38935eb4 · No new test failures</title>
+<rect width="680" height="246" rx="10" fill="#f3f6f9"/>
 <g font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f3145">
-<circle cx="21" cy="24" r="5" fill="#835604"/>
-<text x="36" y="30" font-size="18" font-weight="bold" fill="#835604">Awaiting checks</text>
-<text x="18" y="55" fill="#46596e" font-size="14">PR 509   /   Commit 09bb1a7e</text>
+<circle cx="21" cy="24" r="5" fill="#146c48"/>
+<text x="36" y="30" font-size="18" font-weight="bold" fill="#146c48">No new test failures</text>
+<text x="18" y="55" fill="#46596e" font-size="14">PR 509   /   Commit 09bb1a7e   /   Base 38935eb4</text>
+<path d="M18 68h644" stroke="#d4dde7"/>
+<text x="18" y="91" font-weight="bold">Windows</text>
+<text x="218" y="91">1691 passed (+7) · 42 existing failures</text>
+<path d="M18 102h644" stroke="#d4dde7"/>
+<text x="18" y="125" font-weight="bold">Linux</text>
+<text x="218" y="125">1789 passed (+7) · 1 existing failures</text>
+<path d="M18 136h644" stroke="#d4dde7"/>
+<text x="18" y="159" font-weight="bold">Safety and privacy</text>
+<text x="218" y="159">9 of 9 passed</text>
+<path d="M18 170h644" stroke="#d4dde7"/>
+<text x="18" y="193" font-weight="bold">Ruff lint</text>
+<text x="218" y="193">0 new findings</text>
+<path d="M18 204h644" stroke="#d4dde7"/>
+<text x="18" y="227" font-weight="bold">mypy types</text>
+<text x="218" y="227">0 new findings</text>
 </g></svg>
