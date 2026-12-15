@@ -75,6 +75,11 @@ flagged for review. A failure in a different PR does not affect this PR's result
 Normal scans also restore a missing, pending or outdated panel when a completed
 comparison is already recorded for that commit.
 
+If another PR receives its first panel during publication, the publisher
+checks that every existing folder and index is unchanged. It can retry up
+to twice on top of unrelated new folders. It stops on overlapping updates
+and never force-pushes the report branch.
+
 After opening a PR, the author can append the following section once, replacing
 every NUMBER with the upstream PR number. Preserve the section during later
 description edits. Report updates do not require another edit. To remove it,

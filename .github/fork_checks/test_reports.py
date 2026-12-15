@@ -1,6 +1,7 @@
 """Tests for displaying only revision-matched evidence from each PR's jobs."""
 
 import json
+import subprocess
 from unittest import TestCase
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -54,6 +55,93 @@ def pair(windows, linux, require_paired=True):
     with (patch.object(report, "jobs_for", return_value=jobs),
           patch.object(report, "job_logs", side_effect=[windows, linux])):
         return report.collect(373, 1, HEAD, BASE, require_paired=require_paired)
+
+
+class PublicationTests(TestCase):
+    def setUp(self):
+        self.files = {"README.md": "index", "reports.json": "{}", "373/checks.svg": "result"}
+        self.previous, self.old_tree = "1" * 40, "2" * 40
+        self.current, self.new_tree = "3" * 40, "4" * 40
+        self.created = []
+        self.entries = {
+            self.old_tree: {"reports.json": HEAD, "README.md": BASE, "373": "5" * 40},
+        }
+        self.entries[self.new_tree] = dict(self.entries[self.old_tree], **{"449": "6" * 40})
+        self.failed = subprocess.CalledProcessError(1, ["update-ref"])
+        self.update = self.enterContext(patch.object(report.subprocess, "run", side_effect=[self.failed, None]))
+        self.snapshot = self.enterContext(patch.object(report, "snapshot",
+                                                      return_value=(self.current, self.new_tree, {})))
+        self.enterContext(patch.object(report, "api", side_effect=self.api))
+
+    def api(self, path, data=None):
+        if data is not None:
+            self.created.append((path, data))
+            return {"sha": f"{100 + len(self.created):040x}"}
+        entries = self.entries[path.rsplit("/", 1)[1]]
+        return {"truncated": False,
+                "tree": [{"path": name, "type": "tree" if name.isdecimal() else "blob",
+                          "mode": "040000" if name.isdecimal() else "100644", "sha": value}
+                         for name, value in entries.items()]}
+
+    def test_race_with_an_unrelated_placeholder_reuses_latest_tree_and_parent(self):
+        report.publish(self.files, self.previous, self.old_tree)
+        self.assertEqual(self.update.call_count, 2)
+        self.assertEqual([tree[1]["base_tree"] for tree in self.created[::2]], [self.old_tree, self.new_tree])
+        self.assertEqual([commit[1]["parents"] for commit in self.created[1::2]], [[self.previous], [self.current]])
+        self.assertEqual(self.created[0][1]["tree"], self.created[2][1]["tree"])
+        for request in self.update.call_args_list:
+            self.assertFalse(json.loads(request.kwargs["input"])["force"])
+
+    def test_overlapping_folders_changed_index_or_removed_reports_stop_the_write(self):
+        latest = self.entries[self.new_tree]
+        for change in ("373", "reports.json", "README.md", "removed", "unrelated.txt", "same-folder"):
+            self.entries[self.new_tree] = dict(latest)
+            if change == "removed":
+                del self.entries[self.new_tree]["373"]
+            elif change == "same-folder":
+                self.files["449/README.md"] = "new result"
+            else:
+                self.entries[self.new_tree][change] = "7" * 40
+            self.update.reset_mock()
+            self.update.side_effect = self.failed
+            with self.subTest(change=change), self.assertRaises(subprocess.CalledProcessError):
+                report.publish(self.files, self.previous, self.old_tree)
+            self.assertEqual(self.update.call_count, 1)
+
+    def test_no_retry_when_the_branch_has_not_moved_or_was_deleted(self):
+        for snapshot in ((self.previous, self.old_tree, {}), (None, None, {})):
+            self.snapshot.return_value = snapshot
+            self.update.reset_mock()
+            self.update.side_effect = self.failed
+            with self.assertRaises(subprocess.CalledProcessError):
+                report.publish(self.files, self.previous, self.old_tree)
+            self.assertEqual(self.update.call_count, 1)
+
+    def test_repeated_races_stop_after_two_retries(self):
+        self.update.side_effect = self.failed
+        self.snapshot.side_effect = [(self.current, self.new_tree, {}), ("7" * 40, "8" * 40, {})]
+        self.entries["8" * 40] = dict(self.entries[self.new_tree], **{"450": "9" * 40})
+        with self.assertRaises(subprocess.CalledProcessError):
+            report.publish(self.files, self.previous, self.old_tree)
+        self.assertEqual(self.update.call_count, 3)
+
+    def test_lost_success_response_does_not_publish_twice(self):
+        self.snapshot.return_value = (f"{102:040x}", "4" * 40, {})
+        report.publish(self.files, self.previous, self.old_tree)
+        self.update.assert_called_once()
+        self.assertEqual(len(self.created), 2)
+
+    def test_never_retry_with_a_truncated_tree(self):
+        def incomplete(path, data=None):
+            obj = self.api(path, data)
+            if not data:
+                obj["truncated"] = True
+            return obj
+
+        with (patch.object(report, "api", side_effect=incomplete),
+              self.assertRaisesRegex(ValueError, "Incomplete report tree")):
+            report.publish(self.files, self.previous, self.old_tree)
+        self.update.assert_called_once()
 
 
 class PairedTests(TestCase):

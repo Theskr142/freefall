@@ -236,7 +236,25 @@ def snapshot():
     return previous, sha(old["tree"]["sha"]), json.loads(base64.b64decode(content["content"]))
 
 
-def publish(files, previous, base_tree):
+def only_new_panels(previous_tree, current_tree, files):
+    """A PR can gain a placeholder while the Actions job is collecting results."""
+    def roots(tree):
+        listing = api(f"{REPO}/git/trees/{sha(tree)}")
+        if listing["truncated"]:
+            raise ValueError("Incomplete report tree")
+        return {item["path"]: (item["type"], item["mode"], sha(item["sha"])) for item in listing["tree"]}
+
+    before, after = roots(previous_tree), roots(current_tree)
+    added = after.keys() - before.keys()
+    return (
+        bool(added)
+        and before.items() <= after.items()
+        and added.isdisjoint(path.split("/", 1)[0] for path in files)
+        and all(re.fullmatch(r"[1-9][0-9]*", name) and after[name][0] == "tree" for name in added)
+    )
+
+
+def publish(files, previous, base_tree, *, retries=2):
     # Preserve every unmodified report, including historical links from closed PRs.
     payload = {"tree": [
         {"path": name, "mode": "100644", "type": "blob", "content": content}
@@ -252,8 +270,21 @@ def publish(files, previous, base_tree):
         "message": MESSAGE, "tree": tree, "parents": [previous] if previous else [],
     })["sha"])
     if previous:
-        subprocess.run(["gh", "api", "--method", "PATCH", f"{REPO}/git/refs/heads/{REPORT}", "--input", "-"],
-                       input=json.dumps({"sha": commit, "force": False}).encode(), check=True)
+        try:
+            subprocess.run(["gh", "api", "--method", "PATCH", f"{REPO}/git/refs/heads/{REPORT}", "--input", "-"],
+                           input=json.dumps({"sha": commit, "force": False}).encode(), check=True)
+        except subprocess.CalledProcessError:
+            if not retries:
+                raise
+            latest, tree, _ = snapshot()
+            if latest == commit:
+                print(f"Confirmed reports published at {commit}")
+                return
+            if not latest or latest == previous or not only_new_panels(base_tree, tree, files):
+                raise
+            # Rebuild on the new parent so the unrelated folders survive. Never force the ref.
+            print("Retrying publication after another PR received its first panel")
+            return publish(files, latest, tree, retries=retries - 1)
     else:
         api(f"{REPO}/git/refs", {"ref": f"refs/heads/{REPORT}", "sha": commit})
     print(f"Reports published at {commit}")
@@ -272,7 +303,6 @@ def index(heads, manifest):
 
 def refresh(source, selected):
     """Use current open heads, even if a candidate moved while its jobs were running."""
-    previous, tree, manifest = snapshot()
     heads = open_heads()
     batch = {int(row["number"]): row for row in selected}
     final = source.isdecimal()
@@ -306,6 +336,8 @@ def refresh(source, selected):
     decisions = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(result, targets))
+    # Log collection can take minutes. Read the branch just before rendering.
+    previous, tree, manifest = snapshot()
     latest = open_heads()
     if final:
         # Closed PRs and moved heads must never inherit another revision's result.
