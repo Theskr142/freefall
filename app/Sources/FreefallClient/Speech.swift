@@ -62,13 +62,21 @@ public final class SystemSpeech: SpeechEngine {
     public let name = "system"
     let synth = AVSpeechSynthesizer()
     let voice: AVSpeechSynthesisVoice?
-    let rate: Float
+    private(set) var rate: Float
 
     public init(voice: String? = nil, rate: Double = 0.5) {
         self.voice = voice.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+        self.rate = Self.utteranceRate(rate)
+    }
+
+    func setRate(_ rate: Double) {
+        self.rate = Self.utteranceRate(rate)
+    }
+
+    private static func utteranceRate(_ rate: Double) -> Float {
         // AVSpeechUtterance's own scale: 0...1, default 0.5.
         let lo = Double(AVSpeechUtteranceMinimumSpeechRate), hi = Double(AVSpeechUtteranceMaximumSpeechRate)
-        self.rate = Float(lo + (hi - lo) * min(1, max(0, rate)))
+        return Float(lo + (hi - lo) * min(1, max(0, rate)))
     }
 
     /// The utterance `speak` plays for a line; nil for a blank one.
