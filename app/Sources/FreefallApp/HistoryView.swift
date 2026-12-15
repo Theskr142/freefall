@@ -5,7 +5,6 @@ import SwiftUI
 /// (See, Send, Think, Act, App, Check). 780 x 520.
 struct HistoryView: View {
     @ObservedObject var state: AppState
-    @ViewState var selection: String?
     @ViewState var query = ""
 
     var filtered: [TaskRecord] {
@@ -16,23 +15,44 @@ struct HistoryView: View {
         query.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
 
-    var groups: [(String, [TaskRecord])] {
-        let cal = Calendar.current
+    /// Compute the local day boundaries once for the whole list. Starting
+    /// just before midnight also works when yesterday was 23 or 25 hours.
+    static func groups(_ visible: [TaskRecord], now: Date = Date(), calendar: Calendar = .current) -> [(String, [TaskRecord])] {
+        guard !visible.isEmpty else { return [] }
+        guard let day = calendar.dateInterval(of: .day, for: now) else { return [("Earlier", visible)] }
+        let yesterdayStart = calendar.startOfDay(for: day.start.addingTimeInterval(-1))
         var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []
-        for t in filtered {
-            if cal.isDateInToday(t.started) { today.append(t) } else if cal.isDateInYesterday(t.started) { yesterday.append(t) } else { earlier.append(t) }
+        for index in visible.indices {
+            let started = visible[index].started
+            if started >= day.start && started < day.end {
+                today.append(visible[index])
+            } else if started >= yesterdayStart && started < day.start {
+                yesterday.append(visible[index])
+            } else {
+                earlier.append(visible[index])
+            }
         }
         return [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
     }
 
-    static func detailTask(from tasks: [TaskRecord], matching query: String, selection: String?) -> TaskRecord? {
+    static func detailTask(from tasks: [TaskRecord], matching query: String = "", selection: String?) -> TaskRecord? {
         let visible = filter(tasks, matching: query)
-        return visible.first { $0.id == selection } ?? visible.first { $0.state != "active" } ?? visible.first
+        if let selection, let task = visible.first(where: { $0.id == selection }) { return task }
+        return visible.first { $0.state != "active" } ?? visible.first
     }
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selection) {
+        let visible = filtered
+        let groups = Self.groups(visible)
+        HistorySelection { selection in
+            columns(visible, groups: groups, selection: selection)
+        }
+    }
+
+    private func columns(_ visible: [TaskRecord], groups: [(String, [TaskRecord])], selection: Binding<String?>) -> some View {
+        let selected = Self.detailTask(from: visible, selection: selection.wrappedValue)
+        return NavigationSplitView {
+            List(selection: selection) {
                 ForEach(groups, id: \.0) { g in
                     Section(g.0) {
                         ForEach(g.1) { t in row(t).tag(t.id) }
@@ -42,7 +62,7 @@ struct HistoryView: View {
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
             .navigationSplitViewColumnWidth(230)
         } detail: {
-            if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
+            if let t = selected {
                 detail(t)
             } else {
                 Text(query.isEmpty ? "No tasks yet" : "No tasks match your search").font(T.body).foregroundStyle(P.ink2)
@@ -51,7 +71,7 @@ struct HistoryView: View {
         .tint(P.canopy)
         .frame(width: 780, height: 520)
         .onAppear {
-            if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }
+            if selection.wrappedValue == nil { selection.wrappedValue = selected?.id }
         }
     }
 
@@ -70,8 +90,11 @@ struct HistoryView: View {
     }
 
     func detail(_ t: TaskRecord) -> some View {
-        let scale = max(1, t.steps.map(\.totalMs).max() ?? 1)
-        let waited = t.steps.compactMap(\.waitedMs).reduce(0, +)
+        var scale = 1.0, waited = 0.0
+        for step in t.steps {
+            scale = max(scale, step.totalMs)
+            waited += step.waitedMs ?? 0
+        }
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -138,6 +161,7 @@ struct HistoryView: View {
 
     func actionRow(_ n: Int, _ s: Step, scale: Double) -> some View {
         let values = [s.see, s.send, s.think, s.act, s.app, s.check].map { $0 ?? 0 }
+        let total = values.reduce(0, +)
         let width: Double = 230
         return HStack(spacing: 10) {
             Text("\(n)").font(T.mono).foregroundStyle(P.ink3).frame(width: 16, alignment: .leading)
@@ -171,13 +195,22 @@ struct HistoryView: View {
             }
             .help(zip(Self.clockNames, values).map { "\($0) \(Int($1)) ms" }.joined(separator: "  "))
             Spacer()
-            Text(String(format: "%.2f s", s.totalMs / 1000)).font(T.monoStrong.monospacedDigit()).foregroundStyle(P.ink)
+            Text(String(format: "%.2f s", total / 1000)).font(T.monoStrong.monospacedDigit()).foregroundStyle(P.ink)
                 .fixedSize().frame(width: 58, alignment: .trailing)
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Action \(n), \(s.text), \(String(format: "%.1f", s.totalMs / 1000)) seconds: think \(Int(s.think ?? 0)) milliseconds, act \(Int(s.act ?? 0))")
+        .accessibilityLabel("Action \(n), \(s.text), \(String(format: "%.1f", total / 1000)) seconds: think \(Int(s.think ?? 0)) milliseconds, act \(Int(s.act ?? 0))")
     }
+}
+
+/// A row click only changes this view. The filtered list and its sections
+/// stay in the parent until the query or app state changes.
+private struct HistorySelection<Columns: View>: View {
+    @ViewState var selection: String?
+    let columns: (Binding<String?>) -> Columns
+
+    var body: some View { columns($selection) }
 }
 
 /// Amber diagonal stripes for time spent waiting on a confirmation.
