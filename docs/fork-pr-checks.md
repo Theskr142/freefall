@@ -16,7 +16,7 @@ commit, so intermediate pushes and PRs closed between scans may be missed.
 
 Each run pins the candidate SHA and its merge base with the PR target. This
 compares the branch's changes in isolation, not the hypothetical merge result.
-The [pilot](https://github.com/Theskr142/freefall/blob/723eb97daa7327a2696abe6d77bcb338a076c82f/docs/quality-pilot.md)
+The [pilot](https://github.com/Theskr142/freefall/blob/769d6e465aedad513c8a24744db791a9dfc621ec/docs/quality-pilot.md)
 runs the Python regression comparison on both platforms. The Linux job also runs
 the nine safety cases and advisory Ruff and mypy comparisons. A changed dependency
 set stops the comparison. Desktop-specific exclusions, new skips and missing IDs

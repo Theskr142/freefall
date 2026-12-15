@@ -78,7 +78,7 @@ jobs:
       - name: Load the pinned comparison tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 723eb97daa7327a2696abe6d77bcb338a076c82f
+          ref: 769d6e465aedad513c8a24744db791a9dfc621ec
           path: pilot
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
