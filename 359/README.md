@@ -1,6 +1,6 @@
 # [PR 359](https://github.com/walidboulanouar/freefall/pull/359) · Awaiting checks
 
-Revision [012026d3](https://github.com/Theskr142/freefall/commit/012026d3a3e0ddb3a4e62ffe70b2a5b098fe6fdb).
+Revision [612d165d](https://github.com/Theskr142/freefall/commit/612d165df46abc9e1e03d3b999dbfda694514c3f).
 
 [Open the fork checks](https://github.com/Theskr142/freefall/actions/workflows/fork-pr-checks.yml)
 
