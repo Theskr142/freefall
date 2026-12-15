@@ -42,19 +42,34 @@ Rust, Swift, macOS or physical hardware.
   branch when syncing. [GitHub may disable scheduled runs after prolonged
   inactivity](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
 
-## PR 350 description pilot
+## Reports in pull request descriptions
 
-Only PR 350 embeds a [live report](https://github.com/Theskr142/freefall/tree/pr-350-results).
-Its Markdown links to a small SVG and a text report stored together on a
-dedicated branch in the fork. When the queue selects PR 350, a separate job
-marks the result pending. Once the batch finishes, it checks both platform
-jobs against the current branch tip and publishes the comparison. Cached
-images can lag, so check the displayed commit before relying on a result.
-The publisher only reads logs from the fork's trusted main-branch workflow.
-It never executes PR code or edits PR descriptions. If the format of the
-logs changes, a missing or ambiguous result requires review.
+The [report index](https://github.com/Theskr142/freefall/tree/pr-results)
+links each PR to its own image, text summary and job logs. When the queue
+selects a revision, the panel shows that checks are pending. Once the batch
+finishes, each report uses only its own platform jobs and tested commit.
+Check the displayed revision because cached images can lag. The publisher
+does not run candidate code or edit PRs. Its only writes are to the fork's
+dedicated report branch.
 
-To refresh the panel from an existing run, use **PR 350 fork report** on
-the fork's main branch and enter the run ID for a comparison of PR 350.
-To remove the panel, delete the section between its two HTML markers in
-the PR description. No other PR embeds the image automatically.
+To rebuild the reports from existing fork statuses without rerunning the
+tests, use **Freefall PR reports** on the fork's main branch. A missing result
+can mean the PR is new or the branch has changed. Ambiguous job evidence is
+flagged for review. A failure in a different PR does not affect this PR's result.
+
+After opening a PR, the author can append the following section once, replacing
+every NUMBER with the upstream PR number. Preserve the section during later
+description edits. Report updates do not require another edit. To remove it,
+delete the section and its markers.
+
+```markdown
+<!-- freefall-fork-results:NUMBER:start -->
+## Automated Python checks
+
+[![Windows, Linux, safety, lint and type checks for PR NUMBER. Open the report for the tested commit and job logs.](https://raw.githubusercontent.com/Theskr142/freefall/pr-results/NUMBER/checks.svg)](https://github.com/Theskr142/freefall/tree/pr-results/NUMBER)
+
+[Full results and job logs](https://github.com/Theskr142/freefall/tree/pr-results/NUMBER) · [PR commits](https://github.com/walidboulanouar/freefall/pull/NUMBER/commits)
+
+These checks run on my fork and apply only to the commit shown. They exclude four desktop-specific tests.
+<!-- freefall-fork-results:NUMBER:end -->
+```

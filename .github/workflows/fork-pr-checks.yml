@@ -48,15 +48,18 @@ jobs:
           PR_NUMBER: ${{ inputs.pr }}
         run: python .github/fork_checks/queue_prs.py discover
 
-  pending350:
+  pending_reports:
     needs: discover
-    if: contains(fromJSON(needs.discover.outputs.rows).*.number, 350)
+    if: needs.discover.outputs.rows != '[]'
     permissions:
       actions: read
       contents: write
-    uses: ./.github/workflows/pr-350-report.yml
+      pull-requests: read
+      statuses: read
+    uses: ./.github/workflows/fork-reports.yml
     with:
       source: pending
+      rows: ${{ needs.discover.outputs.rows }}
 
   check:
     needs: discover
@@ -124,15 +127,18 @@ jobs:
         if: "!cancelled() && steps.ready.outcome == 'success'"
         run: python pilot/scripts/quality_pilot/pilot.py tests base candidate
 
-  report350:
-    needs: [discover, check, pending350]
-    if: "!cancelled() && needs.discover.result == 'success' && contains(fromJSON(needs.discover.outputs.rows).*.number, 350)"
+  reports:
+    needs: [discover, check, pending_reports]
+    if: "!cancelled() && needs.discover.result == 'success' && needs.discover.outputs.rows != '[]'"
     permissions:
       actions: read
       contents: write
-    uses: ./.github/workflows/pr-350-report.yml
+      pull-requests: read
+      statuses: read
+    uses: ./.github/workflows/fork-reports.yml
     with:
       source: ${{ format('{0}', github.run_id) }}
+      rows: ${{ needs.discover.outputs.rows }}
 
   publish:
     name: Record results on the fork
