@@ -1,8 +1,15 @@
-# [PR 99](https://github.com/walidboulanouar/freefall/pull/99) · Awaiting checks
+# [PR 99](https://github.com/walidboulanouar/freefall/pull/99) · No new test failures
 
 Revision [d95792f5](https://github.com/Theskr142/freefall/commit/d95792f5f1a445bff23eecb45ba721ab43e55257).
+Baseline [2f7aa07b](https://github.com/Theskr142/freefall/commit/2f7aa07bdc65e59bf2c5cd8bcf36132e975fa900).
 
-[Open the fork checks](https://github.com/Theskr142/freefall/actions/workflows/fork-pr-checks.yml)
+| Job log | Result | Details |
+| --- | --- | --- |
+| [Windows](https://github.com/Theskr142/freefall/actions/runs/49607492391/job/152767803638) | 811 passed · 22 existing failures | 811 passed on the base. 0 new tests passed. 84 skipped or expected failures. 4 desktop checks excluded. |
+| [Linux](https://github.com/Theskr142/freefall/actions/runs/49607492391/job/152767803165) | 888 passed · 0 failed | 888 passed on the base. 0 new tests passed. 29 skipped or expected failures. 4 desktop checks excluded. |
+| [Safety and privacy](https://github.com/Theskr142/freefall/actions/runs/49607492391/job/152767803165) | 9 of 9 passed | Linux, simulated inputs |
+| [Ruff lint](https://github.com/Theskr142/freefall/actions/runs/49607492391/job/152767803165) | 0 new findings | Advisory |
+| [mypy types](https://github.com/Theskr142/freefall/actions/runs/49607492391/job/152767803165) | 0 new findings | Advisory |
 
 These Python checks run on the contributor fork and cover only the revision shown.
 Existing failures have the same test IDs on both revisions.
