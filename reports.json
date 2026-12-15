@@ -768,10 +768,10 @@
     "verdict": "No new test failures"
   },
   "560": {
-    "base": "38935eb473e61f1976d1522080972f3a8f081107",
+    "base": null,
     "head": "06d6cb651c9a8aa0ecca407a81b9af96514736a4",
-    "run": 49640420247,
-    "verdict": "Review needed"
+    "run": null,
+    "verdict": "Awaiting checks"
   },
   "561": {
     "base": "a6bd2ef7f8ec3f9546e16b10a73d0e1864678286",

@@ -18,7 +18,7 @@ Each report covers the commit shown and links to its job logs.
 | [#564](https://github.com/walidboulanouar/freefall/pull/564) | 0155fd10 | [No new test failures](./564/README.md) |
 | [#563](https://github.com/walidboulanouar/freefall/pull/563) | 304465f3 | [No new test failures](./563/README.md) |
 | [#561](https://github.com/walidboulanouar/freefall/pull/561) | e13d0cef | [No new test failures](./561/README.md) |
-| [#560](https://github.com/walidboulanouar/freefall/pull/560) | 06d6cb65 | [Review needed](./560/README.md) |
+| [#560](https://github.com/walidboulanouar/freefall/pull/560) | 06d6cb65 | [Awaiting checks](./560/README.md) |
 | [#557](https://github.com/walidboulanouar/freefall/pull/557) | 5dc1b39f | [No new test failures](./557/README.md) |
 | [#556](https://github.com/walidboulanouar/freefall/pull/556) | b55bd117 | [No new test failures](./556/README.md) |
 | [#555](https://github.com/walidboulanouar/freefall/pull/555) | 7fd68c7b | [No new test failures](./555/README.md) |
