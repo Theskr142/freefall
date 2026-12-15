@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="680" height="76" viewBox="0 0 680 76" role="img">
 <title>PR 563   /   Commit 3818d6ed · Awaiting checks</title>
 <rect width="680" height="76" rx="10" fill="#f3f6f9"/>
-<g font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#46596e">
+<g font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f3145">
 <circle cx="21" cy="24" r="5" fill="#835604"/>
 <text x="36" y="30" font-size="18" font-weight="bold" fill="#835604">Awaiting checks</text>
-<text x="18" y="55">PR 563   /   Commit 3818d6ed</text></g></svg>
+<text x="18" y="55" fill="#46596e" font-size="14">PR 563   /   Commit 3818d6ed</text>
+</g></svg>
