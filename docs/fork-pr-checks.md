@@ -41,3 +41,20 @@ Rust, Swift, macOS or physical hardware.
   fork's Actions menu. Keep the workflow and queue files on the fork's default
   branch when syncing. [GitHub may disable scheduled runs after prolonged
   inactivity](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
+
+## PR 350 description pilot
+
+Only PR 350 embeds a [live report](https://github.com/Theskr142/freefall/tree/pr-350-results).
+Its Markdown links to a small SVG and a text report stored together on a
+dedicated branch in the fork. When the queue selects PR 350, a separate job
+marks the result pending. Once the batch finishes, it checks both platform
+jobs against the current branch tip and publishes the comparison. Cached
+images can lag, so check the displayed commit before relying on a result.
+The publisher only reads logs from the fork's trusted main-branch workflow.
+It never executes PR code or edits PR descriptions. If the format of the
+logs changes, a missing or ambiguous result requires review.
+
+To refresh the panel from an existing run, use **PR 350 fork report** on
+the fork's main branch and enter the run ID for a comparison of PR 350.
+To remove the panel, delete the section between its two HTML markers in
+the PR description. No other PR embeds the image automatically.

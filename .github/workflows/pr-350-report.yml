@@ -1,0 +1,38 @@
+name: PR 350 fork report
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Fork checks run ID with both PR 350 platform jobs
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Refresh PR 350 results
+    if: github.repository == 'Theskr142/freefall' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: fork-report-350
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # Only trusted main-branch code. Never check out or run the candidate.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/fork_checks
+      - name: Refresh the dedicated fork report branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+        run: python .github/fork_checks/report_350.py "$SOURCE"
