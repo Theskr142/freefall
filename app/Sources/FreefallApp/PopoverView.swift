@@ -2,6 +2,23 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
+/// The first active task and up to three other tasks, in history order.
+struct PopoverTasks {
+    private(set) var current: TaskRecord?
+    private(set) var recent: [TaskRecord] = []
+
+    init(_ tasks: [TaskRecord]) {
+        for task in tasks {
+            if task.state == "active" {
+                if current == nil { current = task }
+            } else if recent.count < 3 {
+                recent.append(task)
+            }
+            if current != nil && recent.count == 3 { break }
+        }
+    }
+}
+
 /// Menu-bar popover: ask, pick a mode, watch the steps. Width 360.
 struct PopoverView: View {
     @ObservedObject var state: AppState
@@ -10,6 +27,7 @@ struct PopoverView: View {
     @FocusState var askFocused: Bool
 
     var body: some View {
+        let tasks = PopoverTasks(state.tasks)
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
             if let note = state.brainNote, state.status != .connected {
@@ -34,12 +52,12 @@ struct PopoverView: View {
                 Divider().overlay(P.hairline)
                 answerCard(a).padding(14)
             }
-            if let t = state.current {
+            if let t = tasks.current {
                 Divider().overlay(P.hairline)
                 now(t).padding(14)
             }
             Divider().overlay(P.hairline)
-            recent.padding(14)
+            recent(tasks.recent).padding(14)
             Divider().overlay(P.hairline)
             footer.padding(.horizontal, 14).padding(.vertical, 9)
         }
@@ -243,74 +261,84 @@ struct PopoverView: View {
     }
 
     func now(_ t: TaskRecord) -> some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
-            VStack(alignment: .leading, spacing: 8) {
-                SectionHeader(text: "Now")
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text(t.title).font(T.headline).foregroundStyle(P.ink).lineLimit(1)
-                        Spacer()
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeader(text: "Now")
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(t.title).font(T.headline).foregroundStyle(P.ink).lineLimit(1)
+                    Spacer()
+                    TimelineView(.periodic(from: t.started, by: 1)) { _ in
                         Text(elapsed(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
-                        Button { state.stop() } label: {
-                            HStack(spacing: 4) {
-                                RoundedRectangle(cornerRadius: 1.5).fill(P.cutaway).frame(width: 7, height: 7)
-                                Text("Stop").font(T.label).foregroundStyle(P.ink)
-                            }
-                            .padding(.horizontal, 7).frame(height: 22)
-                            .background(Capsule().fill(P.surface))
-                            .overlay(Capsule().stroke(P.hairlineStrong, lineWidth: 0.5))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop task")
                     }
-                    .padding(.bottom, 8)
-                    ZStack(alignment: .topLeading) {
-                        Rectangle().fill(P.hairlineStrong).frame(width: 1).padding(.leading, 7.5).padding(.vertical, 8)
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(t.steps) { s in
-                                stepRow(s, time: ctx.date.timeIntervalSinceReferenceDate)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
+                    Button { state.stop() } label: {
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 1.5).fill(P.cutaway).frame(width: 7, height: 7)
+                            Text("Stop").font(T.label).foregroundStyle(P.ink)
+                        }
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(Capsule().fill(P.surface))
+                        .overlay(Capsule().stroke(P.hairlineStrong, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop task")
+                }
+                .padding(.bottom, 8)
+                ZStack(alignment: .topLeading) {
+                    Rectangle().fill(P.hairlineStrong).frame(width: 1).padding(.leading, 7.5).padding(.vertical, 8)
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(t.steps) { s in
+                            stepRow(s)
+                                .transition(.move(edge: .top).combined(with: .opacity))
                         }
                     }
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
-                .animation(Theme.Motion.soft, value: t.steps)
             }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
+            .animation(Theme.Motion.soft, value: t.steps)
         }
     }
 
-    func stepRow(_ s: Step, time: Double) -> some View {
-        HStack(spacing: 8) {
-            StepGlyph(status: s.status, time: time).background(Circle().fill(P.surfaceSunken))
+    func stepRow(_ s: Step) -> some View {
+        let total = s.totalMs
+        return HStack(spacing: 8) {
+            Group {
+                if s.status == .active && !Theme.Motion.reduce {
+                    TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
+                        StepGlyph(status: s.status, time: ctx.date.timeIntervalSinceReferenceDate)
+                    }
+                } else {
+                    StepGlyph(status: s.status)
+                }
+            }
+            .background(Circle().fill(P.surfaceSunken))
             Text(s.text).font(s.status == .active || s.status == .waiting ? T.headline : T.body)
                 .foregroundStyle(s.status == .todo ? P.ink3 : P.ink).lineLimit(1)
             Spacer()
             if s.status == .waiting {
                 Text("in \(state.countdown) s").font(T.mono).foregroundStyle(P.hold)
-            } else if s.totalMs > 0 {
-                Text(String(format: "%.1f s", s.totalMs / 1000)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
+            } else if total > 0 {
+                Text(String(format: "%.1f s", total / 1000)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
             }
         }
         .frame(height: 24)
         .accessibilityElement(children: .combine)
-        .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", s.totalMs / 1000)) seconds")
+        .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", total / 1000)) seconds")
     }
 
-    var recent: some View {
+    func recent(_ records: [TaskRecord]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             SectionHeader(text: "Recent", trailing: AnyView(Button("See all", action: openHistory).buttonStyle(LinkButton())))
-            if state.recent.isEmpty {
+            if records.isEmpty {
                 Text("Nothing yet. Ask for something above.").font(T.callout).foregroundStyle(P.ink2).frame(height: 26)
             }
-            ForEach(state.recent) { t in
+            ForEach(records) { t in
                 HStack(spacing: 8) {
                     StepGlyph(status: t.landed ? .done : .failed)
                     Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     Text(formatDuration(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
-                    Text(ago(t.started)).font(T.caption).foregroundStyle(P.ink3).frame(width: 34, alignment: .trailing)
+                    Text(Self.ago(t.started)).font(T.caption).foregroundStyle(P.ink3).frame(width: 34, alignment: .trailing)
                 }
                 .frame(height: 26)
                 .accessibilityElement(children: .combine)
@@ -329,12 +357,10 @@ struct PopoverView: View {
 
     func elapsed(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
 
-    func ago(_ d: Date) -> String {
-        let s = Date().timeIntervalSince(d)
+    static func ago(_ d: Date, now: Date = Date()) -> String {
+        let s = now.timeIntervalSince(d)
         if s < 3600 { return "\(max(1, Int(s / 60))) m" }
         if s < 86400 { return "\(Int(s / 3600)) h" }
-        let f = DateFormatter()
-        f.dateFormat = "EEE"
-        return f.string(from: d)
+        return d.formatted(.dateTime.weekday(.abbreviated))
     }
 }

@@ -551,7 +551,6 @@ final class AppState: ObservableObject {
     }
 
     var current: TaskRecord? { tasks.first { $0.state == "active" } }
-    var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
 
