@@ -37,6 +37,18 @@ physical displays, backend selection and permission diagnostics. See
 This pilot does not check Swift, Rust, hardware, macOS, dependency changes or
 whether two PRs overlap. It does not replace the project's other checks.
 
+## Shared comparison runner
+
+The [fork queue](https://github.com/Theskr142/freefall/blob/main/docs/fork-pr-checks.md)
+pins a version of this runner and uses `tests --paired` for Windows and Linux.
+The pilot above and the local commands below keep the strict single-platform
+behavior. Paired mode defers only a new test skipped during setup by an active
+boolean `skipif` marker. The fork requires a passing result for that exact new
+test on the other OS before publishing success. It compares SHA-256 digests of
+full pytest IDs so different parameters cannot satisfy each other. Existing
+skips, lost cases, unconditional skips and expected failures keep their usual
+treatment. Safety checks always require every selected case to pass.
+
 ## Trying another change
 
 Only use trusted, reviewed snapshots. Running tests executes their code. For a

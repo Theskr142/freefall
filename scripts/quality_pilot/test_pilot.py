@@ -1,9 +1,12 @@
 """Exercise the pilot without accessing the desktop, network or Freefall services."""
 
-from pathlib import Path
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 
 import pilot
@@ -34,6 +37,42 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertNotIn("case[b]", report)
 
+    def test_new_conditional_skip_needs_a_peer_result_only_in_paired_mode(self):
+        base = {"unchanged": "passed"}
+        head = {**base, "windows[param]": "conditional", "other": "passed"}
+        self.assertTrue(pilot.compare(base, head)[1])
+        report, failed = pilot.compare(base, head, paired=True)
+        self.assertFalse(failed)
+        self.assertIn("| Candidate | 2 | 0 | 1 |", report)
+        self.assertIn("0 blocking skips", report)
+        self.assertIn("1 conditional additions", report)
+        self.assertNotIn("[param]", report)
+        proof = list(pilot.platform_evidence(base, head))
+        self.assertCountEqual(
+            proof,
+            [
+                "FFPAIR1 conditional " + sha256(b"windows[param]").hexdigest(),
+                "FFPAIR1 passed " + sha256(b"other").hexdigest(),
+            ],
+        )
+        self.assertNotIn("param", str(proof))
+
+    def test_pairing_keeps_local_regressions_blocking(self):
+        for base, head in [
+            ({"a": "passed"}, {"a": "conditional"}),
+            ({"a": "failed"}, {"a": "conditional"}),
+            ({"a": "passed"}, {"a": "skipped"}),
+            ({}, {"a": "skipped"}),
+            ({"a": "passed"}, {}),
+            ({}, {"a": "failed"}),
+        ]:
+            with self.subTest(base=base, head=head):
+                report, failed = pilot.compare(base, head, paired=True)
+                self.assertTrue(failed)
+                self.assertIn("0 conditional additions", report)
+                self.assertEqual(list(pilot.platform_evidence(base, head)), [])
+        self.assertFalse(pilot.compare({"a": "skipped"}, {"a": "conditional"}, paired=True)[1])
+
     def test_safety_requires_every_selected_case_to_pass(self):
         results = dict.fromkeys(pilot.SAFETY.values(), "passed")
         with patch.object(pilot, "tests", return_value=results):
@@ -55,9 +94,11 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual((after - before).total(), 1)
 
     def test_broken_tool_does_not_report_clean(self):
-        with patch.object(pilot, "run", return_value=subprocess.CompletedProcess([], 1, "")):
-            with self.assertRaises(RuntimeError):
-                pilot.findings(None, "types")
+        with (
+            patch.object(pilot, "run", return_value=subprocess.CompletedProcess([], 1, "")),
+            self.assertRaises(RuntimeError),
+        ):
+            pilot.findings(None, "types")
 
 
 class PytestIntegration(unittest.TestCase):
@@ -87,3 +128,70 @@ class PytestIntegration(unittest.TestCase):
             self.file.write_text(text)
             with self.assertRaises(RuntimeError):
                 pilot.tests(self.root, [self.file.name])
+
+    def test_only_active_conditional_setup_skips_are_candidates(self):
+        self.file.write_text(
+            "import pytest\n"
+            "@pytest.mark.skipif(True, reason='wrong platform')\n"
+            "def test_os(): pass\n"
+            "@pytest.mark.skipif(False, reason='inactive')\n"
+            "def test_runtime(): pytest.skip()\n"
+            "@pytest.mark.skip(reason='always')\n"
+            "def test_skip(): pass\n"
+            "@pytest.mark.xfail(reason='known failure')\n"
+            "def test_expected(): assert False\n"
+            "@pytest.mark.xfail(reason='unexpected success')\n"
+            "def test_unexpected(): pass\n"
+            "def test_pass(): pass\n"
+        )
+        standard = pilot.tests(self.root, [self.file.name])
+        self.assertEqual(list(standard.values()).count("skipped"), 5)
+        paired = pilot.tests(self.root, [self.file.name], conditional=True)
+        self.assertEqual(paired, {**standard, "test_sample.py::test_os": "conditional"})
+
+    def test_module_skipif_preserves_parameter_identity(self):
+        self.file.write_text(
+            "import pytest\n"
+            "pytestmark = pytest.mark.skipif(True, reason='Windows-only')\n"
+            "@pytest.mark.parametrize('n', [1, 2])\n"
+            "def test_case(n): pass\n"
+        )
+        outcomes = pilot.tests(self.root, [self.file.name], conditional=True)
+        self.assertEqual(outcomes, {f"test_sample.py::test_case[{i}]": "conditional" for i in (1, 2)})
+
+    def test_pairing_is_opt_in_and_has_no_effect_on_safety_or_existing_cases(self):
+        base = self.root / "base"
+        head = self.root / "candidate"
+        for tree in [base, head]:
+            (tree / "src/freefall").mkdir(parents=True)
+            (tree / "tests").mkdir()
+            (tree / "pyproject.toml").write_text(
+                "[project]\ndependencies=[]\n[project.optional-dependencies]\ndev=[]\n"
+            )
+            (tree / "tests/test_common.py").write_text("def test_ok(): pass\n")
+        (head / "tests/test_new.py").write_text(
+            "import pytest\n"
+            "@pytest.mark.skipif(True, reason='other platform')\n"
+            "def test_other(): pass\n"
+            "def test_here(): pass\n"
+        )
+        cmd = [sys.executable, str(Path(pilot.__file__).resolve()), "tests", str(base), str(head)]
+
+        def run(*args):
+            return subprocess.run(
+                [*cmd, *args],
+                capture_output=True,
+                check=False,
+                timeout=30,
+                env={**os.environ, "GITHUB_STEP_SUMMARY": "", "PYTHONUTF8": "1"},
+            )
+
+        self.assertEqual(run().returncode, 1)
+        result = run("--paired")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"FFPAIR1 passed ", result.stdout)
+        self.assertIn(b"FFPAIR1 conditional ", result.stdout)
+        (head / "tests/test_common.py").write_text(
+            "import pytest\n@pytest.mark.skipif(True, reason='lost')\ndef test_ok(): pass\n"
+        )
+        self.assertEqual(run("--paired").returncode, 1)

@@ -1,15 +1,16 @@
 """Compare two trusted Freefall source snapshots without modifying their tests."""
 
 import argparse
-from collections import Counter
 import html
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import tomllib
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
 
 # Explicit IDs make a deleted or skipped safeguard visible.
 SAFETY = {
@@ -43,7 +44,7 @@ def run(root, *args, allowed=(0,)):
         env = dict(os.environ, HOME=home, USERPROFILE=home, PYTHONPATH=str(root / "src"),
                    PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="")
-        result = subprocess.run([sys.executable, *args], env=env, cwd=root, capture_output=True,
+        result = subprocess.run([sys.executable, *args], env=env, cwd=root, capture_output=True, check=False,
                                 encoding="utf-8", errors="replace", timeout=600)
     if result.returncode not in allowed:
         # Avoid publishing raw test output or environment data in a public workflow.
@@ -53,11 +54,27 @@ def run(root, *args, allowed=(0,)):
     return result
 
 
-def tests(root, selection):
+def tests(root, selection, *, conditional=False):
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / "outcomes.json"
         run(root, str(Path(__file__).resolve().with_name("collect_tests.py")), str(output), *selection)
-        return json.loads(output.read_text(encoding="utf-8"))
+        results = json.loads(output.read_text(encoding="utf-8"))
+        return results if conditional else normalize_skips(results)
+
+
+def normalize_skips(results):
+    return {node: "skipped" if outcome == "conditional" else outcome for node, outcome in results.items()}
+
+
+def additions(base, head, outcome):
+    return {node for node in head.keys() - base.keys() if head[node] == outcome}
+
+
+def platform_evidence(base, head):
+    """Match parameterized tests exactly without logging parameter values."""
+    for state in ("conditional", "passed"):
+        for node in sorted(additions(base, head, state)):
+            yield f"FFPAIR1 {state} {sha256(node.encode('utf-8')).hexdigest()}"
 
 
 def details(label, items):
@@ -69,24 +86,41 @@ def details(label, items):
     return f"\n<details><summary>{label} ({len(items)})</summary>\n\n<pre>" + "\n".join(rows) + "</pre>\n\n</details>\n"
 
 
-def compare(base, head):
+def compare(base, head, *, paired=False):
+    pending = additions(base, head, "conditional") if paired else set()
+    base, head = normalize_skips(base), normalize_skips(head)
     old = {name for name, state in base.items() if state == "failed"}
     failures = {name for name, state in head.items() if state == "failed"}
     added = failures - old
     lost = base.keys() - head.keys()
     skipped = {name for name, state in head.items() if state == "skipped" and base.get(name) != "skipped"}
+    skipped -= pending
     fixed = {name for name in old if head.get(name) == "passed"}
-    new_passes = {name for name in head.keys() - base.keys() if head[name] == "passed"}
+    new_passes = additions(base, head, "passed")
     report = ["| Revision | Passed | Failed | Skipped or xfail |", "|---|---:|---:|---:|"]
     for label, outcomes in (("Base", base), ("Candidate", head)):
         counts = Counter(outcomes.values())
         report.append(f"| {label} | {counts['passed']} | {counts['failed']} | {counts['skipped']} |")
-    report += ["", f"**New failures: {len(added)}** · {len(old & failures)} failing on both · "
-               f"{len(fixed)} now passing · Added passes: {len(new_passes)}",
-               f"{len(lost)} missing IDs · {len(skipped)} new skips · {len(EXCLUDE)} desktop exclusions"]
-    for label, items in (("New failures", added), ("Missing or renamed", lost),
-                         ("New skips", skipped), ("New passing tests", new_passes),
-                         ("Now passing", fixed), ("Failing on both", old & failures)):
+    skip_counts = f"{len(skipped)} new skips"
+    if paired:
+        skip_counts = f"{len(skipped)} blocking skips · {len(pending)} conditional additions"
+    report += [
+        "",
+        (
+            f"**New failures: {len(added)}** · {len(old & failures)} failing on both · "
+            f"{len(fixed)} now passing · Added passes: {len(new_passes)}"
+        ),
+        f"{len(lost)} missing IDs · {skip_counts} · {len(EXCLUDE)} desktop exclusions",
+    ]
+    for label, items in (
+        ("New failures", added),
+        ("Missing or renamed", lost),
+        ("New skips", skipped),
+        ("Conditional additions awaiting the other OS", pending),
+        ("New passing tests", new_passes),
+        ("Now passing", fixed),
+        ("Failing on both", old & failures),
+    ):
         if items:
             report.append(details(label, [node.split("[", 1)[0] for node in items]))
     return "\n".join(report), bool(added or lost or skipped)
@@ -126,7 +160,14 @@ def main():
     parser.add_argument("check", choices=["install", "safety", "tests", "lint", "types"])
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument(
+        "--paired",
+        action="store_true",
+        help="Defer new conditional skips to the fork's two-platform comparison",
+    )
     args = parser.parse_args()
+    if args.paired and args.check != "tests":
+        parser.error("--paired is only for the regression comparison")
     base, head = args.base.resolve(), args.candidate.resolve()
     if base == head or not all((path / "src/freefall").is_dir() for path in (base, head)):
         parser.error("Provide two distinct Freefall source trees")
@@ -139,15 +180,22 @@ def main():
         return 0
     if args.check == "tests":
         selection = ["tests", *("--deselect=" + node for node in EXCLUDE)]
-        report, failed = compare(tests(base, selection), tests(head, selection))
+        before = tests(base, selection)
+        after = tests(head, selection, conditional=args.paired)
+        report, failed = compare(before, after, paired=args.paired)
+        if args.paired:
+            for line in platform_evidence(before, after):
+                print(line)
     elif args.check == "safety":
         report, failed = safety(head)
     else:
         old, new = findings(base, args.check), findings(head, args.check)
         delta = new - old
-        report = (f"Advisory only. **{delta.total()} new findings** · {old.total()} on base · "
-                  f"{new.total()} on candidate · {(old - new).total()} removed\n"
-                  + details("New findings", list(delta.elements())))
+        report = (
+            f"Advisory only. **{delta.total()} new findings** · {old.total()} on base · "
+            f"{new.total()} on candidate · {(old - new).total()} removed\n"
+            + details("New findings", list(delta.elements()))
+        )
         failed = False
     markdown = f"## {args.check.title()} on {sys.platform}\n\n{report}\n"
     print(markdown)
