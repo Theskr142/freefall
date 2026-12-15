@@ -1,0 +1,135 @@
+name: My Freefall PR checks
+run-name: ${{ inputs.pr && format('Recheck PR {0}', inputs.pr) || 'Check new Freefall PR revisions' }}
+
+# Upstream receives pull_request events. Discover our open heads from the fork.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Optional upstream PR number to recheck, even if already tested
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-quality-queue
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  discover:
+    name: Find new revisions
+    if: github.repository == 'Theskr142/freefall' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
+    outputs:
+      rows: ${{ steps.find.outputs.rows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: find
+        name: Select open PRs from this fork and find their common ancestors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+        run: python .github/fork_checks/queue_prs.py discover
+
+  check:
+    needs: discover
+    if: needs.discover.outputs.rows != '[]'
+    name: PR ${{ matrix.pr.number }} / ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'Windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.rows) }}
+        platform: [Linux, Windows]
+    steps:
+      - name: Load the pinned comparison tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c4ac05dbc229b39994d78ddf8fa806ef92e9ed10
+          path: pilot
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Check out merge base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.pr.base }}
+          path: base
+          persist-credentials: false
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.pr.head }}
+          path: candidate
+          persist-credentials: false
+      - name: Verify commits
+        shell: bash
+        env:
+          BASE: ${{ matrix.pr.base }}
+          HEAD_SHA: ${{ matrix.pr.head }}
+          NUMBER: ${{ matrix.pr.number }}
+        run: |
+          set -eu
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
+          echo "## PR $NUMBER · $RUNNER_OS" >> "$GITHUB_STEP_SUMMARY"
+          echo "Base $BASE · Head $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install shared project dependencies
+        id: ready
+        run: python pilot/scripts/quality_pilot/pilot.py install base candidate
+      - name: Install advisory tools
+        if: runner.os == 'Linux'
+        id: tools
+        run: python -m pip install ruff==0.14.10 mypy==1.19.1 mypy-extensions==1.2.0 pathspec==1.1.1 librt==0.17.0
+      - name: Lint comparison (advisory)
+        if: "!cancelled() && steps.tools.outcome == 'success'"
+        run: python pilot/scripts/quality_pilot/pilot.py lint base candidate
+      - name: Type comparison (advisory)
+        if: "!cancelled() && steps.tools.outcome == 'success'"
+        run: python pilot/scripts/quality_pilot/pilot.py types base candidate
+      - name: Safety and privacy
+        if: "!cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success'"
+        run: python pilot/scripts/quality_pilot/pilot.py safety base candidate
+      - name: Regression comparison
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+        run: python pilot/scripts/quality_pilot/pilot.py tests base candidate
+
+  publish:
+    name: Record results on the fork
+    needs: [discover, check]
+    if: "!cancelled() && needs.discover.result == 'success' && needs.discover.outputs.rows != '[]'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record each revision using GitHub job results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROWS: ${{ needs.discover.outputs.rows }}
+        run: python .github/fork_checks/queue_prs.py publish
