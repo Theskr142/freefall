@@ -108,6 +108,23 @@ class PytestIntegration(unittest.TestCase):
         self.root = Path(tmp.name)
         self.file = self.root / "test_sample.py"
 
+    def test_snapshots_never_share_an_inherited_model_cache(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        self.file.write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "def test_model_cache():\n"
+            "    cache = Path(os.environ.get('FREEFALL_DATA_DIR', Path.home())) / 'catalog.json'\n"
+            "    assert not cache.exists()\n"
+            "    cache.write_text('sample')\n"
+        )
+        with patch.dict(os.environ, {"FREEFALL_DATA_DIR": str(shared)}):
+            for _ in range(2):
+                outcomes = pilot.tests(self.root, [self.file.name])
+                self.assertEqual(outcomes, {"test_sample.py::test_model_cache": "passed"})
+        self.assertEqual(list(shared.iterdir()), [])
+
     def test_reports_teardown_failure_and_skip(self):
         self.file.write_text(
             "import pytest\n"

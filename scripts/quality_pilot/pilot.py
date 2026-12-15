@@ -44,6 +44,8 @@ def run(root, *args, allowed=(0,)):
         env = dict(os.environ, HOME=home, USERPROFILE=home, PYTHONPATH=str(root / "src"),
                    PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="")
+        # This override takes precedence over the temporary home and the test's own config.
+        env.pop("FREEFALL_DATA_DIR", None)
         result = subprocess.run([sys.executable, *args], env=env, cwd=root, capture_output=True, check=False,
                                 encoding="utf-8", errors="replace", timeout=600)
     if result.returncode not in allowed:

@@ -72,7 +72,9 @@ python scripts/quality_pilot/pilot.py types base candidate
 
 The install step installs the shared project and development dependencies,
 without installing either source tree. Each test run uses its own source path,
-temporary home and interpreter process. This is environment separation, not a
-sandbox. To inspect an individual failure locally, run pytest in the affected
+temporary home and interpreter process. The runner clears an inherited
+`FREEFALL_DATA_DIR` for each subprocess so one revision cannot populate the
+other's model cache through that setting. The runner provides no sandbox.
+To inspect an individual failure locally, run pytest in the affected
 tree with `PYTHONPATH` set to its `src` directory. The pilot keeps raw test
 output out of public summaries.
