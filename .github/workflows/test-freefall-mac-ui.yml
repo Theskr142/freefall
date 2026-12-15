@@ -1,0 +1,40 @@
+name: Measure Mac app UI paths
+on:
+  push:
+    branches: ['test/freefall-mac-ui-3353e626']
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Toolchain and source checks
+        run: |
+          echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
+          make ci-swift-lint
+      - name: Release comparison and focused regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/measure-mac-ui.sh 2>&1 | tee "$RUNNER_TEMP/ui.log"
+          test "$(grep -c '^MAC_UI ' "$RUNNER_TEMP/ui.log")" -eq 21
+      - name: Release measurements and test diagnostics
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/report-mac-ui.py "$RUNNER_TEMP/ui.log"
+      - name: Full Swift gate
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ci-swift 2>&1 | tee "$RUNNER_TEMP/full.log"
+      - name: Swift test results
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/report-mac-ui.py "$RUNNER_TEMP/full.log"
