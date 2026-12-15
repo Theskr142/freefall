@@ -65,6 +65,18 @@ class Selection(unittest.TestCase):
             self.assertTrue(queue.checked(17, "a" * 40))
             self.assertFalse(queue.checked(18, "a" * 40))
 
+    @patch.object(queue, "checked", return_value=True)
+    @patch.object(queue, "merge_base")
+    def test_existing_checks_recover_pending_missing_or_stale_panels_only(self, merge_base, _):
+        recover: list[dict] = []
+        manifest = {"17": {"head": "a" * 40, "run": 42}, "18": {"head": "b" * 40, "run": 42},
+                    "19": {"head": "a" * 40, "run": None}}
+        rows, count = queue.plan([pull(n) for n in (17, 18, 19, 20)], recover=recover, reports=manifest)
+        self.assertEqual((rows, count), ([], 4))
+        self.assertEqual([item["number"] for item in recover], [18, 19, 20])
+        self.assertTrue(all(item["restore"] for item in recover))
+        merge_base.assert_not_called()
+
 
 class Publishing(unittest.TestCase):
     row = {"number": 17, "head": "a" * 40, "base": "b" * 40}

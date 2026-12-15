@@ -128,6 +128,20 @@ class BatchTests(TestCase):
         self.assertIn(report.PASSED, files["19/checks.svg"])
         self.assertNotIn("PR 350", files["19/checks.svg"])
 
+    def test_repair_uses_saved_jobs_without_marking_new_work_green(self):
+        self.selection[0]["restore"] = True
+        self.selection[2]["restore"] = True
+        self.before[19] = self.after[19] = "d" * 40
+        with (patch.object(report, "collect", return_value=collect()) as get,
+              patch.object(report, "previous_run", return_value=57) as status):
+            report.refresh("pending", self.selection)
+        status.assert_called_once_with(17, HEAD)
+        get.assert_called_once_with(17, 57, HEAD, None)
+        files = self.publish.call_args.args[0]
+        self.assertIn(report.PASSED, files["17/checks.svg"])
+        self.assertIn(report.PENDING, files["18/checks.svg"])
+        self.assertIn(report.PENDING, files["19/checks.svg"])
+
     def test_sync_uses_own_status_and_keeps_good_results_on_partial_failure(self):
         good = collect()
 

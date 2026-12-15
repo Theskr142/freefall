@@ -56,6 +56,8 @@ To rebuild the reports from existing fork statuses without rerunning the
 tests, use **Freefall PR reports** on the fork's main branch. A missing result
 can mean the PR is new or the branch has changed. Ambiguous job evidence is
 flagged for review. A failure in a different PR does not affect this PR's result.
+Normal scans also restore a missing, pending or outdated panel when a completed
+comparison is already recorded for that commit.
 
 After opening a PR, the author can append the following section once, replacing
 every NUMBER with the upstream PR number. Preserve the section during later

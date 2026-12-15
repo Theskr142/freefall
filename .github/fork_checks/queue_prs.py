@@ -1,5 +1,6 @@
 """Discover our upstream PRs and publish results only on their fork commits."""
 
+import base64
 import json
 import os
 import re
@@ -73,7 +74,7 @@ def merge_base(pr):
     return sha(subprocess.check_output(["git", "merge-base", target, head], text=True).strip())
 
 
-def plan(pulls, requested=None):
+def plan(pulls, requested=None, *, recover=None, reports=None):
     selected = []
     seen = set()
     for pr in pulls:
@@ -83,6 +84,12 @@ def plan(pulls, requested=None):
         seen.add(number)
         head = sha(pr["head"]["sha"])
         if not requested and checked(number, head):
+            # A previous comparison may have finished without a report, e.g.
+            # during a rollout. Repair it from the existing jobs, without
+            # spending two more runners or publishing a second commit status.
+            saved = (reports or {}).get(str(number), {})
+            if recover is not None and (saved.get("head") != head or not saved.get("run")):
+                recover.append({"number": number, "head": head, "restore": True})
             continue
         base = merge_base(pr)
         if base is None:
@@ -110,11 +117,20 @@ def discover():
     if manual and not re.fullmatch("[1-9][0-9]*", manual):
         raise ValueError("Enter an open PR number or leave the field empty")
     pulls = pages(f"repos/{UPSTREAM}/pulls?state=open&sort=created&direction=desc")
-    rows, scanned = plan(pulls, int(manual) if manual else None)
+    recover: list[dict] = []
+    reports = {}
+    if not manual:
+        try:
+            report_file = api(f"repos/{FORK}/contents/reports.json?ref=pr-results")
+            reports = json.loads(base64.b64decode(report_file["content"]))
+        except (subprocess.CalledProcessError, ValueError, KeyError):
+            print("Report index unavailable. Check revisions as usual and rebuild missing panels.")
+    rows, scanned = plan(pulls, int(manual) if manual else None, recover=recover, reports=reports)
     append("GITHUB_OUTPUT", "rows=" + json.dumps(rows, separators=(",", ":")))
+    append("GITHUB_OUTPUT", "panels=" + json.dumps(rows + recover, separators=(",", ":")))
     append("GITHUB_STEP_SUMMARY", f"## Fork checks\n\nScanned {scanned} open PRs from {OWNER}. "
            f"Selected {len(rows)} revisions.\n\n" + " · ".join(map(link, rows)))
-    print(f"Scanned {scanned} matching PRs. Selected {len(rows)}.")
+    print(f"Scanned {scanned} matching PRs. Selected {len(rows)}. Recovering {len(recover)} reports.")
 
 
 def publish(rows, jobs, run):

@@ -36,6 +36,7 @@ jobs:
       pull-requests: read
     outputs:
       rows: ${{ steps.find.outputs.rows }}
+      panels: ${{ steps.find.outputs.panels }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,7 +51,7 @@ jobs:
 
   pending_reports:
     needs: discover
-    if: needs.discover.outputs.rows != '[]'
+    if: needs.discover.outputs.panels != '[]'
     permissions:
       actions: read
       contents: write
@@ -59,7 +60,7 @@ jobs:
     uses: ./.github/workflows/fork-reports.yml
     with:
       source: pending
-      rows: ${{ needs.discover.outputs.rows }}
+      rows: ${{ needs.discover.outputs.panels }}
 
   check:
     needs: discover

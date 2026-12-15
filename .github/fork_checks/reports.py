@@ -221,7 +221,8 @@ def refresh(source, selected):
         head = heads[number]
         run = None
         expected_base = None
-        if source == "sync":
+        if source == "sync" or (source == "pending" and batch[number].get("restore")
+                               and sha(batch[number]["head"]) == head):
             run = previous_run(number, head)
         elif source != "pending" and sha(batch[number]["head"]) == head:
             run = int(source)
