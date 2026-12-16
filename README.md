@@ -4,7 +4,7 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
-| [#900](https://github.com/walidboulanouar/freefall/pull/900) | 096d16d0 | [Awaiting checks](./900/README.md) |
+| [#900](https://github.com/walidboulanouar/freefall/pull/900) | 096d16d0 | [No new test failures](./900/README.md) |
 | [#835](https://github.com/walidboulanouar/freefall/pull/835) | 68ba8502 | [No new test failures](./835/README.md) |
 | [#834](https://github.com/walidboulanouar/freefall/pull/834) | 41241a91 | [Review needed](./834/README.md) |
 | [#827](https://github.com/walidboulanouar/freefall/pull/827) | ac768b91 | [No new test failures](./827/README.md) |
@@ -17,14 +17,14 @@ Each report covers the commit shown and links to its job logs.
 | [#783](https://github.com/walidboulanouar/freefall/pull/783) | eb0871f8 | [No new test failures](./783/README.md) |
 | [#782](https://github.com/walidboulanouar/freefall/pull/782) | 55789639 | [No new test failures](./782/README.md) |
 | [#781](https://github.com/walidboulanouar/freefall/pull/781) | 1dd1bd4c | [Review needed](./781/README.md) |
-| [#779](https://github.com/walidboulanouar/freefall/pull/779) | c816feb8 | [Awaiting checks](./779/README.md) |
-| [#775](https://github.com/walidboulanouar/freefall/pull/775) | f90d6d90 | [Awaiting checks](./775/README.md) |
+| [#779](https://github.com/walidboulanouar/freefall/pull/779) | c816feb8 | [Review needed](./779/README.md) |
+| [#775](https://github.com/walidboulanouar/freefall/pull/775) | f90d6d90 | [Review needed](./775/README.md) |
 | [#773](https://github.com/walidboulanouar/freefall/pull/773) | 842a7ea1 | [No new test failures](./773/README.md) |
 | [#770](https://github.com/walidboulanouar/freefall/pull/770) | 0bef0e93 | [Review needed](./770/README.md) |
 | [#744](https://github.com/walidboulanouar/freefall/pull/744) | c5e5b842 | [No new test failures](./744/README.md) |
-| [#743](https://github.com/walidboulanouar/freefall/pull/743) | 21f6e237 | [Awaiting checks](./743/README.md) |
+| [#743](https://github.com/walidboulanouar/freefall/pull/743) | 21f6e237 | [Review needed](./743/README.md) |
 | [#741](https://github.com/walidboulanouar/freefall/pull/741) | 0f19836d | [No new test failures](./741/README.md) |
-| [#740](https://github.com/walidboulanouar/freefall/pull/740) | d5336b6c | [Awaiting checks](./740/README.md) |
+| [#740](https://github.com/walidboulanouar/freefall/pull/740) | d5336b6c | [No new test failures](./740/README.md) |
 | [#739](https://github.com/walidboulanouar/freefall/pull/739) | 9587c1d1 | [No new test failures](./739/README.md) |
 | [#738](https://github.com/walidboulanouar/freefall/pull/738) | 3f86fe5b | [No new test failures](./738/README.md) |
 | [#737](https://github.com/walidboulanouar/freefall/pull/737) | c00b6f37 | [No new test failures](./737/README.md) |
@@ -32,8 +32,8 @@ Each report covers the commit shown and links to its job logs.
 | [#734](https://github.com/walidboulanouar/freefall/pull/734) | 7169fa60 | [No new test failures](./734/README.md) |
 | [#731](https://github.com/walidboulanouar/freefall/pull/731) | ea753d7d | [No new test failures](./731/README.md) |
 | [#722](https://github.com/walidboulanouar/freefall/pull/722) | 4fa4938f | [No new test failures](./722/README.md) |
-| [#718](https://github.com/walidboulanouar/freefall/pull/718) | 997736be | [Awaiting checks](./718/README.md) |
-| [#717](https://github.com/walidboulanouar/freefall/pull/717) | c3a594d8 | [Awaiting checks](./717/README.md) |
+| [#718](https://github.com/walidboulanouar/freefall/pull/718) | 997736be | [Review needed](./718/README.md) |
+| [#717](https://github.com/walidboulanouar/freefall/pull/717) | c3a594d8 | [Review needed](./717/README.md) |
 | [#716](https://github.com/walidboulanouar/freefall/pull/716) | 90e9d824 | [No new test failures](./716/README.md) |
 | [#714](https://github.com/walidboulanouar/freefall/pull/714) | 69bc127f | [No new test failures](./714/README.md) |
 | [#711](https://github.com/walidboulanouar/freefall/pull/711) | debdc6e6 | [No new test failures](./711/README.md) |
