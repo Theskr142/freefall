@@ -15,7 +15,7 @@ if not errors and not tests:
     errors = [s[:280] for s in lines if s.startswith(("error:", "make:", "make[", "Swift/", "libc++abi:"))]
     if not errors:
         errors = ["No test summary. See " + log.stem + " build log."]
-if not times:
+if not times and not tests:
     print("::notice::" + log.stem + " " + str(sum(" passed after " in s for s in lines if "Test " in s)) + " test pass lines.")
 for i in range(0, len(times), 4):
     print("::notice::" + " | ".join(times[i : i + 4]))
