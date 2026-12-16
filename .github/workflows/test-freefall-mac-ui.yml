@@ -1,4 +1,4 @@
-name: Isolate the dry-run timing check from speech fixture setup
+name: Build the four Mac UI patches independently on macOS 26
 on:
   push:
     branches: ['test/freefall-mac-ui-3353e626']
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  swift26:
+  isolated:
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
@@ -19,9 +19,71 @@ jobs:
         run: |
           echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
           make ci-swift-lint
-      - name: Verify the exact same production files and control tests
+      - name: History saves at 98ea5b27
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          git diff --exit-code d6b9a6e3fafffccd91b4d35e3fd21d89f7386f24 HEAD -- app/Sources app/Tests/FreefallClientTests/FlightDispatchTests.swift app/Tests/FreefallAppTests/SpeechModelsTests.swift
-          echo "::notice::App tree $(git rev-parse HEAD:app)"
-      - name: Compare callback timing before and after moving only the audio fixtures
-        run: python3 scripts/mac-ui-actors.py
+          set -euo pipefail
+          revision=98ea5b278a48f4ca63554df1674a8ee508a32ecf
+          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          git restore --source="$revision" --worktree --staged -- app README.md
+          git diff --exit-code "$revision" -- app README.md
+          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
+          echo "::notice::write $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
+          make ci-swift-lint
+          app/scripts/test.sh --jobs 3 --filter 'HistoryWriterTests|aRestartedBrainStartsANewRecordForTheSameTaskID|stepsAndClocksIgnoreStaleRecordsFromHistory|olderHistoryFilesStillLoad' 2>&1 | tee "$RUNNER_TEMP/write.log"
+          grep -E 'Test run with 6 tests( in [0-9]+ suites?)? passed' "$RUNNER_TEMP/write.log"
+      - name: History saves results
+        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/write.log"
+      - name: History search at 90e9d824
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=90e9d824bc7d7208da04568743f9177656f4408e
+          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          git restore --source="$revision" --worktree --staged -- app README.md
+          git diff --exit-code "$revision" -- app README.md
+          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
+          echo "::notice::search $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
+          make ci-swift-lint
+          app/scripts/test.sh --jobs 3 --filter 'HistoryGroupingTests|historyDetailIgnoresASelectionHiddenBySearch' 2>&1 | tee "$RUNNER_TEMP/search.log"
+          grep -E 'Test run with 4 tests( in [0-9]+ suites?)? passed' "$RUNNER_TEMP/search.log"
+      - name: History search results
+        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/search.log"
+      - name: Popover at 7b2f3b42
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=7b2f3b42ff35c8898bbf719c38979b16422be41c
+          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          git restore --source="$revision" --worktree --staged -- app README.md
+          git diff --exit-code "$revision" -- app README.md
+          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
+          echo "::notice::recent $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
+          make ci-swift-lint
+          app/scripts/test.sh --jobs 3 --filter 'PopoverTasksTests|aRestartedBrainStartsANewRecordForTheSameTaskID|stepsAndClocksIgnoreStaleRecordsFromHistory|olderHistoryFilesStillLoad' 2>&1 | tee "$RUNNER_TEMP/recent.log"
+          grep -E 'Test run with 6 tests( in [0-9]+ suites?)? passed' "$RUNNER_TEMP/recent.log"
+      - name: Popover results
+        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/recent.log"
+      - name: Voice settings at 32155e1d
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=32155e1dfb8c39c42b362172c9c361fa820bef56
+          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          git restore --source="$revision" --worktree --staged -- app README.md
+          git diff --exit-code "$revision" -- app README.md
+          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
+          echo "::notice::voice $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
+          make ci-swift-lint
+          app/scripts/test.sh --jobs 3 --filter 'VoiceRateEditTests|SystemSpeechRateTests|escapeClearsInkAndStopsSpeech|sayLinesAreSpokenInDryRunAndBackgroundWithoutACloudKey|liveSessionsDoNotDoubleSpeak|cloudVoiceStreamsAndStartsOnTheFirstChunk|stopCancelsCloudPlayback|cloudErrorsFallBackAndNeverShowTheKey' 2>&1 | tee "$RUNNER_TEMP/voice.log"
+          grep -E 'Test run with 11 tests( in [0-9]+ suites?)? passed' "$RUNNER_TEMP/voice.log"
+      - name: Voice settings results
+        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/voice.log"
