@@ -78,27 +78,41 @@ def needs_platform_recheck(number, head, saved):
     )
 
 
-def merge_base(pr):
+def upstream_tip(branch):
+    # A pull list can describe a target older than a main commit just merged
+    # into the PR. Resolve the named upstream branch once per discovery.
+    ref = "refs/heads/" + branch
+    if subprocess.run(["git", "check-ref-format", ref], check=False).returncode:
+        raise ValueError("Invalid target branch")
+    subprocess.run(["git", "fetch", "--no-tags", "--no-recurse-submodules",
+                    f"https://github.com/{UPSTREAM}.git", ref], check=True)
+    return sha(subprocess.check_output(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], text=True).strip())
+
+
+def merge_base(pr, targets):
     # Only run a head that is still the tip of the named branch on our fork.
     ref = "refs/remotes/origin/" + pr["head"]["ref"]
     head = sha(pr["head"]["sha"])
-    target = sha(pr["base"]["sha"])
     if subprocess.run(["git", "check-ref-format", ref], check=False).returncode:
         raise ValueError("Invalid branch")
     current = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True, check=False)
     if current.returncode or current.stdout.strip() != head:
         return None  # Branch moved since checkout. Pick it up on the next scan.
-    if subprocess.run(["git", "cat-file", "-e", target], check=False).returncode:
-        subprocess.run(["git", "fetch", "--no-tags", f"https://github.com/{UPSTREAM}.git", target], check=True)
-    return sha(subprocess.check_output(["git", "merge-base", target, head], text=True).strip())
+    branch = pr["base"]["ref"]
+    if branch not in targets:
+        targets[branch] = upstream_tip(branch)
+    return sha(subprocess.check_output(["git", "merge-base", targets[branch], head], text=True).strip())
 
 
 def plan(pulls, requested=None, *, recover=None, reports=None):
     selected = []
+    targets = {}
     seen = set()
+    if isinstance(requested, int):
+        requested = {requested}
     for pr in pulls:
         number = int(pr["number"])
-        if not ours(pr) or number in seen or (requested and number != requested):
+        if not ours(pr) or number in seen or (requested is not None and number not in requested):
             continue
         seen.add(number)
         head = sha(pr["head"]["sha"])
@@ -110,15 +124,15 @@ def plan(pulls, requested=None, *, recover=None, reports=None):
             if recover is not None and (saved.get("head") != head or not saved.get("run")):
                 recover.append({"number": number, "head": head, "restore": True})
             continue
-        base = merge_base(pr)
+        base = merge_base(pr, targets)
         if base is None:
             print(f"PR {number} changed during discovery. Deferring.")
             continue
         selected.append({"number": number, "base": base, "head": head})
         if len(selected) == BATCH:
             break
-    if requested and not selected:
-        raise ValueError("No matching open PR with a current fork branch")
+    if requested is not None and len(selected) != len(requested):
+        raise ValueError("Each requested PR must be open with a current fork branch")
     return selected, len(seen)
 
 
@@ -133,8 +147,13 @@ def append(name, text):
 
 def discover():
     manual = os.getenv("PR_NUMBER", "").strip()
-    if manual and not re.fullmatch("[1-9][0-9]*", manual):
-        raise ValueError("Enter an open PR number or leave the field empty")
+    # Combine explicit rechecks in a single run of the shared queue. Never
+    # expand a bad list to an unrestricted scan or silently run a subset.
+    if manual and not re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", manual):
+        raise ValueError("Enter comma-separated PR numbers or leave the field empty")
+    requested = {int(n) for n in manual.split(",")} if manual else None
+    if requested and len(requested) > BATCH:
+        raise ValueError(f"Request at most {BATCH} different PRs")
     pulls = pages(f"repos/{UPSTREAM}/pulls?state=open&sort=created&direction=desc")
     recover: list[dict] = []
     reports = {}
@@ -144,7 +163,7 @@ def discover():
             reports = json.loads(base64.b64decode(report_file["content"]))
         except (subprocess.CalledProcessError, ValueError, KeyError):
             print("Report index unavailable. Check revisions as usual and rebuild missing panels.")
-    rows, scanned = plan(pulls, int(manual) if manual else None, recover=recover, reports=reports)
+    rows, scanned = plan(pulls, requested, recover=recover, reports=reports)
     append("GITHUB_OUTPUT", "rows=" + json.dumps(rows, separators=(",", ":")))
     append("GITHUB_OUTPUT", "panels=" + json.dumps(rows + recover, separators=(",", ":")))
     append("GITHUB_STEP_SUMMARY", f"## Fork checks\n\nScanned {scanned} open PRs from {OWNER}. "

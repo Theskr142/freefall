@@ -1,5 +1,7 @@
 """Offline tests for the fork's Actions queue."""
 
+import json
+import os
 import subprocess
 import unittest
 from typing import ClassVar
@@ -14,7 +16,7 @@ def pull(number=17, owner=queue.OWNER, source=queue.FORK, head="a" * 40):
         "state": "open",
         "user": {"login": owner},
         "head": {"sha": head, "repo": {"full_name": source}, "ref": "fix/one"},
-        "base": {"sha": "b" * 40, "repo": {"full_name": queue.UPSTREAM}},
+        "base": {"ref": "main", "sha": "b" * 40, "repo": {"full_name": queue.UPSTREAM}},
     }
 
 
@@ -38,7 +40,7 @@ class Selection(unittest.TestCase):
         self.assertEqual((count, len(rows)), (1, 1))
         self.assertEqual(checked.call_args_list, [call(17, "a" * 40), call(17, "d" * 40)])
         self.assertEqual(rows[0]["head"], "d" * 40)
-        merge_base.assert_called_once_with(update)
+        merge_base.assert_called_once_with(update, {})
 
     @patch.object(queue, "merge_base", return_value=None)
     def test_moving_branch_waits(self, _):
@@ -50,6 +52,61 @@ class Selection(unittest.TestCase):
         with self.assertRaises(ValueError):
             queue.plan([pull(12), pull(17, owner="another")], requested=17)
         self.assertEqual(queue.plan([pull(12), pull(17)], requested=17)[0][0]["number"], 17)
+
+    @patch.object(queue, "checked", return_value=False)
+    @patch.object(queue, "upstream_tip", side_effect=["c" * 40, "d" * 40, "e" * 40])
+    def test_pin_the_live_tip_per_target_per_scan(self, tip, _):
+        # Old list SHA b predates the upstream commit merged into each PR.
+        current = subprocess.CompletedProcess([], 0, "a" * 40)
+        other = pull(19)
+        other["base"]["ref"] = "release/1"
+        with (patch.object(queue.subprocess, "run", return_value=current),
+              patch.object(queue.subprocess, "check_output", return_value="f" * 40) as git):
+            rows, _ = queue.plan([pull(), pull(18), other])
+            queue.plan([pull()])
+        self.assertEqual(tip.call_args_list, [call("main"), call("release/1"), call("main")])
+        self.assertEqual(git.call_args_list, [
+            call(["git", "merge-base", target * 40, "a" * 40], text=True) for target in "ccde"
+        ])
+        self.assertEqual([row["base"] for row in rows], ["f" * 40] * 3)
+
+    @patch.object(queue, "upstream_tip")
+    def test_no_target_fetch_for_checked_or_moved_heads(self, tip):
+        with patch.object(queue, "checked", return_value=True):
+            self.assertEqual(queue.plan([pull()])[0], [])
+        with (patch.object(queue, "checked", return_value=False),
+              patch.object(queue.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "d" * 40))):
+            self.assertEqual(queue.plan([pull()])[0], [])
+        tip.assert_not_called()
+
+    def test_bad_target_or_fetch_failure_never_uses_old_sha(self):
+        with self.assertRaisesRegex(ValueError, "Invalid target"):
+            queue.upstream_tip("../invalid")
+        ok = subprocess.CompletedProcess([], 0)
+        with (patch.object(queue.subprocess, "run", side_effect=[ok, subprocess.CalledProcessError(1, "git")]),
+              patch.object(queue.subprocess, "check_output") as resolve):
+            with self.assertRaises(subprocess.CalledProcessError):
+                queue.upstream_tip("main")
+            resolve.assert_not_called()
+
+    @patch.object(queue, "append")
+    @patch.object(queue, "pages", return_value=[pull(17), pull(18), pull(19)])
+    @patch.object(queue, "merge_base", return_value="d" * 40)
+    def test_one_manual_batch_only_checks_the_requested_heads(self, merge, _, append):
+        with patch.dict(os.environ, PR_NUMBER="17,19,17"):
+            queue.discover()
+        rows = json.loads(append.call_args_list[0].args[1].removeprefix("rows="))
+        self.assertEqual([r["number"] for r in rows], [17, 19])
+        self.assertEqual(merge.call_count, 2)
+        with self.assertRaises(ValueError):
+            queue.plan([pull(17), pull(19, owner="another")], requested={17, 19})
+
+    def test_invalid_manual_list_fails_before_discovery(self):
+        for value in ("17,", "17,0", ",17", "17,*", "17..19", "17, 19", ",".join(map(str, range(1, queue.BATCH + 2)))):
+            with patch.dict(os.environ, PR_NUMBER=value), patch.object(queue, "pages") as pages:
+                with self.assertRaises(ValueError):
+                    queue.discover()
+                pages.assert_not_called()
 
     def test_full_sha_required(self):
         for value in ("abc", "a" * 40 + "x", "../branch", "f" * 39 + "\n"):
