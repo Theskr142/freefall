@@ -1,4 +1,4 @@
-name: Check the combined app on a second Mac image
+name: Repeat the full Swift gate on main and the Mac UI changes
 on:
   push:
     branches: ['test/freefall-mac-ui-3353e626']
@@ -19,38 +19,14 @@ jobs:
         run: |
           echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
           make ci-swift-lint
-      - name: Core, app and speech tests without the four onboarding image renders
-        id: broader
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::notice::Verified app tree $(git rev-parse HEAD:app) on $(sw_vers -productVersion)"
-          test "$(git rev-parse HEAD:app)" = d0ff514685486e98604511ed678eeb0eb4c3d66c
-          app/scripts/test.sh --jobs 3 --filter 'FreefallAppTests|FreefallCoreTests|SystemSpeechRateTests|escapeClearsInkAndStopsSpeech|sayLinesAreSpokenInDryRunAndBackgroundWithoutACloudKey|liveSessionsDoNotDoubleSpeak|cloudVoiceStreamsAndStartsOnTheFirstChunk|stopCancelsCloudPlayback|cloudErrorsFallBackAndNeverShowTheKey' --skip 'everyOnboardingScreenGivesVoiceOverLabelsAndHints|skipIsNeverOfferedOnTheDisclosureOrPermissions|theDisclosureShownIsTheDisclosureTextWordForWord|theAgentPageOffersSignedInAccountsBeforeManualSetup' 2>&1 | tee "$RUNNER_TEMP/broader.log"
-          grep -E 'Test run with [1-9][0-9][0-9]+ tests passed' "$RUNNER_TEMP/broader.log"
-      - name: Report the selected test results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/broader.log"
-      - name: Full Swift gate with all app changes, including the rendering tests
-        id: full
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          make ci-swift 2>&1 | tee "$RUNNER_TEMP/full.log"
-      - name: Report the full test results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/full.log"
-      - name: Recheck a failed gate against unmodified upstream
-        if: ${{ !cancelled() && steps.full.outcome == 'failure' }}
+      - name: Prepare unchanged upstream in a separate directory
         shell: bash
         run: |
           set -euo pipefail
           base=3353e6265c6103ae8f437257df86f4077e17bda8
-          git restore --source="$base" --worktree --staged -- app
-          git diff --exit-code "$base" -- app
-          git diff --exit-code "$base" -- Makefile
-          make ci-swift 2>&1 | tee "$RUNNER_TEMP/baseline.log"
-      - name: Report baseline findings
-        if: ${{ !cancelled() && steps.full.outcome == 'failure' }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/baseline.log"
+          test "$(git rev-parse HEAD:app)" = d0ff514685486e98604511ed678eeb0eb4c3d66c
+          git diff --exit-code "$base" -- Makefile app/Tests/FreefallClientTests/FlightDispatchTests.swift app/Tests/FreefallAppTests/SpeechModelsTests.swift
+          mkdir "$RUNNER_TEMP/upstream"
+          git archive "$base" | tar -xf - -C "$RUNNER_TEMP/upstream"
+      - name: Three full gates per revision, then serial and targeted controls
+        run: python3 scripts/mac-ui-controls.py
