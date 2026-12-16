@@ -390,12 +390,14 @@ struct SettingsView: View {
                 }
                 .disabled(!state.voiceOn)
                 .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
-                Picker("Voice", selection: $state.voiceName) {
-                    Text("Default").tag("")
+                Group {
                     if state.voiceEngine == .system {
-                        ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                        SystemVoicePicker(selection: $state.voiceName)
                     } else {
-                        ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
+                        Picker("Voice", selection: $state.voiceName) {
+                            Text("Default").tag("")
+                            ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
+                        }
                     }
                 }
                 .disabled(!state.voiceOn)
@@ -403,7 +405,7 @@ struct SettingsView: View {
                     Text("Rate").accessibilityHidden(true)
                     Spacer()
                     Text("Slow").font(T.caption).foregroundStyle(P.ink3)
-                    Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
+                    VoiceRateSlider(rate: $state.voiceRate).frame(width: 150)
                         .accessibilityLabel("Speech rate")
                     Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                 }
