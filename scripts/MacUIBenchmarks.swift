@@ -1,6 +1,8 @@
 // Fork-only. Invoke on a Mac using scripts/measure-mac-ui.sh.
 // Timings are for the production Swift data paths. No window, input, model or audio is started.
 import AVFoundation
+import Combine
+import FreefallCore
 import Foundation
 import FreefallClient
 import Testing
@@ -100,15 +102,15 @@ struct MacUIBenchmarks {
         return result
     }
 
-    private typealias Results = (rows: [TaskRecord], groups: [(String, [TaskRecord])])
+    private typealias Results = (rows: [TaskRecord], groups: [(String, [HistoryView.Row])])
 
     @inline(never) private func history(_ tasks: [TaskRecord], _ term: String, _ changed: Bool,
                                        clicked: String? = nil, prepared: Results? = nil) -> Int {
         let visible = prepared?.rows ?? HistoryView.filter(tasks, matching: term)
-        let selected: TaskRecord?, groups: [(String, [TaskRecord])]
         if changed {
-            groups = prepared?.groups ?? HistoryView.groups(visible)
-            selected = HistoryView.detailTask(from: visible, selection: clicked ?? tasks.last?.id)
+            let groups = prepared?.groups ?? HistoryView.groups(visible)
+            let selected = HistoryView.detailTask(from: visible, selection: clicked ?? tasks.last?.id)
+            return groups.reduce(selected?.title.utf8.count ?? 0) { $0 &* 31 &+ $1.1.count }
         } else {
             let cal = Calendar.current
             var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []
@@ -117,12 +119,22 @@ struct MacUIBenchmarks {
                 else if cal.isDateInYesterday(t.started) { yesterday.append(t) }
                 else { earlier.append(t) }
             }
-            groups = [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
+            let groups = [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
             let detail = HistoryView.filter(tasks, matching: term)
             let selection = clicked ?? tasks.last?.id
-            selected = detail.first { $0.id == selection } ?? detail.first { $0.state != "active" } ?? detail.first
+            let selected = detail.first { $0.id == selection } ?? detail.first { $0.state != "active" } ?? detail.first
+            return groups.reduce(selected?.title.utf8.count ?? 0) { $0 &* 31 &+ $1.1.count }
         }
-        return groups.reduce(selected?.title.utf8.count ?? 0) { $0 &* 31 &+ $1.1.count }
+    }
+
+    // A conservative comparison of just the detail pane. Neither side groups the list.
+    @inline(never) private func detailOnly(_ tasks: [TaskRecord], _ term: String, _ selection: String?, _ visible: [TaskRecord]?) -> Int {
+        if let visible {
+            return HistoryView.detailTask(from: visible, selection: selection)?.title.utf8.count ?? 0
+        }
+        let filtered = HistoryView.filter(tasks, matching: term)
+        let selected = filtered.first { $0.id == selection } ?? filtered.first { $0.state != "active" } ?? filtered.first
+        return selected?.title.utf8.count ?? 0
     }
 
     private func lists() throws {
@@ -163,6 +175,9 @@ struct MacUIBenchmarks {
             pair("history \(n) four matched selections", 3,
                  old: { ids.reduce(0) { $0 &+ history(rows, "draft", false, clicked: $1) } },
                  new: { ids.reduce(0) { $0 &+ history(rows, "draft", true, clicked: $1, prepared: results) } })
+            pair("history \(n) detail only", 6,
+                 old: { ids.reduce(0) { $0 &+ detailOnly(rows, "draft", $1, nil) } },
+                 new: { ids.reduce(0) { $0 &+ detailOnly(rows, "draft", $1, visible) } })
             let prefixes = ["d", "dr", "dra", "draf", "draft"]
             pair("history \(n) five prefixes", 3,
                  old: { prefixes.reduce(0) { $0 &+ history(rows, $1, false) } },
@@ -234,6 +249,103 @@ struct MacUIBenchmarks {
         }
     }
 
+    private final class Book: ObservableObject {
+        @Published var tasks: [TaskRecord] = []
+    }
+
+    // Include the cost of changing a live @Published task array while a save
+    // can still hold an older version. Each event reaches the real TaskBook.
+    private func eventBursts() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let session = "s_0123456789abcdef0123456789abcdef"
+        var source = records(200)
+        let finished = source[0].ended!
+        let finalStep = source[0].steps[0]
+        let blank = Step(id: finalStep.id, line: finalStep.line, text: finalStep.text, status: .done, via: finalStep.via)
+        source[0].steps = []
+        source[0].ended = nil
+        source[0].state = "queued"
+        var expected = source
+        expected[0].state = "done"
+        expected[0].ended = finished
+        expected[0].steps = [finalStep]
+        let active = TaskUpdated(taskID: "0", state: "active", title: source[0].title)
+        let done = TaskUpdated(taskID: "0", state: "done", title: source[0].title)
+        let book = Book()
+        var publications = 0
+        let observations = book.$tasks.sink { _ in publications += 1 }
+        defer { observations.cancel() }
+        for count in [0, 25] {
+            let previous = (0..<count).map { TaskUpdated(taskID: String($0 + 1), state: "done", title: source[$0 + 1].title) }
+            var a: [Double] = [], b: [Double] = [], all: [Double] = [], totals: [Double] = []
+            var writes = 0
+            let writer = HistoryWriter { data in
+                try data.write(to: url, options: .atomic)
+                writes += 1
+            }
+            func trial(_ changed: Bool, sample: Bool) throws {
+                book.tasks = source
+                writes = 0
+                try JSONEncoder().encode(source).write(to: url, options: .atomic)
+                func save() throws {
+                    if changed {
+                        writer.save(book.tasks)
+                    } else {
+                        try JSONEncoder().encode(Array(book.tasks.prefix(200))).write(to: url, options: .atomic)
+                    }
+                }
+                func apply(_ event: TaskUpdated) throws {
+                    TaskBook.update(event, session: session, mode: "dry-run", in: &book.tasks, now: finished)
+                    try save()
+                }
+                let start = DispatchTime.now().uptimeNanoseconds
+                for t in previous { try apply(t) }
+                try apply(active)
+                TaskBook.record(blank, session: session, in: &book.tasks)
+                let (i, j) = TaskBook.stepIndex(cmd: blank.id, session: session, in: book.tasks)!
+                publications = 0
+                if changed {
+                    var step = book.tasks[i].steps[j]
+                    step.see = finalStep.see
+                    step.send = finalStep.send
+                    step.think = finalStep.think
+                    step.act = finalStep.act
+                    step.app = finalStep.app
+                    step.check = finalStep.check
+                    book.tasks[i].steps[j] = step
+                } else {
+                    book.tasks[i].steps[j].see = finalStep.see
+                    book.tasks[i].steps[j].send = finalStep.send
+                    book.tasks[i].steps[j].think = finalStep.think
+                    book.tasks[i].steps[j].act = finalStep.act
+                    book.tasks[i].steps[j].app = finalStep.app
+                    book.tasks[i].steps[j].check = finalStep.check
+                }
+                let clockPublications = publications
+                try save()
+                for t in previous { try apply(t) }
+                try apply(done)
+                let caller = micros(start)
+                if changed { writer.flush() }
+                let total = micros(start)
+                #expect(clockPublications == (changed ? 1 : 6))
+                let decoded = try JSONDecoder().decode([TaskRecord].self, from: Data(contentsOf: url))
+                #expect(decoded == expected)
+                if sample {
+                    if changed { b.append(caller); all.append(total); totals.append(Double(writes)) }
+                    else { a.append(total) }
+                }
+            }
+            for i in 0...9 {
+                try trial(i.isMultiple(of: 2), sample: i > 0)
+                try trial(!i.isMultiple(of: 2), sample: i > 0)
+            }
+            report("writer events \(count * 2 + 3) caller", a, b)
+            report("writer events \(count * 2 + 3) incl flush", a, all, " median writes \(median(totals))")
+        }
+    }
+
     private func voice() {
         let original = ClientSession(config: SessionConfig())
         let candidate = ClientSession(config: SessionConfig())
@@ -273,17 +385,26 @@ struct MacUIBenchmarks {
             let after = (candidate.speaker as? SystemSpeech)?.utterance("Example")?.rate
             #expect(before != nil && before == after)
         }
+        func originalVoices() -> [(id: String, name: String)] {
+            AVSpeechSynthesisVoice.speechVoices()
+                .sorted { ($0.language, $0.name) < ($1.language, $1.name) }
+                .map { ($0.identifier, "\($0.name) (\($0.language))") }
+        }
         let installed = InstalledVoices()
+        let reference = originalVoices()
+        #expect(reference.map(\.id) == installed.choices.map(\.id))
+        #expect(reference.map(\.name) == installed.choices.map(\.name))
         let count = installed.choices.count
         pair("system voices \(count) warm list", 10,
-             old: { SystemSpeech.voices.count }, new: { installed.choices.count })
+             old: { originalVoices().count }, new: { installed.choices.count })
         pair("system voices \(count) initial list", 1,
-             old: { SystemSpeech.voices.count }, new: { InstalledVoices().choices.count })
+             old: { originalVoices().count }, new: { InstalledVoices().choices.count })
     }
 
     @Test func compare() throws {
         try lists()
         try persistence()
+        try eventBursts()
         voice()
     }
 }

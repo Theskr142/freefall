@@ -15,21 +15,31 @@ struct HistoryView: View {
         query.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
 
+    /// The section and the detail pane share the same immutable list.
+    /// Keep the original identity without copying whole tasks into sections.
+    struct Row: Identifiable {
+        let id: String
+        let index: Int
+    }
+
     /// Compute the local day boundaries once for the whole list. Starting
     /// just before midnight also works when yesterday was 23 or 25 hours.
-    static func groups(_ visible: [TaskRecord], now: Date = Date(), calendar: Calendar = .current) -> [(String, [TaskRecord])] {
+    static func groups(_ visible: [TaskRecord], now: Date = Date(), calendar: Calendar = .current) -> [(String, [Row])] {
         guard !visible.isEmpty else { return [] }
-        guard let day = calendar.dateInterval(of: .day, for: now) else { return [("Earlier", visible)] }
+        guard let day = calendar.dateInterval(of: .day, for: now) else {
+            return [("Earlier", visible.indices.map { Row(id: visible[$0].id, index: $0) })]
+        }
         let yesterdayStart = calendar.startOfDay(for: day.start.addingTimeInterval(-1))
-        var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []
+        var today: [Row] = [], yesterday: [Row] = [], earlier: [Row] = []
         for index in visible.indices {
             let started = visible[index].started
+            let row = Row(id: visible[index].id, index: index)
             if started >= day.start && started < day.end {
-                today.append(visible[index])
+                today.append(row)
             } else if started >= yesterdayStart && started < day.start {
-                yesterday.append(visible[index])
+                yesterday.append(row)
             } else {
-                earlier.append(visible[index])
+                earlier.append(row)
             }
         }
         return [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
@@ -37,7 +47,7 @@ struct HistoryView: View {
 
     static func detailTask(from tasks: [TaskRecord], matching query: String = "", selection: String?) -> TaskRecord? {
         let visible = filter(tasks, matching: query)
-        if let selection, let task = visible.first(where: { $0.id == selection }) { return task }
+        if let selection, let index = visible.indices.first(where: { visible[$0].id == selection }) { return visible[index] }
         return visible.first { $0.state != "active" } ?? visible.first
     }
 
@@ -49,13 +59,13 @@ struct HistoryView: View {
         }
     }
 
-    private func columns(_ visible: [TaskRecord], groups: [(String, [TaskRecord])], selection: Binding<String?>) -> some View {
+    private func columns(_ visible: [TaskRecord], groups: [(String, [Row])], selection: Binding<String?>) -> some View {
         let selected = Self.detailTask(from: visible, selection: selection.wrappedValue)
         return NavigationSplitView {
             List(selection: selection) {
                 ForEach(groups, id: \.0) { g in
                     Section(g.0) {
-                        ForEach(g.1) { t in row(t).tag(t.id) }
+                        ForEach(g.1) { item in row(visible[item.index]).tag(item.id) }
                     }
                 }
             }

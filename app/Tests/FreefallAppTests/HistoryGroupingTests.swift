@@ -23,7 +23,20 @@ struct HistoryGroupingTests {
             let groups = HistoryView.groups(tasks, now: start, calendar: calendar)
             #expect(groups.map(\.0) == ["Today", "Yesterday", "Earlier"])
             #expect(groups.map { $0.1.map(\.id) } == [["today", "late"], ["last", "first"], ["before", "future"]])
+            for row in groups.flatMap({ $0.1 }) {
+                #expect(tasks[row.index].id == row.id)
+            }
         }
+    }
+
+    @Test func sectionIndicesReferToTheSearchResults() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let tasks = [task("hidden", date), task("find-1", date), task("find-2", date.addingTimeInterval(-86400 * 3))]
+        let visible = HistoryView.filter(tasks, matching: "find")
+        let rows = HistoryView.groups(visible, now: date).flatMap { $0.1 }
+        #expect(rows.map(\.id) == ["find-1", "find-2"])
+        #expect(rows.map { visible[$0.index] } == Array(tasks.dropFirst()))
+        #expect(HistoryView.detailTask(from: visible, selection: "hidden") == visible.first)
     }
 
     @Test func searchAndDetailKeepOriginalOrderEvenAcrossSections() {

@@ -98,9 +98,11 @@ public final class SystemSpeech: SpeechEngine {
 
     /// Installed voices for the Settings picker: (identifier, "Name (language)").
     public static var voices: [(id: String, name: String)] {
+        // Ask AVFoundation for each name and language once, outside the sort.
         AVSpeechSynthesisVoice.speechVoices()
+            .map { (id: $0.identifier, name: $0.name, language: $0.language) }
             .sorted { ($0.language, $0.name) < ($1.language, $1.name) }
-            .map { ($0.identifier, "\($0.name) (\($0.language))") }
+            .map { ($0.id, "\($0.name) (\($0.language))") }
     }
 }
 
