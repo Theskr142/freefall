@@ -25,10 +25,10 @@ with the baseline. A red job can indicate a setup error. This does not exercise
 Rust, Swift, macOS or physical hardware.
 
 If either revision has `tests/test_local_speech_wave.py`, both use the
-`local-stt` NumPy pin (2.5.5) on Windows and Linux. Only the binary NumPy
-wheel is added. The recognizer stays mocked and no models are downloaded.
-The first scan with this change rechecks the original seven-skip result for
-#704 once. A later report for the same revision follows the usual rules.
+`local-stt` NumPy pin (2.5.5) for the Windows and Linux regression tests.
+The runner installs only the binary wheel after the advisory comparisons
+because the NumPy stubs use newer syntax than the project's Python 3.11
+type-checking target. The recognizer stays mocked and no models are downloaded.
 
 For a newly added test that skips during setup under an active boolean
 `pytest.mark.skipif`, the fork checks whether the same new case passed on the

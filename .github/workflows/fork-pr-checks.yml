@@ -110,15 +110,7 @@ jobs:
           echo "Base $BASE · Head $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Install shared project dependencies
         id: ready
-        shell: bash
-        run: |
-          set -eu
-          python pilot/scripts/quality_pilot/pilot.py install base candidate
-          # The speech array tests need only the local-stt NumPy pin. Share
-          # the same wheel across both revisions without installing models.
-          if [[ -f base/tests/test_local_speech_wave.py || -f candidate/tests/test_local_speech_wave.py ]]; then
-            python -m pip install --only-binary=:all: --no-deps numpy==2.5.5
-          fi
+        run: python pilot/scripts/quality_pilot/pilot.py install base candidate
       - name: Install advisory tools
         if: runner.os == 'Linux'
         id: tools
@@ -134,7 +126,15 @@ jobs:
         run: python pilot/scripts/quality_pilot/pilot.py safety base candidate
       - name: Regression comparison
         if: "!cancelled() && steps.ready.outcome == 'success'"
-        run: python pilot/scripts/quality_pilot/pilot.py tests base candidate --paired
+        shell: bash
+        run: |
+          set -eu
+          # The speech tests need the local-stt NumPy pin on both revisions.
+          # Its stubs use 3.12 syntax, so keep them out of the 3.11 type check.
+          if [[ -f base/tests/test_local_speech_wave.py || -f candidate/tests/test_local_speech_wave.py ]]; then
+            python -m pip install --only-binary=:all: --no-deps numpy==2.5.5
+          fi
+          python pilot/scripts/quality_pilot/pilot.py tests base candidate --paired
 
   reports:
     needs: [discover, check, pending_reports]

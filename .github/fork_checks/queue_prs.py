@@ -63,22 +63,17 @@ def needs_platform_recheck(number, head, saved):
     """Rerun legacy skip-only alerts once. Never reinterpret a prior job as passing."""
     if saved.get("head") != head or saved.get("verdict") != "Review needed" or not saved.get("run"):
         return False
-    # Discovery already fetches all branches, including the published panels.
+    # Discovery already fetches all branches. New reports say "blocking skips"
+    # or "unverified", so this can only select the old comparison format.
     report = subprocess.run(
         ["git", "show", f"refs/remotes/origin/pr-results:{number}/README.md"],
         capture_output=True, encoding="utf-8", check=False,
     )
     if report.returncode or f"/commit/{head})" not in report.stdout:
         return False
-    # Both jobs in this report lacked NumPy. Match the original run only,
-    # so a subsequent failure on the same revision cannot queue itself again.
-    numpy_gap = (
-        number == 704 and saved["run"] == 49686467600
-        and report.stdout.count("| 0 new failures · 0 missing IDs · 7 blocking skips |") == 2
-    )
     return (
         "9 of 9 passed" in report.stdout
-        and (numpy_gap or re.search(r"\| 0 new failures · 0 missing IDs · [1-9]\d* new skips \|", report.stdout) is not None)
+        and re.search(r"\| 0 new failures · 0 missing IDs · [1-9]\d* new skips \|", report.stdout) is not None
         and not re.search(r"\b[1-9]\d* (?:new failures|missing IDs)\b", report.stdout)
     )
 
