@@ -1,4 +1,4 @@
-name: Measure the final app paths and test each change
+name: Check the combined app on a second Mac image
 on:
   push:
     branches: ['test/freefall-mac-ui-3353e626']
@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 jobs:
-  release:
-    runs-on: macos-15-intel
+  swift26:
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -19,107 +19,38 @@ jobs:
         run: |
           echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
           make ci-swift-lint
-      - name: Release comparison and focused regressions
+      - name: Core, app and speech tests without the four onboarding image renders
+        id: broader
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/measure-mac-ui.sh 2>&1 | tee "$RUNNER_TEMP/ui.log"
-          test "$(grep -c '^MAC_UI ' "$RUNNER_TEMP/ui.log")" -eq 35
-      - name: Release measurements and test diagnostics
+          echo "::notice::Verified app tree $(git rev-parse HEAD:app) on $(sw_vers -productVersion)"
+          test "$(git rev-parse HEAD:app)" = d0ff514685486e98604511ed678eeb0eb4c3d66c
+          app/scripts/test.sh --jobs 3 --filter 'FreefallAppTests|FreefallCoreTests|SystemSpeechRateTests|escapeClearsInkAndStopsSpeech|sayLinesAreSpokenInDryRunAndBackgroundWithoutACloudKey|liveSessionsDoNotDoubleSpeak|cloudVoiceStreamsAndStartsOnTheFirstChunk|stopCancelsCloudPlayback|cloudErrorsFallBackAndNeverShowTheKey' --skip 'everyOnboardingScreenGivesVoiceOverLabelsAndHints|skipIsNeverOfferedOnTheDisclosureOrPermissions|theDisclosureShownIsTheDisclosureTextWordForWord|theAgentPageOffersSignedInAccountsBeforeManualSetup' 2>&1 | tee "$RUNNER_TEMP/broader.log"
+          grep -E 'Test run with [1-9][0-9][0-9]+ tests passed' "$RUNNER_TEMP/broader.log"
+      - name: Report the selected test results
         if: ${{ !cancelled() }}
-        run: |
-          python3 scripts/report-mac-ui.py "$RUNNER_TEMP/ui.log"
-  isolated:
-    needs: release
-    if: ${{ !cancelled() }}
-    runs-on: macos-15-intel
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 24
-      - name: Toolchain and source checks
-        run: |
-          echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
-          make ci-swift-lint
-      - name: History saves at 98ea5b27
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/broader.log"
+      - name: Full Swift gate with all app changes, including the rendering tests
+        id: full
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          revision=98ea5b278a48f4ca63554df1674a8ee508a32ecf
-          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
-          git restore --source="$revision" --worktree --staged -- app
-          git diff --exit-code "$revision" -- app
-          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
-          echo "::notice::write $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
-          make ci-swift-lint
-          app/scripts/test.sh --jobs 3 --filter 'HistoryWriterTests|aRestartedBrainStartsANewRecordForTheSameTaskID|stepsAndClocksIgnoreStaleRecordsFromHistory|olderHistoryFilesStillLoad' 2>&1 | tee "$RUNNER_TEMP/write.log"
-          grep -F 'Test run with 6 tests passed' "$RUNNER_TEMP/write.log"
-      - name: History saves results
+          make ci-swift 2>&1 | tee "$RUNNER_TEMP/full.log"
+      - name: Report the full test results
         if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/write.log"
-      - name: History search at 90e9d824
-        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/full.log"
+      - name: Recheck a failed gate against unmodified upstream
+        if: ${{ !cancelled() && steps.full.outcome == 'failure' }}
         shell: bash
         run: |
           set -euo pipefail
-          revision=90e9d824bc7d7208da04568743f9177656f4408e
-          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
-          git restore --source="$revision" --worktree --staged -- app
-          git diff --exit-code "$revision" -- app
-          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
-          echo "::notice::search $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
-          make ci-swift-lint
-          app/scripts/test.sh --jobs 3 --filter 'HistoryGroupingTests|historyDetailIgnoresASelectionHiddenBySearch' 2>&1 | tee "$RUNNER_TEMP/search.log"
-          grep -F 'Test run with 4 tests passed' "$RUNNER_TEMP/search.log"
-      - name: History search results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/search.log"
-      - name: Popover at 7b2f3b42
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          revision=7b2f3b42ff35c8898bbf719c38979b16422be41c
-          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
-          git restore --source="$revision" --worktree --staged -- app
-          git diff --exit-code "$revision" -- app
-          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
-          echo "::notice::recent $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
-          make ci-swift-lint
-          app/scripts/test.sh --jobs 3 --filter 'PopoverTasksTests|aRestartedBrainStartsANewRecordForTheSameTaskID|stepsAndClocksIgnoreStaleRecordsFromHistory|olderHistoryFilesStillLoad' 2>&1 | tee "$RUNNER_TEMP/recent.log"
-          grep -F 'Test run with 6 tests passed' "$RUNNER_TEMP/recent.log"
-      - name: Popover results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/recent.log"
-      - name: Voice settings at 5df6484f
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          revision=5df6484ffbe7d329206053919f644d7192fb7c9d
-          test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
-          git restore --source="$revision" --worktree --staged -- app
-          git diff --exit-code "$revision" -- app
-          test "$(git ls-files --others --exclude-standard -- app/Sources app/Tests | wc -l)" -eq 0
-          echo "::notice::voice $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
-          make ci-swift-lint
-          app/scripts/test.sh --jobs 3 --filter 'VoiceRateEditTests|SystemSpeechRateTests|escapeClearsInkAndStopsSpeech|sayLinesAreSpokenInDryRunAndBackgroundWithoutACloudKey|liveSessionsDoNotDoubleSpeak|cloudVoiceStreamsAndStartsOnTheFirstChunk|stopCancelsCloudPlayback|cloudErrorsFallBackAndNeverShowTheKey' 2>&1 | tee "$RUNNER_TEMP/voice.log"
-          grep -F 'Test run with 11 tests passed' "$RUNNER_TEMP/voice.log"
-      - name: Voice settings results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/voice.log"
-      - name: Combined app and core suites
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          git restore --source=HEAD --worktree --staged -- app
-          git diff --exit-code HEAD -- app
-          app/scripts/test.sh --jobs 3 --filter 'FreefallAppTests|FreefallCoreTests' 2>&1 | tee "$RUNNER_TEMP/app-core.log"
-          grep -E 'Test run with [1-9][0-9]+ tests passed' "$RUNNER_TEMP/app-core.log"
-      - name: App and core results
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/app-core.log"
+          base=3353e6265c6103ae8f437257df86f4077e17bda8
+          git restore --source="$base" --worktree --staged -- app
+          git diff --exit-code "$base" -- app
+          git diff --exit-code "$base" -- Makefile
+          make ci-swift 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+      - name: Report baseline findings
+        if: ${{ !cancelled() && steps.full.outcome == 'failure' }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/baseline.log"
