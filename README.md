@@ -4,6 +4,18 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
+| [#718](https://github.com/walidboulanouar/freefall/pull/718) | 843a4c27 | [Awaiting checks](./718/README.md) |
+| [#717](https://github.com/walidboulanouar/freefall/pull/717) | 25da33de | [Awaiting checks](./717/README.md) |
+| [#716](https://github.com/walidboulanouar/freefall/pull/716) | 90e9d824 | [Awaiting checks](./716/README.md) |
+| [#714](https://github.com/walidboulanouar/freefall/pull/714) | 69bc127f | [Awaiting checks](./714/README.md) |
+| [#711](https://github.com/walidboulanouar/freefall/pull/711) | debdc6e6 | [Awaiting checks](./711/README.md) |
+| [#710](https://github.com/walidboulanouar/freefall/pull/710) | f0945d66 | [Awaiting checks](./710/README.md) |
+| [#709](https://github.com/walidboulanouar/freefall/pull/709) | 6b073e26 | [Awaiting checks](./709/README.md) |
+| [#707](https://github.com/walidboulanouar/freefall/pull/707) | 2dbeeed5 | [Awaiting checks](./707/README.md) |
+| [#706](https://github.com/walidboulanouar/freefall/pull/706) | 553bb096 | [Awaiting checks](./706/README.md) |
+| [#705](https://github.com/walidboulanouar/freefall/pull/705) | 85e1a26c | [Awaiting checks](./705/README.md) |
+| [#704](https://github.com/walidboulanouar/freefall/pull/704) | d46aa673 | [Awaiting checks](./704/README.md) |
+| [#702](https://github.com/walidboulanouar/freefall/pull/702) | 8ed1efac | [Awaiting checks](./702/README.md) |
 | [#701](https://github.com/walidboulanouar/freefall/pull/701) | 98ea5b27 | [No new test failures](./701/README.md) |
 | [#700](https://github.com/walidboulanouar/freefall/pull/700) | d1fbf431 | [No new test failures](./700/README.md) |
 | [#699](https://github.com/walidboulanouar/freefall/pull/699) | 2cd88954 | [No new test failures](./699/README.md) |
