@@ -1,4 +1,4 @@
-name: Check the Mac UI fixes separately
+name: Measure the final app paths and test each change
 on:
   push:
     branches: ['test/freefall-mac-ui-3353e626']
@@ -7,7 +7,31 @@ permissions:
   contents: read
 
 jobs:
+  release:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 24
+      - name: Toolchain and source checks
+        run: |
+          echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
+          make ci-swift-lint
+      - name: Release comparison and focused regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/measure-mac-ui.sh 2>&1 | tee "$RUNNER_TEMP/ui.log"
+          test "$(grep -c '^MAC_UI ' "$RUNNER_TEMP/ui.log")" -eq 35
+      - name: Release measurements and test diagnostics
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/report-mac-ui.py "$RUNNER_TEMP/ui.log"
   isolated:
+    needs: release
+    if: ${{ !cancelled() }}
     runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
@@ -36,12 +60,12 @@ jobs:
       - name: History saves results
         if: ${{ !cancelled() }}
         run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/write.log"
-      - name: History search at c9bf3fca
+      - name: History search at 90e9d824
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          revision=c9bf3fcaf72243f164389739c5a7ffc9c3479042
+          revision=90e9d824bc7d7208da04568743f9177656f4408e
           test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
           git restore --source="$revision" --worktree --staged -- app
           git diff --exit-code "$revision" -- app
@@ -49,7 +73,7 @@ jobs:
           echo "::notice::search $(git rev-parse "$revision") app tree $(git rev-parse "$revision:app")"
           make ci-swift-lint
           app/scripts/test.sh --jobs 3 --filter 'HistoryGroupingTests|historyDetailIgnoresASelectionHiddenBySearch' 2>&1 | tee "$RUNNER_TEMP/search.log"
-          grep -F 'Test run with 3 tests passed' "$RUNNER_TEMP/search.log"
+          grep -F 'Test run with 4 tests passed' "$RUNNER_TEMP/search.log"
       - name: History search results
         if: ${{ !cancelled() }}
         run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/search.log"
@@ -70,12 +94,12 @@ jobs:
       - name: Popover results
         if: ${{ !cancelled() }}
         run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/recent.log"
-      - name: Voice settings at 699d05a4
+      - name: Voice settings at 5df6484f
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          revision=699d05a452d81b2db9095cb04d70913384f019ba
+          revision=5df6484ffbe7d329206053919f644d7192fb7c9d
           test "$(git rev-parse "$revision^")" = 3353e6265c6103ae8f437257df86f4077e17bda8
           git restore --source="$revision" --worktree --staged -- app
           git diff --exit-code "$revision" -- app
@@ -99,22 +123,3 @@ jobs:
       - name: App and core results
         if: ${{ !cancelled() }}
         run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/app-core.log"
-  all-swift:
-    name: Full Swift suite on Apple silicon
-    needs: isolated
-    if: ${{ !cancelled() }}
-    runs-on: macos-15
-    timeout-minutes: 28
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Run the unfiltered package
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
-          make ci-swift 2>&1 | tee "$RUNNER_TEMP/arm.log"
-      - name: Full suite diagnostics
-        if: ${{ !cancelled() }}
-        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/arm.log"

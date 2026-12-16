@@ -17,8 +17,8 @@ if not errors and not tests:
         errors = ["No test summary. See " + log.stem + " build log."]
 if not times and not tests:
     print("::notice::" + log.stem + " " + str(sum(" passed after " in s for s in lines if "Test " in s)) + " test pass lines.")
-for i in range(0, len(times), 4):
-    print("::notice::" + " | ".join(times[i : i + 4]))
+for i in range(0, len(times), 5):
+    print("::notice::" + " | ".join(times[i : i + 5]))
 for result in tests[-1:]:
     print("::notice::" + log.stem + " " + result)
 for line in list(dict.fromkeys(errors))[:3]:

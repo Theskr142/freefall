@@ -346,6 +346,61 @@ struct MacUIBenchmarks {
         }
     }
 
+    @inline(never) private func readRate(_ value: Double) -> Int { Int((value * 1000).rounded()) }
+
+    // Include the published rate and isolated UserDefaults. Read back each
+    // preview so this measures all updates, even in a release build.
+    private func savedRate() throws {
+        let suite = "ai.freefall.rate-bench.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let otherSuite = suite + ".other"
+        let otherDefaults = try #require(UserDefaults(suiteName: otherSuite))
+        defer { otherDefaults.removePersistentDomain(forName: otherSuite) }
+        let before = AppState(store: defaults), after = AppState(store: otherDefaults)
+        for state in [before, after] {
+            state.voiceEngine = .system
+            state.voiceName = ""
+            state.voiceOn = true
+            state.voiceRate = 0
+        }
+        let initial = ClientSession(config: SessionConfig())
+        let candidate = ClientSession(config: SessionConfig())
+        initial.setSpeech(before.speechSettings, key: { nil })
+        candidate.setSpeech(after.speechSettings, key: { nil })
+        let values = (1...60).map { Double($0) / 60 }
+        after.session = candidate
+        func drag(_ changed: Bool) -> Int {
+            // Attach the candidate for the real settings didSet. For upstream
+            // run the original session swap after the same defaults write.
+            let state = changed ? after : before
+            let store = changed ? otherDefaults : defaults
+            let start = state.voiceRate
+            let forward = start == 0
+            var edit = VoiceRateEdit()
+            var checksum = 0
+            if changed { edit.begin(start) }
+            for position in values {
+                let value = forward ? position : 1 - position
+                if changed {
+                    edit.change(value) { state.voiceRate = $0 }
+                    checksum += readRate(edit.preview ?? state.voiceRate)
+                } else {
+                    state.voiceRate = value
+                    initial.speakLive = state.liveVoice
+                    initial.speaker?.stop()
+                    initial.speaker = Speech.make(state.speechSettings, openAIKey: { nil })
+                    checksum += readRate(state.voiceRate)
+                }
+            }
+            if changed { edit.finish(start) { state.voiceRate = $0 } }
+            precondition(state.voiceRate == (forward ? 1 : 0) && store.double(forKey: "voiceRate") == state.voiceRate)
+            return checksum
+        }
+        pair("voice 60 edits (saved setting)", 1, samples: 9, old: { drag(false) }, new: { drag(true) })
+        after.session = nil
+    }
+
     private func voice() {
         let original = ClientSession(config: SessionConfig())
         let candidate = ClientSession(config: SessionConfig())
@@ -405,6 +460,7 @@ struct MacUIBenchmarks {
         try lists()
         try persistence()
         try eventBursts()
+        try savedRate()
         voice()
     }
 }
