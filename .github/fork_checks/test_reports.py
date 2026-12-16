@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -146,6 +147,16 @@ class PublicationTests(TestCase):
 
 class PairedTests(TestCase):
     a, b = "1" * 64, "2" * 64
+
+    def test_verify_the_set_of_added_passes_per_platform_without_listing_ids(self):
+        verdict, base, rows = pair(paired_log("win32", [self.b, self.a]), paired_log("linux", [self.a]))
+        rendered = report.render(704, HEAD, verdict, base, rows)
+        for platform, ids in (("Windows", [self.a, self.b]), ("Linux", [self.a])):
+            digest = sha256("\n".join(ids).encode("ascii")).hexdigest()
+            row = next(line for line in rendered["README.md"].splitlines() if f"[{platform}]" in line)
+            self.assertIn(f"<!-- added-passes-sha256 {digest} -->", row)
+            self.assertNotIn(digest, rendered["checks.svg"])
+            self.assertNotIn(self.a, row)
 
     def test_linux_skip_needs_the_exact_added_windows_pass_and_vice_versa(self):
         win = paired_log("win32", [self.a], [self.b])

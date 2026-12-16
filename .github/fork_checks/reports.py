@@ -9,6 +9,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from hashlib import sha256
 from typing import NamedTuple
 
 from queue_prs import FORK, UPSTREAM, api, append, context, ours, pages, sha
@@ -145,6 +146,11 @@ def collect(number, run_id, head, expected_base=None, *, require_paired=False):
         short, details, alert, proof = comparison(data, platform)
         if proof is not None:
             proofs[platform] = proof
+            if proof.passed:
+                # Verify the exact added cases against an offline run without
+                # exposing test names, parameters or individual IDs in the panel.
+                digest = sha256("\n".join(sorted(proof.passed)).encode("ascii")).hexdigest()
+                details += f" <!-- added-passes-sha256 {digest} -->"
         if alert:
             verdict = REVIEW
         rows.append((platform, short, details, link))

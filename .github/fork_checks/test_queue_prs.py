@@ -90,6 +90,30 @@ class Selection(unittest.TestCase):
         self.assertEqual(queue.plan([pull()], reports=saved)[0], [])
 
     @patch.object(queue, "checked", return_value=True)
+    @patch.object(queue, "merge_base", return_value="b" * 40)
+    @patch.object(queue.subprocess, "run")
+    def test_recheck_only_the_original_missing_numpy_report(self, run, merge_base, checked):
+        head = "a" * 40
+        original = {"head": head, "verdict": "Review needed", "run": 49686467600}
+        row = "| 0 new failures · 0 missing IDs · 7 blocking skips |\n"
+        report = f"/commit/{head})\n{row}{row}| 9 of 9 passed |"
+        for number, saved, body, expected in [
+            (704, original, report, 1),
+            (704, dict(original, run=49686467601), report, 0),
+            (704, dict(original, head="f" * 40), report, 0),
+            (704, dict(original, verdict="No new test failures"), report, 0),
+            (705, original, report, 0),
+            (704, original, report.replace(row, "", 1), 0),
+            (704, original, report.replace("9 of 9", "8 of 9"), 0),
+            (704, original, report.replace(head, "b" * 40), 0),
+        ]:
+            with self.subTest(number=number, saved=saved, body=body):
+                run.return_value = subprocess.CompletedProcess([], 0, body)
+                rows, _ = queue.plan([pull(number, head=head)], reports={str(number): saved})
+                self.assertEqual(len(rows), expected)
+        merge_base.assert_called_once()
+
+    @patch.object(queue, "checked", return_value=True)
     @patch.object(queue, "merge_base")
     def test_existing_checks_recover_pending_missing_or_stale_panels_only(self, merge_base, _):
         recover: list[dict] = []

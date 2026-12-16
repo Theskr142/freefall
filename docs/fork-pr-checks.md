@@ -24,12 +24,23 @@ are shown in the job summaries. A green comparison can include failures shared
 with the baseline. A red job can indicate a setup error. This does not exercise
 Rust, Swift, macOS or physical hardware.
 
+If either revision has `tests/test_local_speech_wave.py`, both use the
+`local-stt` NumPy pin (2.5.5) on Windows and Linux. Only the binary NumPy
+wheel is added. The recognizer stays mocked and no models are downloaded.
+The first scan with this change rechecks the original seven-skip result for
+#704 once. A later report for the same revision follows the usual rules.
+
 For a newly added test that skips during setup under an active boolean
 `pytest.mark.skipif`, the fork checks whether the same new case passed on the
 other OS. It matches the full pytest ID, including parameters, using SHA-256
 digests from both jobs for the same PR, base and head. A Windows-only test
 that passes on Windows can therefore skip on Linux. Open the report to see
 which platform verified the case.
+
+To check exactly which new cases passed, compare the `added-passes-sha256`
+comment in each platform's raw README row with the SHA-256 of its sorted
+`FFPAIR1 passed` hashes, one hash per line, joined with LF and no final LF.
+Rows without added passes omit it. This does not change the verdict.
 
 Two successful jobs still need a verified comparison. An unmatched conditional
 skip, a test skipped on both platforms, an unconditional new skip, a new
