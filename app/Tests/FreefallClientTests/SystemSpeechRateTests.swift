@@ -2,7 +2,8 @@ import AVFoundation
 import Testing
 @testable import FreefallClient
 
-@MainActor
+// Create the audio fixtures one at a time without occupying the UI actor.
+@Suite(.serialized)
 struct SystemSpeechRateTests {
     @Test func systemRateChangesReuseTheSynthesizerForNewUtterancesOnly() throws {
         let session = ClientSession(config: SessionConfig())
