@@ -8,11 +8,11 @@ struct PopoverTasks {
     private(set) var recent: [TaskRecord] = []
 
     init(_ tasks: [TaskRecord]) {
-        for task in tasks {
-            if task.state == "active" {
-                if current == nil { current = task }
+        for index in tasks.indices {
+            if tasks[index].state == "active" {
+                if current == nil { current = tasks[index] }
             } else if recent.count < 3 {
-                recent.append(task)
+                recent.append(tasks[index])
             }
             if current != nil && recent.count == 3 { break }
         }
@@ -27,7 +27,6 @@ struct PopoverView: View {
     @FocusState var askFocused: Bool
 
     var body: some View {
-        let tasks = PopoverTasks(state.tasks)
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
             if let note = state.brainNote, state.status != .connected {
@@ -52,12 +51,12 @@ struct PopoverView: View {
                 Divider().overlay(P.hairline)
                 answerCard(a).padding(14)
             }
-            if let t = tasks.current {
+            if let t = state.current {
                 Divider().overlay(P.hairline)
                 now(t).padding(14)
             }
             Divider().overlay(P.hairline)
-            recent(tasks.recent).padding(14)
+            recent.padding(14)
             Divider().overlay(P.hairline)
             footer.padding(.horizontal, 14).padding(.vertical, 9)
         }
@@ -326,13 +325,13 @@ struct PopoverView: View {
         .accessibilityValue("\(s.status.rawValue), \(String(format: "%.1f", total / 1000)) seconds")
     }
 
-    func recent(_ records: [TaskRecord]) -> some View {
+    var recent: some View {
         VStack(alignment: .leading, spacing: 6) {
             SectionHeader(text: "Recent", trailing: AnyView(Button("See all", action: openHistory).buttonStyle(LinkButton())))
-            if records.isEmpty {
+            if state.recent.isEmpty {
                 Text("Nothing yet. Ask for something above.").font(T.callout).foregroundStyle(P.ink2).frame(height: 26)
             }
-            ForEach(records) { t in
+            ForEach(state.recent) { t in
                 HStack(spacing: 8) {
                     StepGlyph(status: t.landed ? .done : .failed)
                     Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)

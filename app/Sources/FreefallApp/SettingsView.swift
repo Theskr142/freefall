@@ -405,6 +405,7 @@ struct SettingsView: View {
                     Spacer()
                     Text("Slow").font(T.caption).foregroundStyle(P.ink3)
                     VoiceRateSlider(rate: $state.voiceRate).frame(width: 150)
+                        .accessibilityLabel("Speech rate")
                     Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                 }
                 .disabled(!state.voiceOn)

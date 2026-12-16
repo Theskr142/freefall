@@ -6,4 +6,4 @@ dest=app/Tests/FreefallAppTests/MacUIBenchmarks.swift
 test ! -e "$dest"
 cp scripts/MacUIBenchmarks.swift "$dest"
 trap 'rm -f "$dest"' EXIT
-app/scripts/test.sh -c release --jobs 3 --filter 'MacUIBenchmarks|HistoryWriterTests|HistoryGroupingTests|PopoverTasksTests|VoiceRateEditTests|historyDetailIgnoresASelectionHiddenBySearch'
+app/scripts/test.sh -c release --jobs 3 --filter 'MacUIBenchmarks|HistoryWriterTests|HistoryGroupingTests|PopoverTasksTests|VoiceRateEditTests|SystemSpeechRateTests|historyDetailIgnoresASelectionHiddenBySearch'

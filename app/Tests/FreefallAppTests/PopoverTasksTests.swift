@@ -3,6 +3,28 @@ import Testing
 @testable import FreefallApp
 
 struct PopoverTasksTests {
+    @MainActor @Test func thePopoverReflectsTaskAndStepEdits() throws {
+        let suite = "ai.freefall.popover-tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = AppState(store: defaults)
+        state.tasks = [TaskRecord(id: "1", title: "First", state: "active",
+                                  started: Date(timeIntervalSince1970: 0), mode: "dry-run")]
+        #expect(state.current?.title == "First" && state.recent.isEmpty)
+        state.draft = "Other request"
+        #expect(state.current?.title == "First")
+        state.tasks[0].title = "Renamed"
+        #expect(state.current?.title == "Renamed")
+        state.tasks[0].steps.append(Step(id: "1", line: "scroll", text: "Scrolled", status: .done))
+        #expect(state.current?.steps.count == 1)
+        state.tasks[0].steps[0].check = 25
+        #expect(state.current?.steps.first?.check == 25)
+        state.tasks[0].state = "done"
+        #expect(state.current == nil && state.recent == state.tasks)
+        state.tasks = []
+        #expect(state.current == nil && state.recent.isEmpty)
+    }
+
     @Test func retainsTheFirstActiveAndThreeNonActiveTasksInOrder() {
         let cases = [
             [], ["active"], ["done", "queued"], ["active", "active", "done", "stopped", "queued", "done"],

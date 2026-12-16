@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 12
       - name: Toolchain and source checks
         run: |
           echo "::notice::$(sw_vers -productVersion) $(uname -m) $(swift --version | head -1)"
@@ -23,18 +24,35 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/measure-mac-ui.sh 2>&1 | tee "$RUNNER_TEMP/ui.log"
-          test "$(grep -c '^MAC_UI ' "$RUNNER_TEMP/ui.log")" -eq 21
+          test "$(grep -c '^MAC_UI ' "$RUNNER_TEMP/ui.log")" -eq 28
       - name: Release measurements and test diagnostics
         if: ${{ !cancelled() }}
         run: |
           python3 scripts/report-mac-ui.py "$RUNNER_TEMP/ui.log"
-      - name: Full Swift gate
+      - name: Full gate on unmodified upstream
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
+          base="$RUNNER_TEMP/baseline"
+          mkdir -p "$base"
+          git archive 3353e6265c6103ae8f437257df86f4077e17bda8 | tar -xf - -C "$base"
+          cd "$base"
+          make ci-swift 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+      - name: Upstream test results
+        if: ${{ !cancelled() }}
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/baseline.log"
+      - name: Full gate with all four changes on the same runner
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/baseline"
+          git archive HEAD app | tar -xf - -C "$base"
+          diff -qr app/Sources "$base/app/Sources"
+          diff -qr app/Tests "$base/app/Tests"
+          cd "$base"
           make ci-swift 2>&1 | tee "$RUNNER_TEMP/full.log"
       - name: Swift test results
         if: ${{ !cancelled() }}
-        run: |
-          python3 scripts/report-mac-ui.py "$RUNNER_TEMP/full.log"
+        run: python3 scripts/report-mac-ui.py "$RUNNER_TEMP/full.log"

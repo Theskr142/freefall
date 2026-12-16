@@ -8,13 +8,21 @@ log = Path(sys.argv[1])
 lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
 times = [s.removeprefix("MAC_UI ") for s in lines if s.startswith("MAC_UI ")]
 tests = [s for s in lines if "Test run with" in s or "Test run failed" in s]
-errors = [s[:350] for s in lines if ": error:" in s or "recorded an issue" in s or "fatal error:" in s]
+markers = [": error:", "recorded an issue", "fatal error:", "Target device architecture is nil",
+           "Assertion failed", "failed with", "signal code", "swift-runtime: failed"]
+errors = [s[:340] for s in lines if any(m in s for m in markers)]
+if not errors and not tests:
+    errors = [s[:280] for s in lines if s.startswith(("error:", "make:", "make[", "Swift/", "libc++abi:"))]
+    if not errors:
+        errors = ["No test summary. See " + log.stem + " build log."]
+if not times:
+    print("::notice::" + log.stem + " " + str(sum(" passed after " in s for s in lines if "Test " in s)) + " test pass lines.")
 for i in range(0, len(times), 4):
     print("::notice::" + " | ".join(times[i : i + 4]))
 for result in tests[-1:]:
-    print("::notice::" + result)
+    print("::notice::" + log.stem + " " + result)
 for line in list(dict.fromkeys(errors))[:3]:
-    print("::error::" + line.replace("%", "%25"))
+    print("::error::" + log.stem + " " + line.replace("%", "%25"))
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
     if times:
         print("### Optimized Swift measurements\n", file=summary)

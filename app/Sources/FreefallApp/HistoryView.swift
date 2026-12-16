@@ -5,8 +5,11 @@ import SwiftUI
 /// (See, Send, Think, Act, App, Check). 780 x 520.
 struct HistoryView: View {
     @ObservedObject var state: AppState
-    @ViewState var selection: String?
     @ViewState var query = ""
+
+    var filtered: [TaskRecord] {
+        Self.filter(state.tasks, matching: query)
+    }
 
     static func filter(_ tasks: [TaskRecord], matching query: String) -> [TaskRecord] {
         query.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
@@ -19,13 +22,14 @@ struct HistoryView: View {
         guard let day = calendar.dateInterval(of: .day, for: now) else { return [("Earlier", visible)] }
         let yesterdayStart = calendar.startOfDay(for: day.start.addingTimeInterval(-1))
         var today: [TaskRecord] = [], yesterday: [TaskRecord] = [], earlier: [TaskRecord] = []
-        for t in visible {
-            if t.started >= day.start && t.started < day.end {
-                today.append(t)
-            } else if t.started >= yesterdayStart && t.started < day.start {
-                yesterday.append(t)
+        for index in visible.indices {
+            let started = visible[index].started
+            if started >= day.start && started < day.end {
+                today.append(visible[index])
+            } else if started >= yesterdayStart && started < day.start {
+                yesterday.append(visible[index])
             } else {
-                earlier.append(t)
+                earlier.append(visible[index])
             }
         }
         return [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
@@ -38,11 +42,18 @@ struct HistoryView: View {
     }
 
     var body: some View {
-        let visible = Self.filter(state.tasks, matching: query)
-        let selected = Self.detailTask(from: visible, selection: selection)
-        NavigationSplitView {
-            List(selection: $selection) {
-                ForEach(Self.groups(visible), id: \.0) { g in
+        let visible = filtered
+        let groups = Self.groups(visible)
+        HistorySelection { selection in
+            columns(visible, groups: groups, selection: selection)
+        }
+    }
+
+    private func columns(_ visible: [TaskRecord], groups: [(String, [TaskRecord])], selection: Binding<String?>) -> some View {
+        let selected = Self.detailTask(from: visible, selection: selection.wrappedValue)
+        return NavigationSplitView {
+            List(selection: selection) {
+                ForEach(groups, id: \.0) { g in
                     Section(g.0) {
                         ForEach(g.1) { t in row(t).tag(t.id) }
                     }
@@ -60,7 +71,7 @@ struct HistoryView: View {
         .tint(P.canopy)
         .frame(width: 780, height: 520)
         .onAppear {
-            if selection == nil { selection = selected?.id }
+            if selection.wrappedValue == nil { selection.wrappedValue = selected?.id }
         }
     }
 
@@ -191,6 +202,15 @@ struct HistoryView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Action \(n), \(s.text), \(String(format: "%.1f", total / 1000)) seconds: think \(Int(s.think ?? 0)) milliseconds, act \(Int(s.act ?? 0))")
     }
+}
+
+/// A row click only changes this view. The filtered list and its sections
+/// stay in the parent until the query or app state changes.
+private struct HistorySelection<Columns: View>: View {
+    @ViewState var selection: String?
+    let columns: (Binding<String?>) -> Columns
+
+    var body: some View { columns($selection) }
 }
 
 /// Amber diagonal stripes for time spent waiting on a confirmation.

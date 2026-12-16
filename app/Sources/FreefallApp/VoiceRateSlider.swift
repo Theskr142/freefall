@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Changing the saved rate rebuilds the session's speech engine. Keep a
+/// Changing the saved rate resets the session's speech. Keep a
 /// drag local to the slider, and pass through edits without a drag (keys
 /// and accessibility controls) immediately.
 struct VoiceRateEdit {
