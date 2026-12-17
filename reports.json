@@ -230,8 +230,8 @@
   "1869": {
     "base": null,
     "head": "5a7dc01f0989259b03a4f1ab177341d0b1c3f18e",
-    "run": 50075396379,
-    "verdict": "Review needed"
+    "run": null,
+    "verdict": "Awaiting checks"
   },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
@@ -1238,8 +1238,8 @@
   "693": {
     "base": null,
     "head": "909cca680483acdd77700720dba7afa8ad5b862b",
-    "run": 50075396379,
-    "verdict": "Review needed"
+    "run": null,
+    "verdict": "Awaiting checks"
   },
   "694": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
