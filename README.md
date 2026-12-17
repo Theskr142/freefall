@@ -4,6 +4,7 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
+| [#1990](https://github.com/walidboulanouar/freefall/pull/1990) | 8fd7885d | [Awaiting checks](./1990/README.md) |
 | [#1970](https://github.com/walidboulanouar/freefall/pull/1970) | 86cf8cd5 | [No new test failures](./1970/README.md) |
 | [#1969](https://github.com/walidboulanouar/freefall/pull/1969) | 14cc8447 | [No new test failures](./1969/README.md) |
 | [#1962](https://github.com/walidboulanouar/freefall/pull/1962) | cdf363ee | [No new test failures](./1962/README.md) |
