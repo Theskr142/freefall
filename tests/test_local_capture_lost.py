@@ -154,6 +154,48 @@ async def test_retries_wait_longer_each_time_and_stop_on_close(s, backends):
     assert len(backends.made) == made and s.frames_held is not None
 
 
+@run
+async def test_a_long_outage_keeps_retrying_at_the_longest_wait(s, backends):
+    """Hours of a locked screen: the wait stops doubling at 5 s and a retry is
+    always scheduled, so capture still comes back on its own. Past about
+    1,000 tries, 2**tries is too large for a float. The waits are recorded
+    and run at once, so no real time passes."""
+    grab = Backend(RED)
+    backends.queue.append(grab)
+    first = await s.call("observe")
+
+    def no_backend_yet(*_):
+        raise OSError("no display to capture yet")
+
+    loop = asyncio.get_running_loop()
+    waits, retries = [], []
+
+    def call_later(delay, callback, *args):
+        waits.append(delay)
+        retries.append(callback)
+        return asyncio.TimerHandle(loop.time() + delay, callback, args, loop)
+
+    backends.later = no_backend_yet
+    loop.call_later = call_later
+    try:
+        grab.broken.set()
+        deadline = time.monotonic() + 3
+        while not retries and time.monotonic() < deadline:
+            await asyncio.sleep(0)  # sleep(0) does not use call_later
+        for _ in range(1100):
+            retries.pop()()  # this retry still cannot start a backend
+    finally:
+        del loop.call_later
+    assert len(waits) == 1101 and len(retries) == 1
+    assert waits[:5] == [0.5, 1.0, 2.0, 4.0, 5.0] and set(waits[4:]) == {5.0}
+    assert s.frames_held is not None
+
+    backends.later = lambda: Backend(BLUE)
+    retries.pop()()
+    await eventually(lambda: s.frames_held is None)
+    assert (await s.call("observe"))["jpeg"] != first["jpeg"]
+
+
 def test_a_running_task_resumes_after_a_short_outage(monkeypatch, tmp_path, backends):
     """The MCP caller only polls task_status: the task is not given up on the
     hold, and plans again once the screen is back."""

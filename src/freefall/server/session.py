@@ -1212,7 +1212,11 @@ class Session:
         if self._closed or self._local_retry is not None:
             return
         first, longest = LOCAL_CAPTURE_RETRY_S
-        wait = min(longest, first * 2**self._local_retries)
+        # The doubling is bounded before it is taken: 2**1024 is too large
+        # for a float, so after about 1,000 tries (an hour and a half of a
+        # locked screen) the wait could not be worked out and capture would
+        # never be tried again. The count itself still grows.
+        wait = min(longest, first * 2 ** min(self._local_retries, 32))
         self._local_retries += 1
         self._local_retry = asyncio.get_running_loop().call_later(wait, self._retry_local_capture)
 
