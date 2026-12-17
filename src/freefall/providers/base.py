@@ -160,6 +160,12 @@ def unreadable_reply(exc: BaseException) -> bool:
     return "xml syntax error" in text or "tool call parsing failed" in text
 
 
+# Stop reasons of a reply the model finished: Chat Completions finish_reason
+# and Gemini finishReason. The token limit ("length", "MAX_TOKENS") is reported
+# as `truncated` instead; any other reason means the reply was cut short.
+FINISHED_REASONS = frozenset({"stop", "tool_calls", "function_call", "STOP"})
+
+
 @dataclass
 class StreamTiming:
     """Wall-clock marks (time.monotonic seconds) for one streamed request."""
@@ -173,6 +179,12 @@ class StreamTiming:
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    # Whether the reply ended normally: its stop event arrived with a normal
+    # reason (see FINISHED_REASONS). None: this adapter does not track it, or
+    # raises on a missing one itself. False: the stream closed without one, or
+    # the reply was stopped for another reason (a content filter, an aborted
+    # request), so the loop does not run an unfinished last line that acts.
+    finished: bool | None = None
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

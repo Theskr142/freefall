@@ -10,7 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import FINISHED_REASONS, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -93,7 +93,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -111,6 +111,8 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
+                if choice.get("finish_reason") in FINISHED_REASONS:
+                    self.timing.finished = True
                 if choice.get("finish_reason") == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")
