@@ -180,10 +180,10 @@
     "verdict": "No new test failures"
   },
   "1589": {
-    "base": null,
+    "base": "4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee",
     "head": "fb8ce36596c05b7d2fbaf601de7e09137f732d0e",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 49963036267,
+    "verdict": "No new test failures"
   },
   "1591": {
     "base": "4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee",
@@ -210,10 +210,10 @@
     "verdict": "No new test failures"
   },
   "1618": {
-    "base": null,
+    "base": "4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee",
     "head": "305d3a26c04ab8d62d0c8112db9685862a9f7bfb",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 49963036267,
+    "verdict": "No new test failures"
   },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
@@ -516,10 +516,10 @@
     "verdict": "No new test failures"
   },
   "357": {
-    "base": null,
+    "base": "4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee",
     "head": "6c537800e3129583cb926601e747ee2472cb63af",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 49963036267,
+    "verdict": "No new test failures"
   },
   "359": {
     "base": "818960335a6a40b18035f57f6173a510d3bdac7c",
