@@ -258,10 +258,10 @@
     "verdict": "No new test failures"
   },
   "1969": {
-    "base": null,
+    "base": "301ada2acee930cbfc0c39f4c65ed1cbb7081da7",
     "head": "14cc84473014478ca7f9ac62f174b193f5f43830",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 50166342061,
+    "verdict": "No new test failures"
   },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
