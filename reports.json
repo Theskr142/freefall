@@ -275,6 +275,12 @@
     "run": 50180728597,
     "verdict": "Review needed"
   },
+  "1993": {
+    "base": null,
+    "head": "027dfd78c3988184332f5cd1081fa20e99fc754d",
+    "run": null,
+    "verdict": "Awaiting checks"
+  },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
     "head": "641f77d37c7c9122dca9f41742039be0a134a1ce",
