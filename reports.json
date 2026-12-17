@@ -221,6 +221,12 @@
     "run": 49971700856,
     "verdict": "No new test failures"
   },
+  "1660": {
+    "base": null,
+    "head": "9fa0c4ddb675c311eecfc0e15e8130d96483c6fe",
+    "run": null,
+    "verdict": "Awaiting checks"
+  },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
     "head": "641f77d37c7c9122dca9f41742039be0a134a1ce",
