@@ -54,6 +54,17 @@ def synced(tmp_path):
     return folder
 
 
+@pytest.fixture
+def unix_stat(monkeypatch):
+    """The platform and stat module of macOS and Linux, where there are no
+    junctions and stat has no IO_REPARSE_TAG_MOUNT_POINT, on any runner."""
+    import stat
+    from types import SimpleNamespace
+
+    monkeypatch.delattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", raising=False)
+    monkeypatch.setattr(config_module, "sys", SimpleNamespace(platform="linux", maxsize=sys.maxsize, stderr=sys.stderr))
+
+
 def away(folder):
     shutil.move(str(folder), str(folder.parent / "offline"))
 
@@ -126,3 +137,14 @@ def test_control_an_explicit_config_behind_a_missing_link_keeps_its_message(home
     with pytest.raises(ConfigError) as refused:
         load_config(home / ".config" / "freefall" / "config.toml")
     assert "reconnect" not in str(refused.value)
+
+
+def test_on_macos_and_linux_no_config_still_means_the_defaults(home, unix_stat):
+    assert load_config().provider == DEFAULT
+
+
+def test_on_macos_and_linux_a_config_symlink_to_a_missing_file_is_refused(home, tmp_path, unix_stat):
+    (home / ".config" / "freefall").mkdir(parents=True)
+    symlink(tmp_path / "gone.toml", home / ".config" / "freefall" / "config.toml")
+    with pytest.raises(ConfigError, match=r"config\.toml: it links to a place that is not there"):
+        load_config()

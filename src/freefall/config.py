@@ -530,7 +530,11 @@ def _missing_link(path: Path) -> Path | None:
             info = os.lstat(part)
         except OSError:
             continue
-        junction = getattr(info, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+        # Junctions and their reparse tags exist on Windows only: the stat
+        # module has no IO_REPARSE_TAG_MOUNT_POINT on macOS or Linux.
+        junction = False
+        if sys.platform == "win32":
+            junction = info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
         if (stat.S_ISLNK(info.st_mode) or junction) and not os.path.exists(part):
             return part
         return None
