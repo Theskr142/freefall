@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections import Counter
 from hashlib import sha256
@@ -39,7 +40,7 @@ def dependencies(root):
     return project["dependencies"] + project["optional-dependencies"]["dev"]
 
 
-def run(root, *args, allowed=(0,)):
+def run(root, *args, allowed=(0,), timeout=600):
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, HOME=home, USERPROFILE=home, PYTHONPATH=str(root / "src"),
                    PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
@@ -47,7 +48,7 @@ def run(root, *args, allowed=(0,)):
         # This override takes precedence over the temporary home and the test's own config.
         env.pop("FREEFALL_DATA_DIR", None)
         result = subprocess.run([sys.executable, *args], env=env, cwd=root, capture_output=True, check=False,
-                                encoding="utf-8", errors="replace", timeout=600)
+                                encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode not in allowed:
         # Avoid publishing raw test output or environment data in a public workflow.
         stage = args[1] if args[0] == "-m" else "pytest collection or execution"
@@ -59,7 +60,20 @@ def run(root, *args, allowed=(0,)):
 def tests(root, selection, *, conditional=False):
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / "outcomes.json"
-        run(root, str(Path(__file__).resolve().with_name("collect_tests.py")), str(output), *selection)
+        # Collection and execution share one process. Windows can take over ten minutes per tree.
+        selection = list(selection)
+        full = selection[:1] == ["tests"]
+        budget = 1200 if sys.platform == "win32" and full else 600
+        side = root.name if root.name in {"base", "candidate"} else "snapshot"
+        start = time.monotonic()
+        try:
+            run(root, str(Path(__file__).resolve().with_name("collect_tests.py")), str(output), *selection,
+                timeout=budget)
+        except subprocess.TimeoutExpired:
+            # No partial comparison. Keep child output, paths and test parameters out of public logs.
+            raise RuntimeError(f"{side} pytest exceeded {budget}s. Comparison incomplete.") from None
+        if full:
+            print(f"{side} pytest finished in {time.monotonic() - start:.1f}s", flush=True)
         results = json.loads(output.read_text(encoding="utf-8"))
         return results if conditional else normalize_skips(results)
 

@@ -1,5 +1,6 @@
 """Exercise the pilot without accessing the desktop, network or Freefall services."""
 
+import json
 import os
 import subprocess
 import sys
@@ -99,6 +100,44 @@ class ComparisonTests(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             pilot.findings(None, "types")
+
+
+class ComparisonBudget(unittest.TestCase):
+    def test_safety_runs_the_real_selection_on_both_platforms(self):
+        def collect(command, *, timeout, **kwargs):
+            self.assertEqual(timeout, 600)
+            self.assertEqual(command[3:], list(pilot.SAFETY.values()))
+            Path(command[2]).write_text(json.dumps(dict.fromkeys(command[3:], "passed")))
+            return subprocess.CompletedProcess(command, 0)
+
+        for platform in ("linux", "win32"):
+            with patch.object(sys, "platform", platform), patch.object(subprocess, "run", side_effect=collect) as run:
+                self.assertFalse(pilot.safety(Path("candidate"))[1])
+                run.assert_called_once()
+
+    def test_full_windows_runs_get_the_same_bounded_budget(self):
+        def slow_suite(command, *, timeout, **kwargs):
+            if timeout < 601:
+                raise subprocess.TimeoutExpired(command, timeout)
+            Path(command[2]).write_text('{"test_ok": "passed"}')
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run", side_effect=slow_suite) as run:
+            for side in ("base", "candidate"):
+                self.assertEqual(pilot.tests(Path(side), ["tests", "--deselect=abc"]), {"test_ok": "passed"})
+            self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [1200, 1200])
+
+    def test_timeout_blocks_comparison_without_disclosing_output(self):
+        for platform, selection, seconds in (("linux", ["tests"], 600), ("win32", ["test.py::test_one"], 600),
+                                             ("win32", ["tests"], 1200)):
+            for side in ("base", "candidate"):
+                failure = subprocess.TimeoutExpired("hidden command", seconds, output="hidden text")
+                with patch.object(sys, "platform", platform), patch.object(subprocess, "run", side_effect=failure) as run:
+                    with self.assertRaisesRegex(RuntimeError, f"^{side} pytest exceeded {seconds}s") as error:
+                        pilot.tests(Path(side), selection)
+                    self.assertNotIn("hidden", str(error.exception))
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(run.call_args.kwargs["timeout"], seconds)
 
 
 class PytestIntegration(unittest.TestCase):
