@@ -1,7 +1,9 @@
 """Freefall MCP tools. The app is the only live input backend."""
 
 import asyncio
+import functools
 import hmac
+import itertools
 import json
 import os
 import sys
@@ -16,7 +18,7 @@ from starlette.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import load_config
-from ..server import Session, socket_path
+from ..server import Session, _task_id_start, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
@@ -56,6 +58,12 @@ class Decision(BaseModel):
 class Bridge:
     def __init__(self):
         self.local = None
+        # Task ids for every local session of this bridge. One is dropped
+        # whenever the app answers, so each new one would count from 1 again
+        # and an old id could answer for a newer task. One counter, in this
+        # process's own block of ids (as the Hub's, public #1039 and #1159),
+        # also keeps ids apart across MCP server restarts.
+        self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
 
     async def close(self):
         if self.local:
@@ -107,7 +115,7 @@ class Bridge:
                 await self.close()
                 return response["value"]
         if not self.local:
-            self.local = Session(load_config())
+            self.local = Session(load_config(), task_ids=self.task_ids)
         return await self.local.call(op, **args)
 
 
