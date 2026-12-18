@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +22,8 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 const BUFFER_HNS: i64 = 2_000_000; // 200 ms
 /// How often the threads move audio.
 const TICK: Duration = Duration::from_millis(10);
+/// How long a stream may take to start.
+const START_WAIT: Duration = Duration::from_secs(5);
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -83,6 +85,21 @@ impl Drop for Stop {
     }
 }
 
+/// Waits for a stream thread to say it started, and returns the guard that
+/// stops it. The guard exists before the wait, so on a timeout it is dropped
+/// here: a thread that starts late sees the stop at once, never starts the
+/// device (or stops it straight away) and lets go of it and its buffer.
+fn wait_started(
+    started: Receiver<Result<(), String>>,
+    stop: Arc<AtomicBool>,
+    wait: Duration,
+    late: &str,
+) -> Result<Stop, String> {
+    let guard = Stop(stop);
+    started.recv_timeout(wait).map_err(|_| late.to_string())??;
+    Ok(guard)
+}
+
 /// The default microphone as an [`AudioSource`]: each call returns the
 /// samples captured since the last one. A device that fails while open ends
 /// the source (`done`) and the next call returns the error.
@@ -98,6 +115,9 @@ pub fn open_mic() -> Result<AudioSource, String> {
             let run = || -> Result<(), String> {
                 let client = client(eCapture, "microphone")?;
                 let capture: IAudioCaptureClient = client.GetService().map_err(|e| explain("microphone", e))?;
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(()); // the opener gave up waiting: never start the microphone
+                }
                 client.Start().map_err(|e| explain("microphone", e))?;
                 let _ = ready.send(Ok(()));
                 while !stop.load(Ordering::SeqCst) {
@@ -132,10 +152,7 @@ pub fn open_mic() -> Result<AudioSource, String> {
             CoUninitialize();
         });
     }
-    started
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "microphone: Windows did not start the capture within 5 s".to_string())??;
-    let guard = Stop(stop);
+    let guard = wait_started(started, stop, START_WAIT, "microphone: Windows did not start the capture within 5 s")?;
     Ok(Box::new(move || {
         let _keep = &guard; // the capture runs as long as the source lives
         let samples = std::mem::take(&mut *captured.lock().unwrap());
@@ -163,6 +180,9 @@ pub fn open_speaker() -> Result<AudioSink, String> {
                 let client = client(eRender, "speaker")?;
                 let render: IAudioRenderClient = client.GetService().map_err(|e| explain("speaker", e))?;
                 let size = client.GetBufferSize().map_err(|e| explain("speaker", e))?;
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(()); // the opener gave up waiting: never start playback
+                }
                 client.Start().map_err(|e| explain("speaker", e))?;
                 let _ = ready.send(Ok(()));
                 while !stop.load(Ordering::SeqCst) {
@@ -194,10 +214,7 @@ pub fn open_speaker() -> Result<AudioSink, String> {
             CoUninitialize();
         });
     }
-    started
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "speaker: Windows did not start playback within 5 s".to_string())??;
-    let guard = Stop(stop);
+    let guard = wait_started(started, stop, START_WAIT, "speaker: Windows did not start playback within 5 s")?;
     Ok(Box::new(move |pcm: &[u8]| {
         let _keep = &guard;
         queue
@@ -205,4 +222,42 @@ pub fn open_speaker() -> Result<AudioSink, String> {
             .unwrap()
             .extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream thread that says it started after `after`, then reports
+    /// whether it saw the stop by then.
+    fn stream(after: Duration) -> (Receiver<Result<(), String>>, Arc<AtomicBool>, std::thread::JoinHandle<bool>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, started) = channel();
+        let seen = stop.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let _ = ready.send(Ok(()));
+            seen.load(Ordering::SeqCst)
+        });
+        (started, stop, thread)
+    }
+
+    #[test]
+    fn a_stream_that_starts_after_the_wait_is_stopped_at_once() {
+        let (started, stop, thread) = stream(Duration::from_millis(300));
+        let err = wait_started(started, stop.clone(), Duration::from_millis(50), "late").err();
+        assert_eq!(err.as_deref(), Some("late"));
+        assert!(stop.load(Ordering::SeqCst), "the stop is set before the opener returns");
+        assert!(thread.join().unwrap(), "the late thread sees the stop when it starts");
+    }
+
+    #[test]
+    fn a_stream_that_starts_in_time_runs_until_its_guard_is_dropped() {
+        let (started, stop, thread) = stream(Duration::ZERO);
+        let guard = wait_started(started, stop.clone(), Duration::from_secs(5), "late").unwrap();
+        assert!(!thread.join().unwrap());
+        assert!(!stop.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(stop.load(Ordering::SeqCst));
+    }
 }
