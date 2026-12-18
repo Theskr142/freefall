@@ -250,6 +250,24 @@ class MissingKey(ValueError):
             super().__init__(f"No key for {name}. Add it in Settings > Models, or export {env}=<your key>.")
 
 
+def wire_line(cmd) -> str:
+    """The line the client parses and runs. A model can write a number in
+    another script's digits (`click ٤١٤ ٣٨٤`, fullwidth `１２`): the brain
+    reads them, but the clients read only 0-9 and refuse the line. A pointer
+    or wait line that is not ASCII goes out in its canonical form, with the
+    numbers the brain parsed and the gate checked. Text lines (type, say,
+    open...) keep their text, digits included."""
+    from ..commands import format_command
+
+    if cmd.raw.isascii():
+        return cmd.raw
+    if cmd.verb == "wait":
+        return f"wait {cmd.args['ms']}"
+    if cmd.verb in COORD_VERBS:
+        return format_command(cmd)
+    return cmd.raw
+
+
 SCRIPTED_VENDORS = {"fake"}
 
 
@@ -294,7 +312,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
+            line=wire_line(cmd),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,
