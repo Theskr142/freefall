@@ -272,6 +272,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
             polls += 1;
             if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }
         }),
+        ..freefall_client_core::runner::RunHooks::fake()
     };
     let out = freefall_client_core::runner::run_with("freefall-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();
     assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");
@@ -393,4 +394,95 @@ fn a_brain_this_launch_did_not_start_is_named_unverified() {
             .any(|l| l == &format!("{} at {}", freefall_client_core::runner::NOT_VERIFIED, b.url)),
         "{out:?}"
     );
+}
+
+/// A WAV of `secs` seconds of a 220 Hz tone at 16 kHz (resampled by the client).
+fn tone_wav(name: &str, secs: f32) -> PathBuf {
+    let rate = 16_000u32;
+    let n = (rate as f32 * secs) as usize;
+    let pcm: Vec<u8> = (0..n)
+        .flat_map(|i| (((i as f32 * 220.0 * std::f32::consts::TAU / rate as f32).sin() * 8000.0) as i16).to_le_bytes())
+        .collect();
+    let mut v = b"RIFF".to_vec();
+    v.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&(rate * 2).to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    v.extend_from_slice(&pcm);
+    let path = std::env::temp_dir().join(format!("freefall-{name}-{}.wav", std::process::id()));
+    std::fs::write(&path, v).unwrap();
+    path
+}
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_spoken_task_reaches_the_brain_and_is_transcribed() {
+    let Some(b) = brain() else { return };
+    let wav = tone_wav("voice", 1.0);
+    let a = freefall_client_core::runner::parse_args(&args(&[
+        "--fake",
+        "--brain",
+        &b.url,
+        "--voice-file",
+        wav.to_str().unwrap(),
+        "--seconds",
+        "20",
+    ]))
+    .unwrap();
+    let mut out = Vec::new();
+    let result = freefall_client_core::runner::run_with_output(
+        "freefall-test/0.1",
+        &a,
+        fakes::backends(None).0,
+        freefall_client_core::runner::RunHooks::fake(),
+        |l| out.push(l),
+    );
+    let _ = std::fs::remove_file(&wav);
+    // The fake speech-to-text hears "search": the brain started that task.
+    assert!(
+        out.iter().any(|l| l.starts_with("voice: sent 1.0 s")),
+        "{out:?} {result:?}"
+    );
+    assert!(out.iter().any(|l| l == "task: search"), "{out:?} {result:?}");
+}
+
+#[test]
+fn live_with_the_fake_model_starts_streams_and_stops() {
+    let Some(b) = brain() else { return };
+    let wav = tone_wav("live", 2.0);
+    let a = freefall_client_core::runner::parse_args(&args(&[
+        "--fake",
+        "--brain",
+        &b.url,
+        "--live",
+        "--live-provider",
+        "fake",
+        "--voice-file",
+        wav.to_str().unwrap(),
+        "--seconds",
+        "6",
+    ]))
+    .unwrap();
+    let mut out = Vec::new();
+    let result = freefall_client_core::runner::run_with_output(
+        "freefall-test/0.1",
+        &a,
+        fakes::backends(None).0,
+        freefall_client_core::runner::RunHooks::fake(),
+        |l| out.push(l),
+    );
+    let _ = std::fs::remove_file(&wav);
+    assert!(result.is_ok(), "{result:?} {out:?}");
+    assert!(out.iter().any(|l| l.starts_with("live: on with")), "{out:?}");
+    assert!(out.iter().any(|l| l.starts_with("live: off")), "{out:?}");
 }

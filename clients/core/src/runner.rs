@@ -2,8 +2,17 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N]
+//!                  [--voice | --voice-file WAV] [--live [--live-provider SPEC] [--speak]]
+//!                  [--confirm ask|deny] [--yes]
 //! ```
+//!
+//! A task is typed (`--text`), spoken (`--voice`: the microphone until Enter
+//! or the end of input; `--voice-file`: a WAV file) or Live (`--live`: the
+//! screen and the microphone stream to the Live model until Enter, Esc twice
+//! or `--seconds`). Drive posts real input and needs `--drive-consent`.
+//! Confirmations are denied unless `--confirm ask`: then each one is printed
+//! as a `confirm-request:` line and answered by a `yes` line on stdin.
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
@@ -21,6 +30,17 @@ use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
+use crate::voice::{self, AudioSink, Control, OpenMic};
+use std::rc::Rc;
+
+/// Where a spoken task comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Voice {
+    /// The default microphone, until Enter (or the end of input).
+    Mic,
+    /// A WAV file, played in real time.
+    File(String),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -33,6 +53,17 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Push to talk instead of `--text`.
+    pub voice: Option<Voice>,
+    /// Live mode instead of a task.
+    pub live: bool,
+    pub live_provider: Option<String>,
+    /// Play the Live model's voice.
+    pub speak: bool,
+    /// The user allowed Drive (real clicks and keys) for this run.
+    pub drive_consent: bool,
+    /// Ask about each confirmation (stdout line, stdin answer) instead of denying.
+    pub confirm_ask: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +75,12 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        voice: None,
+        live: false,
+        live_provider: None,
+        speak: false,
+        drive_consent: false,
+        confirm_ask: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,20 +93,45 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--voice" => a.voice = Some(Voice::Mic),
+            "--voice-file" => a.voice = Some(Voice::File(value()?)),
+            "--live" => a.live = true,
+            "--live-provider" => a.live_provider = Some(value()?),
+            "--speak" => a.speak = true,
+            "--drive-consent" => a.drive_consent = true,
+            "--confirm" => {
+                a.confirm_ask = match value()?.as_str() {
+                    "ask" => true,
+                    "deny" => false,
+                    _ => return Err("confirm is ask or deny".into()),
+                }
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive posts real clicks and keys at the pointer the user also uses: it
+    // runs only with the user's explicit consent for this run (the tray asks
+    // in a dialog of its own; in a terminal, the flag is the answer). The
+    // drive fixes from the #55 review (held keys, takeover, Esc twice, a
+    // cut-short SendInput, Private-mode targets) run on the Windows desktop
+    // in tests/e2e_windows.rs.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode posts real clicks and keys: add --drive-consent to allow it for this run".into());
+    }
+    if a.drive_consent && a.mode != Mode::Drive {
+        return Err("--drive-consent goes with --mode drive".into());
+    }
+    // With --live, --voice-file stands in for the microphone.
+    let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
+        .iter()
+        .filter(|t| **t)
+        .count();
+    if tasks > 1 {
+        return Err("give one of --text, --voice, --voice-file or --live".into());
+    }
+    if (a.live_provider.is_some() || a.speak) && !a.live {
+        return Err("--live-provider and --speak go with --live".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +144,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N] [--confirm ask|deny] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -92,7 +154,10 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
-const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
+/// Push-to-talk failures end the run too: nothing was transcribed, so no task will come.
+const REFUSED_REQUEST: [&str; 5] = ["missing_key", "dry_run_only", "audio", "audio_empty", "audio_busy"];
+/// The prefix of a confirmation question on stdout (the tray looks for it).
+pub const CONFIRM_PREFIX: &str = "confirm-request:";
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -167,6 +232,14 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Opens the microphone for `--voice` and `--live` (after consent).
+    pub mic: Option<OpenMic>,
+    /// Plays the Live model's voice (`--live --speak`).
+    pub speaker: Option<AudioSink>,
+    /// Lines from the launcher. None: stdin, read once a run needs it.
+    pub control: Option<Control>,
+    /// Launches apps, folders and URLs for `open` lines in Drive mode.
+    pub opener: Option<crate::session::Opener>,
 }
 
 impl RunHooks {
@@ -178,6 +251,10 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            mic: None,
+            speaker: None,
+            control: None,
+            opener: None,
         }
     }
 }
@@ -215,6 +292,9 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consent;
+    cfg.live = a.live;
+    cfg.voice_out = a.live && a.speak && hooks.speaker.is_some();
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -248,16 +328,38 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && a.voice.is_none() && !a.live {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
+    }
+    // Stdin lines: the end of a push to talk or of Live, and confirmation
+    // answers. Read only after consent, which may read stdin itself.
+    let needs_control = a.confirm_ask || a.voice == Some(Voice::Mic) || (a.live && a.voice.is_none());
+    let control = hooks
+        .control
+        .take()
+        .or_else(|| needs_control.then(Control::stdin))
+        .map(Rc::new);
+    if a.confirm_ask
+        && let Some(lines) = control.clone()
+    {
+        c.set_confirmer(Box::new(move |r| ask_confirm(&lines, r)));
+    }
+    if a.live
+        && a.speak
+        && let Some(play) = hooks.speaker.take()
+    {
+        c.set_speaker(play);
+    }
+    if let Some(open) = hooks.opener.take() {
+        c.set_opener(open);
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -268,9 +370,47 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = if a.live {
+        let mic: OpenMic = match &a.voice {
+            Some(Voice::File(path)) => {
+                let path = path.clone();
+                Box::new(move || voice::file_source(&path))
+            }
+            _ => hooks.mic.take().ok_or("this client has no microphone backend")?,
+        };
+        live(&mut c, a, mic, control.as_deref(), &mut output, || start.elapsed())
+    } else {
+        match &a.voice {
+            Some(v) => {
+                let mut source = match v {
+                    Voice::File(path) => {
+                        output(format!("voice: sending {path} as push to talk"));
+                        voice::file_source(path)?
+                    }
+                    Voice::Mic => {
+                        let open = hooks.mic.take().ok_or("this client has no microphone backend")?;
+                        let source = open()?;
+                        output("voice: listening; speak, then press Enter to send (Esc twice cancels)".into());
+                        source
+                    }
+                };
+                talk(&mut c, &mut source, control.as_deref(), &mut output)?;
+            }
+            None => c.send_text(a.text.as_deref().unwrap_or_default())?,
+        }
+        if c.stopped() {
+            Ok(())
+        } else {
+            wait_for_task(
+                &mut c,
+                Duration::from_secs(a.seconds),
+                || start.elapsed(),
+                &mut output,
+                a.voice.is_some(),
+            )
+        }
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -303,6 +443,171 @@ pub fn run_with_output(
     outcome
 }
 
+/// One confirmation: the question on stdout, the answer from the launcher
+/// (or the terminal). Only `yes` approves; silence until the brain's
+/// countdown runs out is a no.
+fn ask_confirm(lines: &Control, r: &crate::protocol::ConfirmRequest) -> bool {
+    use std::io::Write;
+    println!(
+        "{CONFIRM_PREFIX} {} (type yes and Enter within {:.0} s to allow it; anything else denies)",
+        r.summary.replace(['\r', '\n'], " "),
+        r.countdown_s
+    );
+    let _ = std::io::stdout().flush();
+    let wait = Duration::from_secs_f64((r.countdown_s - 1.0).clamp(1.0, 300.0));
+    let approved = lines.line_within(wait).is_some_and(|l| voice::approves(&l));
+    println!("confirm: {}", if approved { "allowed" } else { "denied" });
+    approved
+}
+
+/// Stream a push to talk until the source ends, a control line comes (Enter),
+/// Esc twice, or [`voice::MAX_TALK`]; then `input.audio.end`. The brain
+/// transcribes it and starts the task.
+fn talk<T: Transport>(
+    c: &mut Client<T>,
+    source: &mut voice::AudioSource,
+    control: Option<&Control>,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let start = Instant::now();
+    let (mut samples, mut peak) = (0usize, 0f32);
+    let mut last_frame = Duration::ZERO;
+    let mut send = |c: &mut Client<T>, chunk: &voice::Chunk| -> Result<(), String> {
+        samples += chunk.samples.len();
+        peak = peak.max(voice::level(&chunk.samples));
+        c.send_audio(&chunk.samples)
+    };
+    loop {
+        let chunk = source()?;
+        send(c, &chunk)?;
+        if chunk.done {
+            break;
+        }
+        if control.is_some_and(|l| l.try_line().is_some()) {
+            send(c, &source()?)?; // what the microphone still held
+            break;
+        }
+        if start.elapsed() >= voice::MAX_TALK {
+            output(format!("voice: cut at {} s", voice::MAX_TALK.as_secs()));
+            break;
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            output("voice: cancelled with Esc twice; nothing was transcribed".into());
+            return Ok(());
+        }
+        c.pump(Duration::from_millis(20))?;
+        if start.elapsed().saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = start.elapsed();
+        }
+    }
+    c.end_audio()?;
+    let secs = samples as f64 / voice::RATE as f64;
+    output(format!("voice: sent {secs:.1} s of audio, transcribing"));
+    if samples > 0 && peak < 0.002 {
+        output("voice: the microphone sent near silence; check the input device and its volume".into());
+    }
+    Ok(())
+}
+
+/// Live: the screen and the microphone stream to the Live model, which
+/// talks back (transcripts, and its voice with `--speak`) and acts through
+/// the same commands as a task, until Enter, Esc twice, the brain ends it, or
+/// `--seconds`.
+fn live<T: Transport>(
+    c: &mut Client<T>,
+    a: &Args,
+    open: OpenMic,
+    control: Option<&Control>,
+    output: &mut impl FnMut(String),
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    c.live_start(a.live_provider.clone(), a.speak)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let fps = loop {
+        if Instant::now() >= deadline {
+            return Err("live did not start: no live.state from the brain".into());
+        }
+        match c.pump(Duration::from_millis(200))? {
+            Some(BrainEvent::LiveState(s)) if s.on => {
+                output(format!(
+                    "live: on with {} (Enter or Esc twice stops)",
+                    s.provider.as_deref().unwrap_or("the brain's Live model")
+                ));
+                break s.fps.filter(|f| *f > 0.0).unwrap_or(1.0).min(4.0);
+            }
+            Some(BrainEvent::LiveState(s)) => {
+                return Err(format!(
+                    "live did not start: {}",
+                    s.error.as_deref().unwrap_or("the brain turned it off")
+                ));
+            }
+            _ => {}
+        }
+    };
+    let mut mic = open()?;
+    let budget = Duration::from_secs(a.seconds);
+    let every = Duration::from_secs_f64(1.0 / fps);
+    let (mut last_frame, mut mic_done_at) = (Duration::ZERO, None);
+    let mut ended_by_brain = false;
+    loop {
+        let now = elapsed();
+        if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
+            break;
+        }
+        // A file that played out: give the model a few seconds to answer.
+        if mic_done_at.is_some_and(|t: Duration| now.saturating_sub(t) >= Duration::from_secs(8)) {
+            break;
+        }
+        let chunk = mic()?;
+        c.send_audio(&chunk.samples)?;
+        if chunk.done && mic_done_at.is_none() {
+            mic_done_at = Some(now);
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            output("live: stopped with Esc twice".into());
+            return Ok(());
+        }
+        match c.pump(Duration::from_millis(20))? {
+            Some(BrainEvent::LiveTranscript(t)) if t.is_final != Some(false) => {
+                let who = if t.role == "user" { "you" } else { "live" };
+                output(format!("{who}: {}", t.text));
+            }
+            Some(BrainEvent::LiveState(s)) if !s.on => {
+                output(format!(
+                    "live: off{}",
+                    s.error.map(|e| format!(" ({e})")).unwrap_or_default()
+                ));
+                ended_by_brain = true;
+                break;
+            }
+            Some(BrainEvent::Say(s)) => output(format!("say: {}", s.text)),
+            Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+            _ => {}
+        }
+        if elapsed().saturating_sub(last_frame) >= every {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
+    if !ended_by_brain {
+        c.live_stop()?;
+        // The brain says live.state off; read it so the run ends cleanly.
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if let Some(BrainEvent::LiveState(s)) = c.pump(Duration::from_millis(100))?
+                && !s.on
+            {
+                break;
+            }
+        }
+        output("live: off".into());
+    }
+    Ok(())
+}
+
 /// Session log lines for the terminal, each with `prefix`. A run whose
 /// target stays hidden logs the same refusal on every capture, so repeats
 /// in a row print once with a count.
@@ -330,8 +635,12 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+    spoken: bool,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut title = String::new();
+    let mut label = String::new();
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -346,11 +655,28 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::Label(l)) if l.label != label => {
+                label = l.label.clone();
+                output(format!("state: {label}"));
+                // A spoken "stop" (in any language) stops like Esc twice and
+                // starts nothing: the brain goes back to Paused before any task.
+                if spoken && title.is_empty() && label == "Paused" {
+                    output("voice: heard \"stop\"; nothing started".into());
+                    return Ok(());
+                }
+            }
+            Some(BrainEvent::TaskUpdated(t)) => {
+                // What the brain understood (a spoken task's transcript, for one).
+                if !t.title.is_empty() && t.title != title {
+                    title = t.title.clone();
+                    output(format!("task: {title}"));
+                }
+                match t.state.as_str() {
+                    "done" => return Ok(()),
+                    "stopped" => return Err("task stopped".into()),
+                    _ => {}
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -496,6 +822,83 @@ mod tests {
         assert!(sent.is_empty(), "nothing went back to the brain: {sent:?}");
         assert!(h.posted.borrow().is_empty(), "no input was posted");
         assert!(h.ax_reads.borrow().is_empty(), "no element table was read");
+    }
+
+    #[test]
+    fn voice_live_and_confirm_flags() {
+        let v = parse_args(&s(&["--voice"])).unwrap();
+        assert_eq!(v.voice, Some(Voice::Mic));
+        let f = parse_args(&s(&["--voice-file", "a.wav", "--confirm", "ask"])).unwrap();
+        assert!(f.voice == Some(Voice::File("a.wav".into())) && f.confirm_ask);
+        assert!(
+            parse_args(&s(&["--text", "hi", "--voice"])).is_err(),
+            "one task at a time"
+        );
+        assert!(parse_args(&s(&["--text", "hi", "--live"])).is_err());
+        let l = parse_args(&s(&[
+            "--live",
+            "--live-provider",
+            "fake",
+            "--speak",
+            "--voice-file",
+            "a.wav",
+        ]))
+        .unwrap();
+        assert!(
+            l.live && l.speak && l.live_provider.as_deref() == Some("fake"),
+            "a file stands in for the mic"
+        );
+        assert!(parse_args(&s(&["--speak"])).is_err(), "--speak goes with --live");
+        assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
+        assert!(
+            !parse_args(&s(&[])).unwrap().confirm_ask,
+            "a client without UI denies by default"
+        );
+    }
+
+    #[test]
+    fn a_confirmer_answers_for_the_user_and_a_stop_denies() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        for answer in [true, false] {
+            let (transport, mut brain) = mem_pair();
+            let brain_side = std::thread::spawn(move || {
+                let _create = brain.recv(Duration::from_secs(5)).unwrap();
+                let created = json!({"session": "s_1", "brain": "test"});
+                brain
+                    .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                    .unwrap();
+                let confirm = json!({"confirm_id": "k_1", "summary": "send it", "countdown_s": 5.0});
+                brain
+                    .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &confirm))
+                    .unwrap();
+                loop {
+                    match brain.recv(Duration::from_secs(5)) {
+                        Ok(Some(Incoming::Text(t))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap();
+                            if v["type"] == ev::CONFIRM_REPLY {
+                                return v["data"].clone();
+                            }
+                        }
+                        other => panic!("no confirm.reply: {other:?}"),
+                    }
+                }
+            });
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = asked.clone();
+            c.set_confirmer(Box::new(move |r| {
+                log.borrow_mut().push(r.summary.clone());
+                answer
+            }));
+            c.start(Duration::from_secs(5)).unwrap();
+            while let Ok(Some(_)) = c.pump(Duration::from_millis(50)) {}
+            let reply = brain_side.join().unwrap();
+            assert_eq!(reply, json!({"confirm_id": "k_1", "approved": answer}));
+            assert_eq!(*asked.borrow(), ["send it"]);
+        }
     }
 
     #[test]
@@ -703,7 +1106,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -739,7 +1142,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -758,7 +1161,17 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"]))
+                .unwrap_err()
+                .contains("--drive-consent")
+        );
+        let drive = parse_args(&s(&["--mode", "drive", "--drive-consent", "--text", "hi"])).unwrap();
+        assert!(drive.mode == Mode::Drive && drive.drive_consent);
+        assert!(
+            parse_args(&s(&["--drive-consent"])).is_err(),
+            "consent only goes with drive"
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

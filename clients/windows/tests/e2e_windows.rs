@@ -69,6 +69,12 @@ fn lines(child: &mut Child) -> Receiver<String> {
 /// FREEFALL_PYTHON fails the test, so a CI step without it cannot pass by
 /// skipping.
 fn brain(script: &PathBuf) -> (Proc, String) {
+    brain_owned(script, None)
+}
+
+/// [`brain`] started with `token` as its owner token: a client proving it
+/// gets Drive (the brain's drive_consent rule for the app that started it).
+fn brain_owned(script: &PathBuf, token: Option<&str>) -> (Proc, String) {
     let python = std::env::var("FREEFALL_PYTHON")
         .expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON: a Python with the brain installed");
     let root = repo();
@@ -80,6 +86,8 @@ fn brain(script: &PathBuf) -> (Proc, String) {
         .arg(&data)
         .current_dir(&root)
         .env("FREEFALL_FAKE_SCRIPT_FILE", script)
+        .env_remove("FREEFALL_OWNER_TOKEN")
+        .envs(token.map(|t| ("FREEFALL_OWNER_TOKEN", t)))
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("GEMINI_API_KEY")
@@ -425,4 +433,207 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
             .contains("off_target_window")
     );
     assert!(b.input.held().is_empty(), "nothing went down");
+}
+
+/// The default microphone delivers PCM16 24 kHz mono in real time
+/// (WASAPI shared mode converts whatever the device runs at).
+#[test]
+fn the_microphone_delivers_24_khz_mono_in_real_time() {
+    if !enabled() {
+        return;
+    }
+    let mut mic = match win::audio::open_mic() {
+        Ok(m) => m,
+        // A runner without a microphone: say so, nothing to measure.
+        Err(e) if e.contains("No device") => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let start = Instant::now();
+    let mut samples = 0usize;
+    while start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(50));
+        samples += mic().unwrap().samples.len();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    samples += mic().unwrap().samples.len();
+    eprintln!("mic e2e: {samples} samples in {:?}", start.elapsed());
+    // About one second's worth, give or take the device period.
+    assert!((18_000..=33_000).contains(&samples), "{samples}");
+}
+
+/// The default speaker takes the Live model's voice (a near-silent tone here).
+#[test]
+fn the_speaker_plays_24_khz_mono() {
+    if !enabled() {
+        return;
+    }
+    let mut play = match win::audio::open_speaker() {
+        Ok(p) => p,
+        Err(e) if e.contains("No device") => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let tone: Vec<i16> = (0..9_600)
+        .map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / 24_000.0).sin() * 300.0) as i16)
+        .collect();
+    play(&freefall_client_core::voice::pcm_bytes(&tone));
+    std::thread::sleep(Duration::from_millis(600));
+}
+
+/// Drive on the real desktop: the agent clicks the fixture's Name field,
+/// types with SendInput (every record tagged) and clicks the button, with
+/// the pointer and keyboard the user also uses. The Python brain never lets
+/// a scripted model drive (scripted_ok), so an in-memory brain sends the
+/// commands: this checks the client's Drive path, not a planner.
+#[test]
+fn drive_session_clicks_and_types_with_send_input() {
+    use freefall_client_core::media;
+    use freefall_client_core::protocol::{encode, ev};
+    use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+    use serde_json::{Value, json};
+
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let mut b = win::backends(Some(target), false).unwrap();
+    let trees = Rc::new(RefCell::new(Vec::new()));
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    b.ax = Box::new(RecordingAx {
+        inner: b.ax,
+        trees: trees.clone(),
+        reads: Rc::new(RefCell::new(Vec::new())),
+    });
+    b.capture = Box::new(RecordingCapture {
+        inner: b.capture,
+        frames: frames.clone(),
+    });
+
+    let (transport, mut brain) = mem_pair();
+    let (lines_tx, lines_rx) = channel::<Vec<String>>();
+    let brain_side = std::thread::spawn(move || {
+        let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+            panic!("no session.create");
+        };
+        let create: Value = serde_json::from_str(&create).unwrap();
+        assert_eq!(create["data"]["mode"], "drive");
+        assert_eq!(create["data"]["drive_consent"], true);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        let mut seq = None;
+        let mut lines = None;
+        let mut id = 2;
+        loop {
+            match brain.recv(Duration::from_millis(100)) {
+                Ok(Some(Incoming::Binary(frame))) => seq = Some(media::decode(&frame).unwrap().2),
+                Ok(Some(Incoming::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == ev::COMMAND_RESULTS {
+                        return v["data"]["results"].clone();
+                    }
+                }
+                Ok(None) => {}
+                other => panic!("brain side: {other:?}"),
+            }
+            if lines.is_none() {
+                lines = lines_rx.try_recv().ok();
+                if let (Some(l), Some(seq)) = (&lines, seq) {
+                    let cmds: Vec<Value> = l
+                        .iter()
+                        .enumerate()
+                        .map(|(i, line)| json!({"cmd_id": format!("c_{i}"), "line": line, "frame_seq": seq, "mode": "drive"}))
+                        .collect();
+                    id += 1;
+                    brain
+                        .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, id, &json!({"cmds": cmds})))
+                        .unwrap();
+                }
+            }
+        }
+    });
+
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let mut c = Client::new(cfg, transport, b);
+    c.start(Duration::from_secs(5)).unwrap();
+    assert!(c.capture_once().unwrap(), "first frame: {:?}", c.log);
+    let (_, w, h) = *frames.borrow().last().unwrap();
+    let tree = trees.borrow().last().unwrap().clone();
+    let (table, _) = privacy::element_table(&tree, target, [w, h]);
+    let center = |e: &AxElement| (e.x + e.w / 2, e.y + e.h / 2);
+    let field = table.iter().find(|e| e.role == "field").expect("a field");
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .expect("the button");
+    let ((fx_, fy), (bx, by)) = (center(field), center(button));
+    lines_tx
+        .send(vec![
+            format!("click {fx_} {fy}"),
+            "type \"hello drive\"".into(),
+            format!("click {bx} {by}"),
+        ])
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while c.results.len() < 3 && Instant::now() < deadline {
+        let _ = c.pump(Duration::from_millis(100));
+    }
+    let results = brain_side.join().unwrap();
+    eprintln!("drive e2e: {results}");
+    assert!(c.results.iter().all(|r| r.ok), "{:?} {:?}", c.results, c.log);
+    assert_eq!(c.results.len(), 3, "{:?}", c.log);
+    let via: Vec<String> = c
+        .results
+        .iter()
+        .map(|r| r.observed.as_ref().map(|o| o["via"].to_string()).unwrap_or_default())
+        .collect();
+    assert!(
+        via.iter().all(|v| v.contains("hid-events")),
+        "real input, not UI Automation: {via:?}"
+    );
+    let pressed = fx
+        .out
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the fixture saw no press");
+    assert_eq!(pressed, "pressed name=hello drive");
+}
+
+/// Drive's `open` goes through the Windows shell: the fixture app, opened by
+/// its path, shows its window.
+#[test]
+fn open_launches_through_the_shell() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let how = win::open::open(env!("CARGO_BIN_EXE_freefall-fixture")).unwrap();
+    assert_eq!(how, "shell-open");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &target.pid.to_string()])
+        .output();
+    assert!(win::open::open("cmd").is_err(), "a script host is never opened");
 }

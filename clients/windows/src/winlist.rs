@@ -850,3 +850,82 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
     }
 }
+
+/// What the shell opens for an `open` line: a web address or an existing
+/// path as it is, a known app's executable for its everyday name, or the
+/// name itself (Windows finds apps through App Paths and PATH). Refused:
+/// anything that carries arguments or a script host, so a line can never
+/// become a command.
+pub fn open_target(name: &str) -> Result<String, String> {
+    let name = name.trim().trim_matches('"');
+    if name.is_empty() {
+        return Err("bad_command: open needs a name".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") {
+        return Ok(name.to_string());
+    }
+    if std::path::Path::new(name).exists() {
+        return Ok(name.to_string());
+    }
+    const SCRIPT_HOSTS: [&str; 8] = [
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+    ];
+    let stem = lower.trim_end_matches(".exe");
+    if SCRIPT_HOSTS.contains(&stem)
+        || name.contains(['&', '|', '<', '>', '^', '%'])
+        || lower.contains(" -")
+        || lower.contains(" /")
+    {
+        return Err(format!(
+            "bad_command: open takes an app, a folder or a web address, not {name:?}"
+        ));
+    }
+    Ok(match stem {
+        "calculator" => "calc",
+        "file explorer" | "files" | "explorer" => "explorer",
+        "paint" => "mspaint",
+        "settings" => "ms-settings:",
+        "edge" | "microsoft edge" => "msedge",
+        "word" => "winword",
+        "notepad" => "notepad",
+        other => other,
+    }
+    .to_string())
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::open_target;
+
+    #[test]
+    fn names_paths_and_addresses_open_and_commands_do_not() {
+        assert_eq!(open_target("Calculator").unwrap(), "calc");
+        assert_eq!(open_target("notepad.exe").unwrap(), "notepad");
+        assert_eq!(
+            open_target("https://example.com/a?b=1").unwrap(),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(open_target("Spotify").unwrap(), "spotify");
+        let here = std::env::temp_dir();
+        assert_eq!(open_target(here.to_str().unwrap()).unwrap(), here.to_str().unwrap());
+        for bad in [
+            "cmd",
+            "powershell.exe",
+            "notepad & calc",
+            "app -arg",
+            "x /c y",
+            "mshta",
+            "",
+        ] {
+            assert!(open_target(bad).is_err(), "{bad:?}");
+        }
+    }
+}

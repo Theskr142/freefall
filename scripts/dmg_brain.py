@@ -244,7 +244,9 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
 # the extras it ships, and the Python minor version it installs into.
 TARGETS = {
     "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR),
-    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
+    # local-stt on Windows too: push to talk transcribes on this computer
+    # (whisper:small and friends) without a hosted speech key, as on macOS.
+    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", BRAIN_EXTRAS, WINDOWS_PY_MINOR),
 }
 
 

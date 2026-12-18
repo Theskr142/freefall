@@ -17,6 +17,7 @@ and two sessions in one brain exclude each other like two processes do.
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -31,6 +32,8 @@ except ImportError:  # macOS and Linux: fcntl.flock above
     msvcrt = None
 
 FILE_NAME = "acting.lock"
+# Seconds a Windows run waits for a just-killed holder's lock to be let go.
+WINDOWS_RELEASE_GRACE = 0.5
 MESSAGE = (
     "Another Freefall agent is acting on this computer. Stop it first (Esc twice, or Stop in the app), then try again."
 )
@@ -69,12 +72,20 @@ def _try_lock(fd: int) -> bool:
             return False
         return True
     if msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
-        return True
+        # Windows lets go of a dead process's byte-range locks a moment after
+        # it exits, not at once (LockFileEx docs), so a run started right
+        # after one was killed tries again briefly before it refuses.
+        deadline = time.monotonic() + WINDOWS_RELEASE_GRACE
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+                continue
+            return True
     return True  # no lock call on this system
 
 

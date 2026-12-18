@@ -36,6 +36,10 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// The session streams Live: `live` goes in the capabilities.
+    pub live: bool,
+    /// The session plays the Live model's voice: `voice.out` too.
+    pub voice_out: bool,
 }
 
 impl ClientConfig {
@@ -48,9 +52,16 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            live: false,
+            voice_out: false,
         }
     }
 }
+
+/// Asks the user about one confirmation; true only for an explicit yes.
+pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+/// Opens an app, a folder or a URL by name (the OS shell); returns how.
+pub type Opener = Box<dyn FnMut(&str) -> Result<String, String>>;
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
@@ -151,6 +162,15 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Asks the user about a confirmation (a launcher with UI, or a terminal
+    /// with `--confirm ask`). None: `cfg.confirm` answers.
+    confirmer: Option<Confirmer>,
+    /// Plays `voice_out` frames (Live with speech on).
+    speaker: Option<crate::voice::AudioSink>,
+    /// Sequence number of the next `audio_in` frame.
+    audio_seq: u32,
+    /// The OS launcher for `open` lines (Drive only).
+    opener: Option<Opener>,
 }
 
 impl<T: Transport> Client<T> {
@@ -180,7 +200,61 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            confirmer: None,
+            speaker: None,
+            audio_seq: 0,
+            opener: None,
         }
+    }
+
+    /// Let `open` lines launch apps, folders and URLs (Drive mode only).
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
+    }
+
+    /// Ask the user about confirmations instead of answering from the policy.
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// Play the Live model's voice here.
+    pub fn set_speaker(&mut self, speaker: crate::voice::AudioSink) {
+        self.speaker = Some(speaker);
+    }
+
+    /// Send microphone samples (PCM16, 24 kHz, mono) as one `audio_in` frame.
+    pub fn send_audio(&mut self, samples: &[i16]) -> Result<(), String> {
+        if samples.is_empty() || self.stopped {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(
+            MediaKind::AudioIn,
+            self.now(),
+            self.audio_seq,
+            &crate::voice::pcm_bytes(samples),
+        );
+        self.t.send_binary(frame)
+    }
+
+    /// The push to talk is over: the brain transcribes what it got and starts the task.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start Live with `provider` (None: the brain's choice); `speak` plays its voice.
+    pub fn live_start(&mut self, provider: Option<String>, speak: bool) -> Result<(), String> {
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider,
+                speak: speak.then_some(true),
+            },
+        )
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
     }
 
     pub fn now(&self) -> f64 {
@@ -214,6 +288,12 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.live {
+            capabilities.push(CAP_LIVE.to_string());
+            if self.cfg.voice_out {
+                capabilities.push(CAP_VOICE_OUT.to_string());
+            }
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -398,7 +478,16 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                // The Live model's voice: played when this session asked for it, dropped otherwise.
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
+                    && let Some(play) = self.speaker.as_mut()
+                    && !self.stopped
+                {
+                    play(pcm);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -427,7 +516,11 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && match self.confirmer.as_mut() {
+                        Some(ask) => ask(r),
+                        None => self.cfg.confirm == ConfirmPolicy::Approve,
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -460,7 +553,10 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -632,7 +728,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -642,7 +738,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        // Opening brings the app to the front: Background must never take
+        // the foreground (#747), so only Drive opens.
+        if self.cfg.mode != Mode::Drive {
+            return Err("background_focus: opening an app takes the foreground; use Drive mode".into());
+        }
+        match self.opener.as_mut() {
+            Some(open) => open(name).map(|how| json!({ "via": how })),
+            None => Err("bad_command: this client cannot open apps or folders yet".into()),
+        }
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

@@ -55,12 +55,23 @@
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <!-- The notification area app (freefall-tray.exe): a task window, a
+           settings window and the brain, as the Mac menu bar app. -->
+      <Component Id="TrayStartMenuEntry" Guid="9A3E7C51-6B2D-4F08-8E14-2D7C5A9B0F36">
+        <Shortcut Id="FreefallTrayStart"
+                  Name="Freefall (tray)"
+                  Description="Freefall in the notification area: tasks, settings and the brain"
+                  Target="[INSTALLFOLDER]bin\freefall-tray.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Freefall" Name="TrayStartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </StandardDirectory>
 
     <Feature Id="Main" Title="Freefall" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
+      <ComponentRef Id="TrayStartMenuEntry" />
     </Feature>
 
     <!-- License, progress and a last page. The last page names the folder,

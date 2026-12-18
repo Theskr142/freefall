@@ -1,11 +1,13 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
 pub mod capture;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod open;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;

@@ -2,8 +2,12 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
 
@@ -229,6 +233,40 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     assert not fired.wait(0.2)  # the app is still there
     os.close(w)  # the app went away
     assert fired.wait(2)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows pipe watcher")
+def test_on_windows_the_watcher_never_blocks_other_uses_of_stdin():
+    """A blocking read on the stdin pipe made every other use of that handle
+    wait, so a DLL that looks at the standard handles while it loads (numpy,
+    for the local speech model) deadlocked the brain and Live never started.
+    The watcher polls instead: another thread can still query the handle,
+    and the brain still exits when the app closes the pipe."""
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, signal, sys, time, threading, ctypes, msvcrt\n"
+            "from freefall.cli import exit_with_app\n"
+            "exit_with_app()\n"
+            "time.sleep(0.5)\n"
+            "h = msvcrt.get_osfhandle(sys.stdin.fileno())\n"
+            "done = threading.Event()\n"
+            "threading.Thread(target=lambda: (ctypes.windll.kernel32.GetFileType(h), done.set()), daemon=True).start()\n"
+            "print('free' if done.wait(3) else 'blocked', flush=True)\n"
+            "time.sleep(30)\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert child.stdout.readline().strip() == "free"
+        child.stdin.close()  # the app went away
+        assert child.wait(5) is not None
+    finally:
+        child.kill()
 
 
 def test_serve_parser_accepts_provider_flags():

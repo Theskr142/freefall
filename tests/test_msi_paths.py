@@ -28,6 +28,8 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    tray = exe.with_name("freefall-tray.exe")  # the tray app, staged next to it
+    tray.write_bytes(client)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -60,3 +62,4 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+    assert (stage / "bin" / tray.name).read_bytes() == client

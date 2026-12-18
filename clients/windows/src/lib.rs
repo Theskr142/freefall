@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod tray;
 pub mod uia;
 pub mod winlist;
 
@@ -47,6 +48,13 @@ pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
+    };
+    let what = if a.live {
+        format!("{what} and your microphone (Live)")
+    } else if a.voice == Some(freefall_client_core::runner::Voice::Mic) {
+        format!("{what} and your microphone until you press Enter")
+    } else {
+        what
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
@@ -100,7 +108,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     // A run without --text only checks the connection: no capture backend,
     // no input hooks; the fake ones stand in and no frame is sent. It still
     // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    let result = if a.text.is_none() && a.voice.is_none() && !a.live {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -144,6 +152,17 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        // Opened by the runner after consent, and only for --voice and --live.
+        mic: Some(Box::new(win::audio::open_mic)),
+        // The Live model's voice, only with --live --speak.
+        speaker: if a.live && a.speak {
+            Some(win::audio::open_speaker()?)
+        } else {
+            None
+        },
+        control: None,
+        // open lines in Drive: the Windows shell.
+        opener: Some(Box::new(win::open::open)),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -155,6 +174,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        ..RunHooks::fake()
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -180,6 +200,10 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        let talk = runner::parse_args(&["--voice".to_string()]).unwrap();
+        assert!(disclosure(&talk).contains("your microphone until you press Enter"));
+        let live = runner::parse_args(&["--live".to_string()]).unwrap();
+        assert!(disclosure(&live).contains("your microphone (Live)"));
     }
 
     #[test]

@@ -96,8 +96,12 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
+/// Capabilities every session of these clients implements.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Sent by a session that streams Live (screen and microphone).
+pub const CAP_LIVE: &str = "live";
+/// Sent by a session that plays the Live model's voice (`voice_out` frames).
+pub const CAP_VOICE_OUT: &str = "voice.out";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -430,6 +434,37 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+}
+
+/// `live.start`: the Live model to use (None: the brain's choice) and
+/// whether to play its voice (opt-in).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveStart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -441,6 +476,8 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
     Other(String),
 }
 
@@ -469,6 +506,8 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -526,6 +565,32 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
+        );
+    }
+
+    #[test]
+    fn parses_live_state_and_transcripts() {
+        let on = r#"{"type":"live.state","data":{"on":true,"provider":"fake-live","fps":1,"audio_rate":24000}}"#;
+        match BrainEvent::parse(on).unwrap() {
+            BrainEvent::LiveState(s) => assert!(s.on && s.fps == Some(1.0) && s.audio_rate == Some(24000)),
+            other => panic!("{other:?}"),
+        }
+        let off = r#"{"type":"live.state","data":{"on":false,"provider":"x","error":"no key"}}"#;
+        assert!(
+            matches!(BrainEvent::parse(off).unwrap(), BrainEvent::LiveState(s) if s.error.as_deref() == Some("no key"))
+        );
+        let t = r#"{"type":"live.transcript","data":{"role":"agent","text":"Opening","final":true}}"#;
+        match BrainEvent::parse(t).unwrap() {
+            BrainEvent::LiveTranscript(t) => assert!(t.role == "agent" && t.is_final == Some(true)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(LiveStart {
+                provider: None,
+                speak: Some(true)
+            })
+            .unwrap(),
+            serde_json::json!({"speak": true})
         );
     }
 }

@@ -157,6 +157,12 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token: None,
+        // No microphone or speaker backend on Linux yet: --voice-file works,
+        // --voice and --live say so.
+        mic: None,
+        speaker: None,
+        control: None,
+        opener: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

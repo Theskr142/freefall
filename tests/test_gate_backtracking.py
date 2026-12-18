@@ -34,6 +34,14 @@ FLOOR_MS = 0.5
 MAX_RATIO = 3.0
 # Python 3.11 to 3.13 on an M-series Mac: the slowest unit takes about 2.5 ms.
 CAP_MS = 10.0
+# A slower machine is judged against itself: the cap is at least CAP_FACTOR
+# times the same check on plain text of the same length, timed right next to
+# it (so load slows both). On a Windows 11 laptop the deny check takes 6.8 ms
+# on plain text at the cap and 9 ms on the worst unit (1.3x): over 10 ms
+# whenever the machine is busy, while still linear. Backtracking is many times
+# the plain-text time and the growth check above does not change.
+CAP_FACTOR = 4.0
+PLAIN_UNIT = "the quick brown fox "
 # A search this slow at a small size is exponential: fail before larger ones.
 ABORT_MS = 200.0
 
@@ -61,6 +69,11 @@ def _grows(check, small: str, big: str):
             return None
         last = (s, b)
     return last
+
+
+def _cap_ms(check, length: int, runs: int) -> float:
+    """The cap for one try: CAP_MS, or CAP_FACTOR times plain text on a slower machine."""
+    return max(CAP_MS, CAP_FACTOR * _ms(check, _whole("", PLAIN_UNIT, length), runs))
 
 
 def _whole(prefix: str, unit: str, length: int) -> str:
@@ -104,8 +117,18 @@ def _sweep(say) -> None:
                     grown = _grows(check, small, big)
                     if grown:
                         say(f"slow {label}: {what} {grown[0]:.2f} -> {grown[1]:.2f} ms")
-                if all(_ms(check, cap_text, runs) > CAP_MS for runs in TRIES):
-                    say(f"slow {label}: over {CAP_MS} ms at the cap")
+                # Slow only when every try is over: the first one under stops.
+                # Plain text is timed only for a try over CAP_MS (a slower machine).
+                over = None
+                for runs in TRIES:
+                    took_ms = _ms(check, cap_text, runs)
+                    cap = CAP_MS if took_ms <= CAP_MS else _cap_ms(check, len(cap_text), runs)
+                    if took_ms <= cap:
+                        over = None
+                        break
+                    over = (took_ms, cap)
+                if over:
+                    say(f"slow {label}: {over[0]:.2f} ms at the cap, over {over[1]:.1f} ms")
                 took = time.perf_counter() - start
                 if took > CASE_S:
                     say(f"slow {label}: the case took {took:.1f} s")
