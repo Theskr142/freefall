@@ -1,0 +1,38 @@
+name: Windows build problem
+description: Something went wrong installing, starting or using this fork's Windows build.
+title: "Windows build: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying the Windows build. This fork is unofficial and is not supported by the Freefall maintainers, so please report it here, not on the main project.
+
+        **Never paste API keys, tokens, passwords or personal files**, and check any screenshot or log for them before you add it. For a security problem, use [private vulnerability reporting](https://github.com/Theskr142/freefall/security/advisories/new) instead.
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: From Settings > System > About, for example "Windows 11 24H2, build 26100".
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Which build
+      description: The installer's SHA-256 from the release notes, or the windows-rc commit you built from.
+    validations:
+      required: true
+  - type: textarea
+    id: asked
+    attributes:
+      label: What you asked or did
+      description: The command or request, and the mode (dry run is the default).
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you expected, what you saw instead, and any error text. Remove keys, tokens and personal details first.
+    validations:
+      required: true

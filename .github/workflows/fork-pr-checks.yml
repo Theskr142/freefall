@@ -4,7 +4,7 @@ run-name: ${{ inputs.pr && format('Recheck PR {0}', inputs.pr) || 'Check new Fre
 # Upstream receives pull_request events. Discover our open heads from the fork.
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
       pr:

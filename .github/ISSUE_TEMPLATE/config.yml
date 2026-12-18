@@ -1,4 +1,4 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: Security problem in this fork
     url: https://github.com/Theskr142/freefall/security/advisories/new
