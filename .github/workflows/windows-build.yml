@@ -8,11 +8,17 @@
 # The MSI is NOT signed and this is NOT an official Freefall release. No
 # secret is read here and nothing is published: no release, no tag, no upload
 # outside this run's artifacts.
+#
+# windows-rc-try-* branches are throwaway sandboxes for outside pull requests
+# that two people have already read: the same build and install check run, but
+# no artifact is kept and the summary says it is a try. Only a windows-rc
+# run's file and hash count. An outside change never edits .github/, so a try
+# branch runs this same file.
 name: Windows build
 
 on:
   push:
-    branches: [windows-rc]
+    branches: [windows-rc, "windows-rc-try-*"]
   workflow_dispatch:
 
 permissions:
@@ -68,13 +74,19 @@ jobs:
           Copy-Item -LiteralPath $msi[0].FullName -Destination out
           "$hash  $($msi[0].Name)" | Set-Content -LiteralPath out/SHA256SUMS.txt -Encoding ascii
           @(
-            "### Unofficial community Windows build (not signed)",
+            if ($env:GITHUB_REF -eq "refs/heads/windows-rc") {
+              "### Unofficial community Windows build (not signed)"
+            } else {
+              "### TRY build of ``$env:GITHUB_REF_NAME``: not a windows-rc build, no file kept, never install"
+            }
             "",
             "- File: ``$($msi[0].Name)``",
             "- SHA-256: ``$hash``",
             "- Commit: ``$env:GITHUB_SHA``"
           ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      # Only windows-rc keeps its file, so a try MSI is never taken for it.
+      - if: github.ref == 'refs/heads/windows-rc'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-windows-x64-unofficial-unsigned
           path: |
