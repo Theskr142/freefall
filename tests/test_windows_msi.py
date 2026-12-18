@@ -8,9 +8,23 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_check_msi import pe
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows MSI build script")
+REPO = Path(__file__).resolve().parents[1]
 SCRIPT = Path("clients/windows/packaging/build-msi.ps1")
+# build-msi.ps1 runs this on the client it staged, so the fake checkout needs it.
+CHECK_MSI = Path("scripts/ci/check_msi.py")
+CLIENT = pe(["KERNEL32.dll"])  # a client the import check passes
+
+
+def checkout(root: Path) -> Path:
+    script = root / SCRIPT
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(REPO / SCRIPT, script)
+    (root / CHECK_MSI).parent.mkdir(parents=True)
+    shutil.copyfile(REPO / CHECK_MSI, root / CHECK_MSI)
+    return script.parent / "out/stage/bin/freefall-windows.exe"
 
 
 @pytest.mark.parametrize(
@@ -21,21 +35,23 @@ SCRIPT = Path("clients/windows/packaging/build-msi.ps1")
         ("short [path]", None),
         (None, "did not report"),
         ("failed", "cargo build failed"),
+        ("runtime", "needs a Visual C++ runtime DLL"),
     ],
 )
 def test_msi_stages_only_the_reported_client(tmp_path, target, error):
-    script = tmp_path / SCRIPT
-    script.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / SCRIPT, script)
+    staged = checkout(tmp_path)
     default = tmp_path / "clients/target/release/freefall-windows.exe"
     default.parent.mkdir(parents=True)
     if target != "short path":
-        default.write_bytes(b"old")
+        # A stale client where the build used to be, which the import check would pass.
+        default.write_bytes(CLIENT)
     messages = [{"reason": "compiler-artifact", "target": {"name": "other"}, "executable": str(default)}]
     if target:
         client = tmp_path / target / "release/freefall-windows.exe"
         client.parent.mkdir(parents=True, exist_ok=True)
-        client.write_bytes(b"current")
+        # The import check runs on the client this build reported, not the stale one.
+        current = pe(["KERNEL32.dll", "VCRUNTIME140.dll"]) if target == "runtime" else CLIENT + b"current"
+        client.write_bytes(current)
         messages.append(
             {"reason": "compiler-artifact", "target": {"name": "freefall-windows"}, "executable": str(client)}
         )
@@ -63,13 +79,14 @@ def test_msi_stages_only_the_reported_client(tmp_path, target, error):
         timeout=30,
         check=True,
     )
-    staged = script.parent / "out/stage/bin/freefall-windows.exe"
     if error:
         assert error in result.stdout
-        assert not staged.exists()
+        assert "reached download" not in result.stdout
+        if target != "runtime":
+            assert not staged.exists()
     else:
         assert "reached download" in result.stdout
-        assert staged.read_bytes() == b"current"
+        assert staged.read_bytes() == current
 
 
 @pytest.mark.parametrize(
@@ -85,12 +102,10 @@ def test_msi_stages_only_the_reported_client(tmp_path, target, error):
     ],
 )
 def test_msi_decodes_native_cargo_json_and_restores_encoding(tmp_path, encoding, outcome):
-    script = tmp_path / SCRIPT
-    script.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / SCRIPT, script)
+    staged = checkout(tmp_path)
     client = tmp_path / "caf\u00e9 [\u4e2d\u6587]" / "release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
-    client.write_bytes(b"current")
+    client.write_bytes(CLIENT)
 
     # A native process must emit the UTF-8 bytes. A PowerShell function
     # returning strings would skip the decoding that broke these paths.
@@ -128,10 +143,9 @@ def test_msi_decodes_native_cargo_json_and_restores_encoding(tmp_path, encoding,
         timeout=30,
         check=True,
     )
-    staged = script.parent / "out/stage/bin/freefall-windows.exe"
     if outcome == "success":
         assert b"reached download" in result.stdout
-        assert staged.read_bytes() == b"current"
+        assert staged.read_bytes() == CLIENT
     else:
         assert (b"cargo build failed" if outcome == "failure" else b"did not report exactly one") in result.stdout
         assert not staged.exists()
