@@ -334,6 +334,40 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
 }
 
 #[test]
+fn escape_twice_silences_the_live_voice_at_once() {
+    // The speaker sink owns its stream and queue: dropping it stops both.
+    struct Dropped(std::rc::Rc<std::cell::Cell<bool>>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+    let played = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let (flag, count) = (Dropped(gone.clone()), played.clone());
+    c.set_speaker(Box::new(move |pcm: &[u8]| {
+        let _keep = &flag;
+        count.set(count.get() + pcm.len());
+    }));
+    let voice = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+        brain
+            .0
+            .send_binary(media::encode(media::MediaKind::VoiceOut, 0.0, 1, &[1, 0, 2, 0]))
+            .unwrap();
+        c.pump(T).unwrap();
+    };
+    voice(&mut c, &mut brain);
+    assert_eq!(played.get(), 4, "voice plays before the stop");
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert!(!gone.get());
+    assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
+    assert!(gone.get(), "Esc twice lets go of the speaker and what it had queued");
+    voice(&mut c, &mut brain);
+    assert_eq!(played.get(), 4, "nothing is played after the stop");
+}
+
+#[test]
 fn escape_twice_nacks_and_stops_every_later_command() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();

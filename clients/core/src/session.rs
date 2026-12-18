@@ -836,6 +836,9 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                // Let go of the speaker: its stream stops and the Live voice
+                // already queued is dropped, so nothing more is said.
+                self.speaker = None;
                 NackScope::Escape
             }
         };
