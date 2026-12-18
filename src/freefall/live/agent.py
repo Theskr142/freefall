@@ -609,11 +609,16 @@ class LiveAgent:
             # backend waits on its send lock or a reconnect). The call ran,
             # so the send goes on to the end, once: a backend that answers
             # in two sends must not repeat the first. Not when the provider
-            # cancelled the call itself or Live is closing.
-            if ev.call_id in self._cancelled_calls or self.closed:
-                reply.cancel()
-            else:
-                await asyncio.shield(reply)
+            # cancelled the call itself or Live is closing, also if that
+            # comes while the send is still going on.
+            while not reply.done():
+                if ev.call_id in self._cancelled_calls or self.closed:
+                    reply.cancel()
+                    break
+                try:
+                    await asyncio.shield(reply)
+                except asyncio.CancelledError:
+                    pass  # look again: a withdrawal or a close stops the send
             raise
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:

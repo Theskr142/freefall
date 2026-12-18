@@ -181,3 +181,29 @@ def test_a_two_send_answer_cut_between_its_sends_goes_out_once_and_whole(how):
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("then", ["provider withdraws it", "Live closes", "another call is withdrawn (control)"])
+def test_a_withdrawal_or_close_after_the_stop_still_stops_an_answer_in_flight(then):
+    async def run():
+        s, agent, backend, call = await held_say()
+        try:
+            agent.cancel_tools()  # a stop: the answer goes on, waiting for the backend
+            await asyncio.sleep(0.05)
+            assert not call.done()
+            if then == "provider withdraws it":
+                await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["c1"]}))
+            elif then == "Live closes":
+                await agent.close()
+            else:
+                await agent._on_event(LiveEvent("tool_cancel", args={"ids": ["c2"]}))
+            await asyncio.sleep(0.05)
+            backend.release.set()
+            await ended(call)
+            await asyncio.sleep(0)
+            expected = [("say", {"ok": True})] if "control" in then else []
+            assert backend.results == expected
+        finally:
+            await s.close()
+
+    asyncio.run(run())
