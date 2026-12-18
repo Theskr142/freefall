@@ -894,6 +894,27 @@ def watch_user_input(brain, executor, loop):
     return on_user_input
 
 
+# The one stop the user makes that ends with a result (KillSwitch.on_escape).
+# The app also fires the kill switch itself, after a line was denied or
+# failed or the screen capture was lost: such a run stays available.
+_USER_STOP = "Esc pressed twice"
+
+
+def _ended_unstarted(result) -> bool:
+    """The run ended before the planner's first reply, with nothing dispatched:
+    no first frame, or the first model call failed."""
+    if result.status != "error" or result.commands or result.timings:
+        return False
+    return result.turns == 0 or (result.turns == 1 and bool(result.failed_model))
+
+
+def _close_request(tasks, request_id: int) -> None:
+    """Settle this command's own request. tasks.sqlite outlives the process,
+    and every later run tells its planner about each task that is not done."""
+    if (record := tasks.get(request_id)) and record.status != "done":
+        tasks.done(request_id)
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -1046,6 +1067,7 @@ async def _run_async(args, cfg: Config) -> int:
 
     task_text = args.text
     voice_task = None
+    request = None
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1079,13 +1101,24 @@ async def _run_async(args, cfg: Config) -> int:
         brain.note_task_id = request.id
         out(f"task: {task_text}")
         result = await brain.run(task_text)
-    except KeyboardInterrupt:
-        killswitch.trigger("Ctrl+C")
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        # Ctrl+C: asyncio.run cancels this coroutine and raises KeyboardInterrupt itself.
+        if isinstance(exc, KeyboardInterrupt):
+            killswitch.trigger("Ctrl+C")
+        if request is not None:
+            try:
+                _close_request(tasks, request.id)
+            except Exception as close_exc:
+                out(f"warning: could not close task {request.id}: {close_exc}")
         raise
     else:
         # The planner can activate another task or finish this one explicitly.
-        if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
-            tasks.done(request.id)
+        # A request the user stopped, or one that never started, is closed too,
+        # so a later run is not told it is pending. A run out of turns, or one
+        # that failed after it acted, stays available to `task activate`.
+        user_stop = result.status == "stopped" and killswitch.reason == _USER_STOP
+        if result.status == "done" or user_stop or _ended_unstarted(result):
+            _close_request(tasks, request.id)
     finally:
         executor.release_all()
         capturer.stop()
