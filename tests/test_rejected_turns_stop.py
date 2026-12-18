@@ -11,10 +11,14 @@ dry-run backend.
 """
 
 import asyncio
+import json
 from dataclasses import replace
 
+import pytest
 from brain_host import as_brain_host
+from test_background_recovery import planner, refuse
 from test_brain import make
+from test_server import ack, client, send, until
 
 from freefall.brain import RunResult
 from freefall.brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, REFUSED_TURNS_LIMIT, UNREAD_STUCK
@@ -201,3 +205,48 @@ def test_an_action_the_client_refused_did_not_run():
     assert len(provider.calls) == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
     assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran"
     assert failure_message(result).endswith("so nothing ran (only text, or lines it does not accept)")
+
+
+def app_run(monkeypatch, clicks, answer):
+    """The app's brain over real WebSocket frames: one turn of `clicks` click
+    lines, then prose turns. The client answers the first click with
+    `answer(ws, cmd)`; the others in that turn never reach it after a refusal."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    first = [f"click {10 * (n + 1)} 10" for n in range(clicks)]
+    planner(monkeypatch, [first] + [[PROSE.strip()]] * 6, seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 8
+            await send(ws, "input.text.append", text="search for shoes")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == first[0]
+            await answer(ws, cmd)
+            while True:
+                msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
+                if msg["type"] == "computer.commands":
+                    for c in msg["data"]["cmds"]:
+                        await ack(ws, c)
+                if msg["type"] == "error":
+                    return msg["data"], len(seen)
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("clicks", [1, 2, 3])
+def test_lines_after_a_click_the_client_refused_did_not_run(monkeypatch, clicks):
+    """The client refuses the first click (no_target_app, nothing posted) and
+    the app's brain drops the turn's other clicks unsent: none of them ran, so
+    the stop after three prose turns says nothing ran."""
+    error, turns = app_run(monkeypatch, clicks, lambda ws, c: refuse(ws, c, "no_target_app"))
+    assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
+    assert "after earlier actions ran" not in error["message"]
+    assert error["message"].endswith("so nothing ran (only text, or lines it does not accept)")
+
+
+def test_a_click_the_client_took_did_run(monkeypatch):
+    error, turns = app_run(monkeypatch, 1, ack)
+    assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
+    assert "so nothing ran in them, after earlier actions ran" in error["message"]

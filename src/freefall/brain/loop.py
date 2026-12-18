@@ -1478,6 +1478,10 @@ class Brain:
                     self._skip_stopped(cmd, timing, held)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if res.error is None and cmd.verb in MUTATING:
+            # Sent, and the client or the OS took it. A line dropped before
+            # this point (after an interrupt, a refused draw, a skip) never ran.
+            self._actions_run += 1
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -1827,8 +1831,6 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
-                    if not timing.extra.get("error"):  # the client refused or failed it: nothing ran
-                        self._actions_run += 1
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
