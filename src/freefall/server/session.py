@@ -23,7 +23,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import MIXED_STUCK, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -217,6 +217,14 @@ def failure_message(result) -> str:
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
+    elif result.status == "stuck" and (result.error or "").startswith(MIXED_STUCK):
+        # No model text in these either: the reason only counts turns.
+        text = "Stopped: for several turns every planned line was refused or could not be read, so nothing ran"
+    elif result.status == "stuck" and (result.error or "").startswith(UNREAD_STUCK):
+        text = (
+            "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran "
+            "(only text, or lines it does not accept)"
+        )
     elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
         # No model text in it: the reason only counts turns (public #1226).
         text = (

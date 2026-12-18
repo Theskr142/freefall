@@ -103,6 +103,8 @@ RETARGET_POLL_S = 0.05
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+UNREAD_STUCK = "no line could be read"
+MIXED_STUCK = f"{REFUSED_STUCK} or {UNREAD_STUCK}"
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -512,7 +514,12 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
-        self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
+        # Turns in a row that ran nothing because every line was refused, or
+        # because no line could be read (every line rejected, or prose only),
+        # and how many of them were the second kind.
+        self._refused_streak = 0
+        self._unread_streak = 0
+        self._no_line_turn = False  # the last turn had no valid line at all
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1987,6 +1994,9 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
+        # No valid line at all: every line rejected (and the rest skipped), or
+        # prose only. A cut or lost line is not the model's to count.
+        self._no_line_turn = n_cmds == 0 and not cut and not guard.missing and not stopped
         if n_cmds == 0 and not cut and not skipped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
@@ -2020,14 +2030,20 @@ class Brain:
             # A refused line is never recorded as an action, so a planner that
             # keeps writing one (`press win+r` in Background mode) used to burn
             # every turn and end as max_turns with nothing sent (public #1226).
-            if self._refused_turn and not self.cfg.guide:
+            # A reply whose every line was rejected, or that was prose only,
+            # did the same in every mode (#1226 follow-up).
+            refused = self._refused_turn and not self.cfg.guide
+            if refused or self._no_line_turn:
                 self._refused_streak += 1
+                self._unread_streak += not refused
                 if self._refused_streak >= REFUSED_TURNS_LIMIT:
+                    n, unread = self._refused_streak, self._unread_streak
+                    cause = REFUSED_STUCK if not unread else UNREAD_STUCK if unread == n else MIXED_STUCK
                     result.status = "stuck"
-                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    result.error = f"{cause} in {n} turns in a row, so nothing ran"
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
-        self._refused_streak = 0
+        self._refused_streak = self._unread_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -2384,6 +2400,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._no_line_turn = False
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)

@@ -1,0 +1,137 @@
+"""A planner whose every line is rejected by the parser, or that writes only
+prose, runs nothing, like the refused lines of public #1226. Such a turn was
+never counted: the run used up every turn and ended as max_turns. Now it
+counts toward the same streak as a refused turn, in every mode, and the run
+stops as stuck after REFUSED_TURNS_LIMIT turns in a row with a reason that
+names the cause. A turn of only say or wait lines stays neutral, and Guide
+refusals stay uncounted.
+
+No TCP, model or OS input: the real local Brain with a fake planner and the
+dry-run backend.
+"""
+
+import asyncio
+
+from brain_host import as_brain_host
+from test_brain import make
+
+from freefall.brain import RunResult
+from freefall.brain.loop import MIXED_STUCK, REFUSED_STUCK, REFUSED_TURNS_LIMIT, UNREAD_STUCK
+from freefall.server.session import failure_message
+
+REJECTED = "Scroll down to see more results.\n"  # a scroll line with no amount: rejected
+PROSE = "The page is still loading, so I will look again.\n"  # no command at all
+REFUSED = "press win+r\n"  # a system shortcut: Background mode refuses it
+DONE = 'done "ok"\n'
+
+
+def run(script, max_turns=8, **cfg):
+    brain, provider, backend, _ = make(script, max_turns=max_turns, **cfg)
+    result = asyncio.run(brain.run("search for shoes"))
+    return result, len(provider.calls), backend
+
+
+def background(monkeypatch, script, max_turns=8):
+    as_brain_host(monkeypatch, "windows")
+    return run(script, max_turns, background=True, platform="windows")
+
+
+def clicks(backend):
+    return [e.kind for e in backend.posted].count("mouse_down")
+
+
+def test_rejected_only_turns_stop_early():
+    result, turns, backend = run([REJECTED] * 8)
+    assert backend.posted == []  # nothing ran
+    assert turns == REFUSED_TURNS_LIMIT < 8
+    assert result.status == "stuck"
+    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+    assert "scroll" not in result.error.lower()  # no model text in the reason
+
+
+def test_prose_only_turns_stop_early():
+    result, turns, backend = run([PROSE] * 8)
+    assert backend.posted == []
+    assert turns == REFUSED_TURNS_LIMIT
+    assert result.status == "stuck"
+    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+
+
+def test_rejected_lines_with_skipped_lines_after_them_count_too():
+    # The click after the rejected line is skipped, so nothing of the turn ran.
+    result, turns, backend = run([REJECTED + "click 10 10\n"] * 8)
+    assert backend.posted == []
+    assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
+
+
+def test_rejected_then_done_finishes():
+    result, turns, _ = run([REJECTED, DONE])
+    assert result.status == "done" and turns == 2
+
+
+def test_a_valid_click_resets_the_count():
+    script = [REJECTED, REJECTED, "click 10 10\n", PROSE, REJECTED, DONE]
+    result, turns, backend = run(script)
+    assert result.status == "done" and turns == 6
+    assert clicks(backend) == 1
+
+
+def test_say_and_wait_only_turns_stay_neutral():
+    # wait-only turns neither count nor reset: two rejected turns, then waits,
+    # then a third rejected turn is the limit.
+    result, turns, _ = run([REJECTED, REJECTED, "wait 0.01\n", "wait 0.01\n", REJECTED, DONE])
+    assert result.status == "stuck" and turns == 5
+    # A say-only turn is a question to the user: the run ends as asked, not stuck.
+    result, turns, _ = run([REJECTED, REJECTED, 'say "Which size?"\n', DONE])
+    assert result.status == "asked" and turns == 3
+
+
+def test_refused_only_turns_still_stop_with_the_refusal_reason(monkeypatch):
+    result, turns, backend = background(monkeypatch, [REFUSED] * 8)
+    assert backend.posted == []
+    assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error == f"{REFUSED_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+
+
+def test_refused_and_rejected_turns_share_one_streak(monkeypatch):
+    result, turns, backend = background(monkeypatch, [REFUSED, REJECTED, PROSE, DONE])
+    assert backend.posted == []
+    assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error == f"{MIXED_STUCK} in 3 turns in a row, so nothing ran"
+
+
+def test_guide_refusals_are_still_not_counted():
+    # Guide mode refuses every action line; the run gets every turn, as before.
+    result, turns, backend = run(["click 10 10\n"] * 5, max_turns=5, guide=True)
+    assert backend.posted == []
+    assert turns == 5 and result.status == "max_turns"
+
+
+def test_guide_rejected_only_turns_stop_early():
+    result, turns, _ = run([REJECTED] * 8, guide=True)
+    assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error.startswith(UNREAD_STUCK)
+
+
+def test_the_app_says_why_nothing_ran():
+    """The overlay, History and brain.log text: never the repeat guard's
+    'kept repeating', since no action ran, and no model text."""
+    told = {
+        cause: failure_message(RunResult("stuck", error=f"{cause} in 3 turns in a row, so nothing ran"))
+        for cause in (UNREAD_STUCK, MIXED_STUCK, REFUSED_STUCK)
+    }
+    assert told[UNREAD_STUCK] == (
+        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran "
+        "(only text, or lines it does not accept)"
+    )
+    assert told[MIXED_STUCK] == (
+        "Stopped: for several turns every planned line was refused or could not be read, so nothing ran"
+    )
+    assert told[REFUSED_STUCK].startswith("Stopped: every planned line was refused for several turns")
+    assert not any("repeating" in text for text in told.values())
+    # A real stuck run says what the app now tells the user.
+    result, _, _ = run([PROSE] * 8)
+    assert failure_message(result) == told[UNREAD_STUCK]
+    # The repeat guard keeps its own text.
+    repeat = RunResult("stuck", error="the same actions ran 3 turns in a row without finishing: click 1 1")
+    assert failure_message(repeat) == "Stopped: the same actions kept repeating without progress"
