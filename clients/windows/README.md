@@ -88,7 +88,10 @@ hosted services the brain named. Talk (or Ctrl+Alt+Space) records until it
 is pressed again; Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for
 is denied, as in the headless client. Settings also hold the Live
-model and its key, and the speech-to-text for Talk. Plain Win32 through
+model and its key, and the speech-to-text for Talk. The menu's "Start when
+I sign in" is off until you turn it on: it adds the tray to your own sign-in
+apps (your user's Run key, listed in Task Manager's Startup apps), and
+uninstalling Freefall takes it away for the user who uninstalls. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
 (`scripts\windows\dev.ps1 setup`, then `.venv\Scripts\python.exe`).

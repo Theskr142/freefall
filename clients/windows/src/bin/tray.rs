@@ -18,6 +18,14 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    // The uninstaller's call: take this tray's sign-in entry away, then exit.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == freefall_windows::tray::FORGET_SIGN_IN)
+    {
+        app::forget_sign_in();
+        return;
+    }
     if let Err(e) = app::run() {
         app::error_box(&e);
         std::process::exit(1);
@@ -42,6 +50,10 @@ mod app {
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+        RegGetValueW, RegSetKeyValueW,
+    };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_SPACE};
     use windows::Win32::UI::Shell::*;
@@ -64,6 +76,7 @@ mod app {
     const ID_QUIT: usize = 4;
     const ID_STATUS: usize = 5;
     const ID_BRAIN_LOG: usize = 6;
+    const ID_SIGN_IN: usize = 7;
     const ID_TEXT: usize = 101;
     const ID_MODE: usize = 102;
     const ID_PRIVATE: usize = 103;
@@ -268,6 +281,112 @@ mod app {
             ..Default::default()
         };
         unsafe { CredWriteW(&cred, 0) }.map_err(|e| format!("Credential Manager: {e}"))
+    }
+
+    // ---- Start when I sign in: the signed-in user's Run key ----
+
+    /// The tray's entry under HKEY_CURRENT_USER (decisions in `t::SignInEntry`).
+    struct UserRunKey;
+
+    fn reg_read(key: &str, flags: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+        let (key, value) = (wide(key), wide(t::RUN_VALUE));
+        let mut size = 0u32;
+        unsafe {
+            let (k, v) = (PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr()));
+            if RegGetValueW(HKEY_CURRENT_USER, k, v, flags, None, None, Some(&raw mut size)).is_err() {
+                return None;
+            }
+            let mut data = vec![0u8; size as usize];
+            let out = Some(data.as_mut_ptr().cast::<c_void>());
+            if RegGetValueW(HKEY_CURRENT_USER, k, v, flags, None, out, Some(&raw mut size)).is_err() {
+                return None;
+            }
+            data.truncate(size as usize);
+            Some(data)
+        }
+    }
+
+    fn reg_delete(key: &str) -> Result<(), String> {
+        let (key, value) = (wide(key), wide(t::RUN_VALUE));
+        let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr())) };
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        r.ok().map_err(|e| e.to_string())
+    }
+
+    impl t::SignInEntry for UserRunKey {
+        fn run(&self) -> Option<String> {
+            let data = reg_read(t::RUN_KEY, RRF_RT_REG_SZ)?;
+            let units: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+
+        fn set_run(&mut self, command: &str) -> Result<(), String> {
+            let (key, value, data) = (wide(t::RUN_KEY), wide(t::RUN_VALUE), wide(command));
+            let bytes = (data.len() * 2) as u32;
+            let r = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR(value.as_ptr()),
+                    REG_SZ.0,
+                    Some(data.as_ptr().cast::<c_void>()),
+                    bytes,
+                )
+            };
+            r.ok().map_err(|e| e.to_string())
+        }
+
+        fn delete_run(&mut self) -> Result<(), String> {
+            reg_delete(t::RUN_KEY)
+        }
+
+        fn approved(&self) -> Option<Vec<u8>> {
+            reg_read(t::RUN_APPROVED_KEY, RRF_RT_REG_BINARY)
+        }
+
+        fn delete_approved(&mut self) -> Result<(), String> {
+            reg_delete(t::RUN_APPROVED_KEY)
+        }
+    }
+
+    fn starts_at_sign_in() -> bool {
+        std::env::current_exe().is_ok_and(|exe| t::starts_at_sign_in(&UserRunKey, &exe))
+    }
+
+    /// The menu item. Called outside `with_app`, so a box's own messages find
+    /// the app free.
+    fn toggle_sign_in() {
+        let Ok(exe) = std::env::current_exe() else {
+            error_box("Freefall could not find its own program file, so \"Start when I sign in\" did not change.");
+            return;
+        };
+        let mut entry = UserRunKey;
+        let on = !t::starts_at_sign_in(&entry, &exe);
+        match t::set_start_at_sign_in(&mut entry, &exe, on) {
+            Ok(()) => {
+                let line = if on {
+                    "Freefall starts in the notification area when you sign in."
+                } else {
+                    "Freefall no longer starts when you sign in."
+                };
+                with_app(|a| append_log(a.task, line));
+            }
+            Err(e) => error_box(&format!("Freefall could not change \"Start when I sign in\": {e}")),
+        }
+    }
+
+    /// `freefall-tray --forget-sign-in`, which the uninstaller runs as the
+    /// user: no window and no box, and the uninstall goes on either way.
+    pub fn forget_sign_in() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = t::forget_sign_in(&mut UserRunKey, &exe);
+        }
     }
 
     // ---- The brain ----
@@ -783,7 +902,7 @@ mod app {
         }
     }
 
-    fn tray_menu(hwnd: HWND, status: &str, running: bool) {
+    fn tray_menu(hwnd: HWND, status: &str, running: bool, sign_in: bool) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let s = wide(status);
@@ -794,6 +913,8 @@ mod app {
             let _ = AppendMenuW(menu, stop, ID_STOP, w!("Stop task"));
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings..."));
             let _ = AppendMenuW(menu, MF_STRING, ID_BRAIN_LOG, w!("Show brain log"));
+            let check = if sign_in { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, check, ID_SIGN_IN, w!("Start when I sign in"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit Freefall"));
             let mut pt = POINT::default();
@@ -1038,7 +1159,7 @@ mod app {
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
                     let (status, running) =
                         with_app(|a| (a.status.clone(), a.running.lock().unwrap().is_some())).unwrap_or_default();
-                    tray_menu(hwnd, &status, running);
+                    tray_menu(hwnd, &status, running, starts_at_sign_in());
                 }
                 LRESULT(0)
             }
@@ -1052,6 +1173,10 @@ mod app {
             }
             WM_COMMAND => {
                 let id = wp.0 & 0xFFFF;
+                if id == ID_SIGN_IN {
+                    toggle_sign_in();
+                    return LRESULT(0);
+                }
                 with_app(|a| match id {
                     ID_TASK => show(a.task),
                     ID_SETTINGS => show(a.settings),

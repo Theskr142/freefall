@@ -26,6 +26,7 @@ WXS_TEXT = (PKG / "Freefall.wxs").read_text(encoding="utf-8")
 SCRIPT = (PKG / "build-msi.ps1").read_text(encoding="utf-8")
 START = (PKG / "freefall.cmd").read_text(encoding="utf-8")
 CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8")
+TRAY_RS = (ROOT / "clients/windows/src/tray.rs").read_text(encoding="utf-8")
 WORKFLOWS = {
     name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")
 }
@@ -421,6 +422,32 @@ def test_the_port_finder_binds_as_the_brain_does():
         sole.bind(("0.0.0.0", 0))
         sole.listen(16)
         assert launcher_port([sole.getsockname()[1]]) is None
+
+
+def test_the_install_never_turns_start_at_sign_in_on_and_uninstall_takes_it_away():
+    pkg = wxs().find(f"{W}Package")
+    # Nothing in the package writes the user's Run key: the tray's menu item
+    # does, when that user turns "Start when I sign in" on.
+    assert "CurrentVersion\\Run" not in WXS_TEXT
+    assert 'pub const RUN_KEY: &str = "Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run";' in TRAY_RS
+    (ca,) = [c for c in pkg.findall(f"{W}CustomAction") if c.get("Id") == "ForgetSignIn"]
+    assert ca.get("ExeCommand") == '"[INSTALLFOLDER]bin\\freefall-tray.exe" --forget-sign-in'
+    assert 'pub const FORGET_SIGN_IN: &str = "--forget-sign-in";' in TRAY_RS
+    # As the uninstalling user (their HKCU), not as SYSTEM, before the files
+    # go; a failure there does not stop the uninstall.
+    assert (ca.get("Execute"), ca.get("Impersonate"), ca.get("Return")) == ("deferred", "yes", "ignore")
+    (step,) = pkg.find(f"{W}InstallExecuteSequence").findall(f"{W}Custom")
+    assert (step.get("Action"), step.get("Before")) == ("ForgetSignIn", "RemoveFiles")
+    # A full uninstall only: an upgrade keeps the user's choice.
+    assert step.get("Condition") == 'REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+    # The CI and release msi jobs check both on a real install.
+    assert 'pub const RUN_VALUE: &str = "Freefall tray";' in TRAY_RS
+    for needle in (
+        '$RunValue = "Freefall tray"',
+        "the install wrote a sign-in entry",
+        "the sign-in entry is still there after uninstall",
+    ):
+        assert needle in CHECK, needle
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():
