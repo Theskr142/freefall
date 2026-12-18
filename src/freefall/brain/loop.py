@@ -105,6 +105,8 @@ REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
 UNREAD_STUCK = "no line could be read"
 MIXED_STUCK = f"{REFUSED_STUCK} or {UNREAD_STUCK}"
+# Ends the reason of those stops when an earlier turn of the run did act.
+RAN_BEFORE = "ran before that"
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -519,6 +521,7 @@ class Brain:
         # and how many of them were the second kind.
         self._refused_streak = 0
         self._unread_streak = 0
+        self._actions_run = 0  # action lines this run ran (not refused, denied, failed or skipped)
         self._no_line_turn = False  # the last turn had no valid line at all
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1824,6 +1827,8 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
+                    if not timing.extra.get("error"):  # the client refused or failed it: nothing ran
+                        self._actions_run += 1
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
@@ -2041,6 +2046,13 @@ class Brain:
                     cause = REFUSED_STUCK if not unread else UNREAD_STUCK if unread == n else MIXED_STUCK
                     result.status = "stuck"
                     result.error = f"{cause} in {n} turns in a row, so nothing ran"
+                    if ran := self._actions_run:
+                        # Not "nothing ran" for the whole run: a caller deciding
+                        # whether to retry needs to know the run did act.
+                        unit = "action" if ran == 1 else "actions"
+                        result.error = (
+                            f"{cause} in the last {n} turns, so nothing ran in them; {ran} {unit} {RAN_BEFORE}"
+                        )
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = self._unread_streak = 0

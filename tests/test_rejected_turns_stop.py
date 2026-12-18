@@ -11,12 +11,13 @@ dry-run backend.
 """
 
 import asyncio
+from dataclasses import replace
 
 from brain_host import as_brain_host
 from test_brain import make
 
 from freefall.brain import RunResult
-from freefall.brain.loop import MIXED_STUCK, REFUSED_STUCK, REFUSED_TURNS_LIMIT, UNREAD_STUCK
+from freefall.brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, REFUSED_TURNS_LIMIT, UNREAD_STUCK
 from freefall.server.session import failure_message
 
 REJECTED = "Scroll down to see more results.\n"  # a scroll line with no amount: rejected
@@ -135,3 +136,68 @@ def test_the_app_says_why_nothing_ran():
     # The repeat guard keeps its own text.
     repeat = RunResult("stuck", error="the same actions ran 3 turns in a row without finishing: click 1 1")
     assert failure_message(repeat) == "Stopped: the same actions kept repeating without progress"
+
+
+CLICK = "click 10 10\n"
+
+
+def test_after_an_earlier_action_the_reason_says_only_the_last_turns_ran_nothing():
+    """A caller deciding whether to retry must not read "nothing ran" as the
+    whole run doing nothing: the reason, which the CLI prints in its result
+    line, and the app's task note both say the earlier turn did act."""
+    result, turns, backend = run([CLICK] + [PROSE] * 7)
+    assert clicks(backend) == 1
+    assert turns == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error == f"{UNREAD_STUCK} in the last 3 turns, so nothing ran in them; 1 action {RAN_BEFORE}"
+    assert failure_message(result) == (
+        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran in them, "
+        "after earlier actions ran (only text, or lines it does not accept)"
+    )
+
+
+def test_with_no_earlier_action_the_reason_still_says_nothing_ran():
+    result, _, _ = run([PROSE] * 8)
+    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran"
+    assert RAN_BEFORE not in result.error
+    assert failure_message(result).endswith("so nothing ran (only text, or lines it does not accept)")
+
+
+def test_earlier_actions_are_counted_and_refused_lines_are_not(monkeypatch):
+    # Two clicks ran; the refused lines after them were handed to the
+    # dispatcher (result.commands counts them) but never sent.
+    result, turns, backend = background(monkeypatch, [CLICK, CLICK, REFUSED, REFUSED, REFUSED, DONE])
+    assert clicks(backend) == 2
+    assert turns == 5 and result.status == "stuck"
+    assert result.commands > 2
+    assert result.error == f"{REFUSED_STUCK} in the last 3 turns, so nothing ran in them; 2 actions {RAN_BEFORE}"
+    assert failure_message(result).startswith(
+        "Stopped: every planned line was refused for several turns, so nothing ran in them, after earlier actions ran"
+    )
+
+
+def test_mixed_stop_after_an_action_says_so_too(monkeypatch):
+    result, _, _ = background(monkeypatch, [CLICK, REFUSED, REJECTED, PROSE, DONE])
+    assert result.error == f"{MIXED_STUCK} in the last 3 turns, so nothing ran in them; 1 action {RAN_BEFORE}"
+    assert failure_message(result) == (
+        "Stopped: for several turns every planned line was refused or could not be read, "
+        "so nothing ran in them, after earlier actions ran"
+    )
+
+
+def test_an_action_the_client_refused_did_not_run():
+    """The app's brain goes on after a line the client refused (Background or
+    Dry-run: no_target_app, nothing posted). That click did not run, so the
+    stop after it still says nothing ran."""
+    brain, provider, backend, _ = make([CLICK] + [PROSE] * 7, max_turns=8)
+    brain.stops_on_refused_line = False  # as SessionBrain: it recovers on each line
+    real = brain.executor.execute
+
+    async def refused(cmd, frame):
+        res = await real(cmd, frame)
+        return replace(res, events=[], error="no_target_app") if cmd.verb == "click" else res
+
+    brain.executor.execute = refused
+    result = asyncio.run(brain.run("search for shoes"))
+    assert len(provider.calls) == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran"
+    assert failure_message(result).endswith("so nothing ran (only text, or lines it does not accept)")
