@@ -2411,6 +2411,10 @@ class Brain:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
+                # Check again from the top: Esc twice (or the time limit)
+                # while the user was busy ends the run here, before a new turn
+                # sends the screen to the model or to the step_done check.
+                continue
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
