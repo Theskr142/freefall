@@ -153,6 +153,46 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn dry_run_explains_takeover_without_logging_the_command() {
+    let movement = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        t,
+        tag: 0,
+    };
+    for (events, reason) in [
+        (vec![movement(1.0), movement(1.05), movement(1.1)], "mouse movement"),
+        (vec![CLICK], "a mouse click"),
+        (vec![esc(1.0)], "a key press"),
+        (
+            vec![UserEvent {
+                kind: UserEventKind::Scroll,
+                ..CLICK
+            }],
+            "scrolling",
+        ),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::DryRun, false);
+        c.set_user_monitor(monitor(vec![events]));
+        brain.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c4", "line": "type \"private words\"", "frame_seq": 1, "mode": "dry-run"}]}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], "user-input");
+        let result = &brain.expect(ev::COMMAND_RESULTS)["results"][0];
+        assert_eq!(result["cmd_id"], "c4");
+        assert_eq!(result["error"], "bad_command: interrupted by the user");
+        assert!(h.posted.borrow().is_empty());
+        assert_eq!(
+            c.log,
+            [format!(
+                "dry-run: {reason} interrupted the preview. Queued commands were cancelled."
+            )]
+        );
+    }
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());

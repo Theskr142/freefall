@@ -29,6 +29,13 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 - **Confirmations** are all denied in this community build, and
   `--confirm ask` is refused.
 
+If a dry-run reports `bad_command: interrupted by the user`, look for a
+line such as `dry-run: a mouse click interrupted the preview`. The input
+monitor can cancel a queued command before the client parses it: a click,
+a scroll or a key press does (moving the mouse alone does not, on Windows).
+Retry without clicking, scrolling or typing after launch. The `--fake`
+client has no input monitor.
+
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). Background
