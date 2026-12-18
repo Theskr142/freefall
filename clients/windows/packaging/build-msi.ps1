@@ -157,32 +157,41 @@ if ($HostMinor -ne $Want) { throw "the host Python is $HostMinor; it must be $Wa
 # (--no-build-isolation --no-index), so nothing unhashed is downloaded.
 $Lock = Join-Path $Root "scripts\brain-lock-windows.txt"
 $LockTool = Join-Path $Root "scripts\dmg_brain.py"
-Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
-$env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
-$env:PIP_NO_INPUT = "1"
-& $HostPython -I $LockTool check-lock --target windows
-if ($LASTEXITCODE -ne 0) { throw "scripts\brain-lock-windows.txt does not match pyproject.toml" }
-$BuildVenv = Join-Path $Out "build-venv"
-if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Recurse -Force }
-& $HostPython -I -m venv $BuildVenv
-if ($LASTEXITCODE -ne 0) { throw "cannot create the build venv" }
-$Pip = Join-Path $BuildVenv "Scripts\python.exe"
-$Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
-  "--no-warn-script-location", "--no-deps")
-$Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)
-& $Pip @Common @Locked
-if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
-# The venv holds the same locked set: every dependency's own requirements are met.
-& $Pip -I -m pip check
-if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's requirements" }
-$Report = Join-Path $Out "pip-report.json"
-& $Pip @Common @Locked --target $SitePackages --report $Report
-if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
-& $HostPython -I $LockTool check-report --target windows --report $Report
-if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
-& $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
-if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
-Remove-Item -LiteralPath $BuildVenv -Recurse -Force
+# The script runs in the caller's PowerShell, so the caller's PIP_* settings
+# are put back exactly afterwards, whether pip succeeded or not.
+$CallerPip = @{}
+Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { $CallerPip[$_.Name] = $_.Value }
+try {
+  Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
+  $env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
+  $env:PIP_NO_INPUT = "1"
+  & $HostPython -I $LockTool check-lock --target windows
+  if ($LASTEXITCODE -ne 0) { throw "scripts\brain-lock-windows.txt does not match pyproject.toml" }
+  $BuildVenv = Join-Path $Out "build-venv"
+  if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Recurse -Force }
+  & $HostPython -I -m venv $BuildVenv
+  if ($LASTEXITCODE -ne 0) { throw "cannot create the build venv" }
+  $Pip = Join-Path $BuildVenv "Scripts\python.exe"
+  $Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
+    "--no-warn-script-location", "--no-deps")
+  $Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)
+  & $Pip @Common @Locked
+  if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
+  # The venv holds the same locked set: every dependency's own requirements are met.
+  & $Pip -I -m pip check
+  if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's requirements" }
+  $Report = Join-Path $Out "pip-report.json"
+  & $Pip @Common @Locked --target $SitePackages --report $Report
+  if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
+  & $HostPython -I $LockTool check-report --target windows --report $Report
+  if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
+  & $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
+  if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
+  Remove-Item -LiteralPath $BuildVenv -Recurse -Force
+} finally {
+  Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
+  foreach ($Name in $CallerPip.Keys) { Set-Item -LiteralPath "env:$Name" -Value $CallerPip[$Name] }
+}
 # Strip this machine's paths, as the macOS DMG build does:
 # - direct_url.json records the checkout this was installed from (file:///...);
 # - console-script launchers (site-packages\bin) embed the build-time python.exe path
