@@ -208,3 +208,19 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_missing_upstream_model_files_report_not_found_not_connection(files, status):
+    # Public #2059: a 404/410 from Hugging Face means the pinned revision is
+    # gone upstream, not that the user's connection dropped.
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status)))
+    with pytest.raises(local_speech.LocalSpeechError, match="not found upstream") as exc_info:
+        local_speech.install(SPEC, http=client)
+    assert "Check your connection" not in str(exc_info.value)
+
+
+def test_transient_http_error_still_suggests_checking_connection(files):
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(503)))
+    with pytest.raises(local_speech.LocalSpeechError, match="HTTP 503.*Check your connection"):
+        local_speech.install(SPEC, http=client)
