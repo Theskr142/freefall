@@ -210,6 +210,148 @@ def test_an_overlapping_stop_leaves_the_stopped_task_running_again(monkeypatch):
     assert ran == ["A", "A"]
 
 
+# ------------------------------------------- a stop cancelled while it finishes
+class Live:
+    """Live's tool calls, as Session.stop sees them: one act tool runs, and
+    once cancelled lets go only when `tool_let_go` is set, as a reply held by
+    a stalled provider socket does (stop waits for it briefly)."""
+
+    def __init__(self):
+        self.tool_let_go = asyncio.Event()
+        self.tool = asyncio.create_task(self._act())
+
+    async def _act(self):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await self.tool_let_go.wait()
+            raise
+
+    def cancel_tools(self):
+        self.tool.cancel()
+        return [self.tool]
+
+
+async def stop_still_finishing(w):
+    """A runs with a Live tool call; the Live `task stop` call (its own task)
+    stops it. A's job ends, and the stop still waits for the act tool."""
+    s = w.session
+    s.live = Live()
+    await w.a_running()
+    job = s.job
+    stop = asyncio.create_task(s.call("stop"))
+    await asyncio.sleep(0)
+    w.let_go.set()
+    await asyncio.gather(job, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert job.done() and s.stopping and not stop.done()
+    return stop
+
+
+def test_a_stop_cancelled_while_it_finishes_still_closes_its_request(monkeypatch):
+    """Live cancels the `task stop` call (tool_cancel) after A's job ended:
+    A is stopped and done, nothing is current, and the app is told so."""
+
+    async def go():
+        w = World(monkeypatch)
+        stop = await stop_still_finishing(w)
+        s = w.session
+        published = []  # the task list each publish would send the app
+        s.publish_tasks = AsyncMock(side_effect=lambda *a, **kw: published.append(w.states()))
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        s.live.tool_let_go.set()
+        return w.states(), s.current, s.stopping, w.labels[-1], published
+
+    states, current, stopping, last, published = run(go())
+    assert states == [("A", "done", True)] and current is None and not stopping
+    assert last == ("Paused", None) and published == [[("A", "done", True)]]
+
+
+def test_after_a_cancelled_stop_the_next_request_leaves_the_stopped_one_alone(monkeypatch):
+    """B starts after the cancelled stop and is stopped as usual: A stays
+    stopped and done all along, never back in the queue."""
+
+    async def go():
+        w = World(monkeypatch)
+        stop = await stop_still_finishing(w)
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        s = w.session
+        s.live.tool_let_go.set()
+        s.live = None
+        await s.start("B")
+        while "B" not in w.ran:
+            await asyncio.sleep(0)
+        during = w.states()
+        await s.call("stop")
+        return during, w.states(), w.ran
+
+    during, after, ran = run(go())
+    assert during == [("A", "done", True), ("B", "active", False)]
+    assert after == [("A", "done", True), ("B", "done", True)]
+    assert ran == ["A", "B"]
+
+
+def test_a_stop_cancelled_before_the_job_lets_go_closes_it_once(monkeypatch):
+    """Live cancels the `task stop` call while A's job is still letting go:
+    A ends stopped and done once, and the job ending later changes nothing."""
+
+    async def go():
+        w = World(monkeypatch)
+        s = w.session
+        s.live = Live()
+        await w.a_running()
+        job = s.job
+        stop = asyncio.create_task(s.call("stop"))
+        await asyncio.sleep(0)
+        assert not job.done() and s.stopping
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        closed = (w.states(), s.current, s.stopping)
+        w.let_go.set()
+        s.live.tool_let_go.set()
+        await asyncio.gather(job, return_exceptions=True)
+        await asyncio.sleep(0)
+        return closed, w.states(), s.current
+
+    closed, after, current = run(go())
+    assert closed == ([("A", "done", True)], None, False)
+    assert after == [("A", "done", True)] and current is None
+
+
+def test_control_cancelling_the_other_tool_call_leaves_the_stop_to_finish(monkeypatch):
+    """tool_cancel for a different call (the act tool, already cancelled by
+    the stop): the stop finishes on its own and closes A, as before."""
+
+    async def go():
+        w = World(monkeypatch)
+        stop = await stop_still_finishing(w)
+        s = w.session
+        s.live.tool.cancel()
+        s.live.tool_let_go.set()
+        assert await stop == {"stopped": True}
+        return w.states(), s.current, w.labels[-1]
+
+    states, current, last = run(go())
+    assert states == [("A", "done", True)] and current is None
+    assert last == ("Paused", None)
+
+
+def test_control_a_cancel_after_the_stop_returned_changes_nothing(monkeypatch):
+    async def go():
+        w = World(monkeypatch)
+        stop = await stop_still_finishing(w)
+        w.session.live.tool_let_go.set()
+        assert await stop == {"stopped": True}
+        stop.cancel()  # tool_cancel for a call that already replied
+        await asyncio.sleep(0)
+        return w.states(), w.session.current
+
+    assert run(go()) == ([("A", "done", True)], None)
+
+
 # ------------------------------------------------------------------- controls
 def test_control_one_stop_then_the_next_request(monkeypatch):
     async def go():
