@@ -135,7 +135,9 @@ physical pixels and every display reports scale 1. Full-screen capture uses
 the primary monitor (display 1). At startup, `--private APP` picks the monitor
 showing the largest part of the app's topmost visible window. It stays on
 that monitor for the session. If you move the app to another monitor, start
-a new session there.
+a new session there. If the selected display moves, changes size or disappears
+during a capture, Freefall stops before sending that frame. Retry the task
+after the display layout settles.
 
 ## Tests
 
