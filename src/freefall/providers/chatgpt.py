@@ -438,11 +438,10 @@ def trusted_executable(path: str | Path) -> str | None:
     return None
 
 
-def _win_resolve_npm_codex(shim: Path) -> tuple[bool, str | None]:
-    """If `shim` is an npm `.cmd`/`.bat` wrapper with a bundled native `codex.exe`,
-    return `(True, trusted_path_or_None)`; otherwise `(False, None)`."""
+def _win_npm_native(shim: Path) -> Path | None:
+    """The native `codex.exe` bundled with an npm `.cmd`/`.bat` wrapper, trusted or not."""
     if sys.platform != "win32" or shim.suffix.lower() not in (".cmd", ".bat"):
-        return False, None
+        return None
     pkg = shim.parent / "node_modules" / "@openai" / "codex" / "node_modules" / "@openai"
     for arch_pkg, target in (
         ("codex-win32-x64", "x86_64-pc-windows-msvc"),
@@ -450,8 +449,17 @@ def _win_resolve_npm_codex(shim: Path) -> tuple[bool, str | None]:
     ):
         native = pkg / arch_pkg / "vendor" / target / "bin" / "codex.exe"
         if native.is_file():
-            return True, trusted_executable(native)
-    return False, None
+            return native
+    return None
+
+
+def _win_resolve_npm_codex(shim: Path) -> tuple[bool, str | None]:
+    """If `shim` is an npm `.cmd`/`.bat` wrapper with a bundled native `codex.exe`,
+    return `(True, trusted_path_or_None)`; otherwise `(False, None)`."""
+    native = _win_npm_native(shim)
+    if native is None:
+        return False, None
+    return True, trusted_executable(native)
 
 
 def _path_dirs(env: dict[str, str]) -> list[str]:
@@ -510,6 +518,44 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
                         return native
                     continue
                 return found
+    return None
+
+
+def untrusted_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
+    """The Codex CLI file that exists but failed the trust check, or None.
+
+    Only for explaining a failed `find_codex()`; it never returns a path that
+    `find_codex()` would accept. Mirrors its lookup order and rules."""
+    if ownership_issue():
+        return None
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if explicit:
+        p = os.path.expanduser(explicit)
+        if not os.path.isabs(p) or not os.path.isfile(p):
+            return None
+        found = trusted_executable(p)
+        if not found:
+            return p
+        native = _win_npm_native(Path(found))
+        if native is not None and not trusted_executable(native):
+            return str(native)
+        return None
+    seen: set[str] = set()
+    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        for candidate in _codex_candidates(folder, env):
+            if not os.path.isfile(candidate):
+                continue
+            found = trusted_executable(candidate)
+            if found:
+                native = _win_npm_native(Path(found))
+                if native is not None and not trusted_executable(native):
+                    return str(native)
+                continue
+            return candidate
     return None
 
 

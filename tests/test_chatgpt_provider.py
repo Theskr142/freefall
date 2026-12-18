@@ -307,6 +307,16 @@ def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
         assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
 
 
+def test_doctor_explains_a_codex_that_is_found_but_not_trusted(monkeypatch):
+    monkeypatch.setattr(chatgpt, "ownership_issue", lambda: None)
+    monkeypatch.setattr(chatgpt, "untrusted_codex", lambda cfg: r"C:\tools\codex\codex.cmd")
+    line, fix = chatgpt_plan_check(Config(provider="chatgpt:"), find=lambda cfg: None, status=unexpected_status)
+    assert "found at" in line and "not trusted" in line and "not found" not in line
+    assert "only you and administrators" in fix
+    line, fix = chatgpt_plan_check(Config(provider="fake:demo"), find=lambda cfg: None, status=unexpected_status)
+    assert "not trusted" in line and fix is None
+
+
 def test_chatgpt_needs_no_api_key_and_no_model():
     assert _key_vendor("chatgpt:") is None and _key_vendor("codex:gpt-5") is None
     p = get_provider("chatgpt:", Config(codex_bin="/nonexistent/codex"))
@@ -938,6 +948,10 @@ def test_windows_acl_trust_and_pathext(tmp_path):
         chatgpt.find_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
         == str(cmd)
     )
+    assert (
+        chatgpt.untrusted_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
+        is None
+    )
 
     # Granting Everyone write or full access causes trust check to refuse it.
     for perm in ("W", "F"):
@@ -949,6 +963,15 @@ def test_windows_acl_trust_and_pathext(tmp_path):
                 is None
             )
             assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(cmd)), env={}, home=tmp_path / "nobody") is None
+            # The explanation names the file instead of saying "not found".
+            assert (
+                chatgpt.untrusted_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
+                == str(cmd)
+            )
+            assert (
+                chatgpt.untrusted_codex(SimpleNamespace(codex_bin=str(cmd)), env={}, home=tmp_path / "nobody")
+                == str(cmd)
+            )
         finally:
             subprocess.run(["icacls", str(cmd), "/remove", "*S-1-1-0"], capture_output=True, check=False)
 
@@ -996,3 +1019,21 @@ def test_windows_acl_trust_and_pathext(tmp_path):
         chatgpt.find_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
         == str(native_exe)
     )
+    assert (
+        chatgpt.untrusted_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
+        is None
+    )
+
+    # A trusted shim whose bundled native exe is not trusted is explained by the native path.
+    subprocess.run(["icacls", str(native_exe), "/grant", "*S-1-1-0:W"], capture_output=True, check=True)
+    try:
+        assert (
+            chatgpt.find_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
+            is None
+        )
+        assert (
+            chatgpt.untrusted_codex(None, env={"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}, home=tmp_path / "nobody")
+            == str(native_exe)
+        )
+    finally:
+        subprocess.run(["icacls", str(native_exe), "/remove", "*S-1-1-0"], capture_output=True, check=False)
