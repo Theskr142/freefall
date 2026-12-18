@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -102,11 +103,15 @@ def test_speech_model_command(files, monkeypatch, capsys):
     out = capsys.readouterr().out  # a model without the extra cannot run, so it is offered again
     assert out.startswith("needs-runtime\n") and f"{SPEC} missing\n" in out
     monkeypatch.setattr(local_speech, "python_supported", lambda: False)
-    assert main(["speech-model", "status"]) == 0 and capsys.readouterr().out == "unavailable\n"
-    assert (
-        main(["speech-model", "install", SPEC]) == 1
-        and "error On-device speech needs Python 3.12" in capsys.readouterr().out
-    )
+    assert main(["speech-model", "status"]) == 0
+    status = capsys.readouterr()
+    assert status.out == "unavailable\n"
+    assert status.err.startswith("On-device speech needs Python 3.12 or 3.13")
+    assert main(["speech-model", "install", SPEC]) == 1
+    assert capsys.readouterr().out == f"error {status.err}"
+    if sys.platform == "win32":
+        assert "virtual environment" in status.err
+        assert "delete" not in status.err and "make app" not in status.err
 
 
 @pytest.fixture
@@ -132,7 +137,21 @@ def test_without_the_extra_install_says_so_and_installs_nothing(files, no_extra,
     monkeypatch.setattr(local_speech, "install", lambda *a: pytest.fail("downloaded a model that cannot run"))
     assert main(["speech-model", "install", SPEC]) == 1
     out = capsys.readouterr().out
-    assert out.startswith("error On-device speech is not part of this brain") and "make app" in out
+    assert out.startswith("error On-device speech is not part of this brain")
+    if sys.platform == "win32":
+        assert 'python -m pip install -e ".[local-stt]"' in out
+        assert "Freefall.dmg" not in out and "make app" not in out
+    else:
+        assert "make app" in out
+
+
+def test_missing_model_points_to_the_download_command(files, monkeypatch):
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    why = local_speech.problem(SPEC)
+    assert why is not None
+    assert f"freefall speech-model install {SPEC}" in why
+    assert ("Settings > Voice" in why) == (sys.platform != "win32")
 
 
 def test_nothing_installs_python_packages_at_runtime():

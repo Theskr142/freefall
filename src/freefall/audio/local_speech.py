@@ -34,16 +34,21 @@ THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
 
+if sys.platform == "win32":
+    _INSTALL = 'From the Freefall source folder, run python -m pip install -e ".[local-stt]"'
+    _PYTHON_FIX = f"Create and activate a new virtual environment with a supported Python version. {_INSTALL}"
+    _RUNTIME_FIX = f"Activate the virtual environment you use for Freefall. {_INSTALL}"
+else:
+    _PYTHON_FIX = "Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    _RUNTIME_FIX = (
+        "Freefall.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
+    )
+
 UNSUPPORTED = (
     "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
-    f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    f"{sys.version_info[0]}.{sys.version_info[1]} here. {_PYTHON_FIX}"
 )
-
-
-NO_RUNTIME = (
-    "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
-    "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
-)
+NO_RUNTIME = f"On-device speech is not part of this brain (the local-stt extra). {_RUNTIME_FIX}"
 
 
 class LocalSpeechError(RuntimeError):
@@ -210,13 +215,13 @@ def runtime_available() -> bool:
 
 def problem(spec: str) -> str | None:
     """Why this model cannot run now and what to do about it, or None."""
-    fix = f"Download it in Settings > Voice, or run: freefall speech-model install {spec}"
     if not python_supported():
         return UNSUPPORTED
     if not runtime_available():
         return NO_RUNTIME
     if not installed(spec):
-        return f"The speech model {spec} is not downloaded. {fix}"
+        action = "Run" if sys.platform == "win32" else "Download it in Settings > Voice, or run:"
+        return f"The speech model {spec} is not downloaded. {action} freefall speech-model install {spec}"
     return None
 
 

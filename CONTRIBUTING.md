@@ -20,6 +20,8 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pytest
 ```
 
+For on-device transcription with Python 3.12 or 3.13, use `".[dev,local-stt]"` in the install command above. Download a model separately with `.\.venv\Scripts\freefall.exe speech-model install whisper:small`.
+
 Keep Win32 calls behind platform checks. Test event encoding with a fake dispatcher, use synthetic frames, and bind local test servers to loopback only. The Swift app builds on macOS only.
 
 ## The merge gate: `make ci`
