@@ -104,9 +104,12 @@ set /p "TASK=What should Freefall do? "
 if not defined TASK goto ask
 rem Delayed expansion keeps & | < > ^ in the task as text; quotes are dropped
 rem so the task stays one argument.
+rem --seconds: the client gives up on a task after 30 s by default, but the
+rem brain lets a task run for 120 s (max_seconds). Wait longer than the brain
+rem so a long task ends on the brain's own limit, with its message.
 setlocal EnableDelayedExpansion
 set "TASK=!TASK:"=!"
-"!CLIENT!" --text "!TASK!"
+"!CLIENT!" --seconds 180 --text "!TASK!"
 endlocal
 echo.
 goto ask
