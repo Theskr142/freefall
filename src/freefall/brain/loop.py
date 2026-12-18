@@ -980,7 +980,7 @@ class Brain:
         if frame is None or not isinstance(release, Command):
             return
         now = self.clock.now()
-        timing = ActionTiming(0, 0, f"release mouse  [{why}]", frame.t, now, now, now, now)
+        timing = ActionTiming.unplanned(0, 0, f"release mouse  [{why}]", frame.t, now)
         self._releasing = True
         try:
             await self._release_where_pressed(release, timing, frame)
@@ -1028,8 +1028,8 @@ class Brain:
             done = asyncio.get_running_loop().create_future()
             done.set_result(Verdict("allow", "release where pressed (the release was refused)"))
             now = self.clock.now()
-            t = ActionTiming(
-                timing.turn, timing.index, f"{c.raw}  [release where pressed]", timing.frame_t, now, now, now, now
+            t = ActionTiming.unplanned(
+                timing.turn, timing.index, f"{c.raw}  [release where pressed]", timing.frame_t, now
             )
             self._moving_back = c is back  # stays set if the move stalls and is cancelled
             await self._dispatch(c, t, frame, done)
@@ -1541,7 +1541,7 @@ class Brain:
                 return False
             sub_index += 1
             now = self.clock.now()
-            t = ActionTiming(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now, now, now, now)
+            t = ActionTiming.unplanned(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now)
             self.print(f"  point -> {line}")
             try:
                 await self._dispatch(sub, t, f)

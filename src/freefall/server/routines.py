@@ -103,7 +103,7 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
             return None
         brain.table = table
         now = brain.clock.now()
-        timing = ActionTiming(1, index, cmd.raw, frame.t, now, now, now, now)
+        timing = ActionTiming.unplanned(1, index, cmd.raw, frame.t, now)
         await brain._dispatch(cmd, timing, frame)
         error = timing.extra.get("error")
         if timing.extra.get("skipped"):
