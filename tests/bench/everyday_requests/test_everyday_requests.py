@@ -113,15 +113,10 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             async def loop() -> None:
                 """Act as the Mac until the task ends: answer every command, then show the screen."""
                 nonlocal state
-                while s.job is None:
-                    await asyncio.sleep(0.01)
-                while True:
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), 0.05)
-                    except TimeoutError:
-                        if s.job.done():
-                            return
-                        continue
+                # The server job can finish while its final messages are still
+                # in transit. Score the state the client actually received.
+                while state not in ("done", "stopped"):
+                    raw = await ws.recv()
                     if isinstance(raw, bytes):
                         continue
                     event = json.loads(raw)
@@ -149,7 +144,11 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             try:
                 await asyncio.wait_for(loop(), timeout)
             except TimeoutError:
-                raise AssertionError(f"{case.id} did not finish in {timeout} s; events {seen[-30:]}") from None
+                if s.job is not None and s.job.done() and not s.job.cancelled():
+                    s.job.result()  # Surface a failed job if it never sent the final state.
+                raise AssertionError(
+                    f"{case.id} did not finish in {timeout} s, last state {state}, errors {errors}, events {seen[-30:]}"
+                ) from None
             await asyncio.wait_for(s.job, 1)
     return mac, Outcome(state=state, errors=tuple(errors), model_turns=model.calls, confirmations=tuple(asked))
 
