@@ -1142,7 +1142,8 @@ class Brain:
                 if front is None or front != self._answered_in:
                     self._refocus_target = front
                     self._target_pending = False
-            ok = await confirm(c, v)
+            with self.gate.user_wait.waiting():
+                ok = await confirm(c, v)
         finally:
             self._answering = False
             self._answered_t = time.monotonic()
@@ -2368,12 +2369,13 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        waited = self.gate.user_wait.total  # the user's answers do not count (UserWait)
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.clock.now() - start - (self.gate.user_wait.total - waited) > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
