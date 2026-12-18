@@ -1234,6 +1234,12 @@ class Session:
         """A local frame, marked as an app frame is. The first one after a
         lost capture ends that hold."""
         self._local_retries = 0
+        if self._local_retry is not None:
+            # A call started capture again before the background try was due.
+            # Retire that try, so the next loss waits the first 0.5 s again
+            # instead of what was left of the old wait (up to 5 s).
+            self._local_retry.cancel()
+            self._local_retry = None
         if self.frames_held is not None and self.frames_held[0] == LOCAL_CAPTURE_LOST:
             self.note_frames_held(None)
         if self._frame_generation:

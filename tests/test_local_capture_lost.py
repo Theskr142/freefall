@@ -196,6 +196,49 @@ async def test_a_long_outage_keeps_retrying_at_the_longest_wait(s, backends):
     assert (await s.call("observe"))["jpeg"] != first["jpeg"]
 
 
+@run
+async def test_a_frame_from_a_call_retires_the_pending_try(s, backends):
+    """observe can start capture again while a background try is still
+    waiting, here the 5 s one after four failed tries. The frame that ends
+    the hold retires that try, so the next loss is tried again after 0.5 s,
+    not when the old wait runs out."""
+    grab = Backend(RED)
+    backends.queue.append(grab)
+    await s.call("observe")
+
+    def no_backend_yet(*_):
+        raise OSError("no display to capture yet")
+
+    loop = asyncio.get_running_loop()
+    real, waits = loop.call_later, []
+
+    def call_later(delay, callback, *args):
+        if callback == s._retry_local_capture:
+            waits.append(delay)
+            if len(waits) <= 4:  # the four failed tries run at once
+                delay = 0
+        return real(delay, callback, *args)
+
+    backends.later = no_backend_yet
+    loop.call_later = call_later
+    try:
+        grab.broken.set()
+        await eventually(lambda: len(waits) == 5)
+        assert waits == [0.5, 1.0, 2.0, 4.0, 5.0]  # the last one is still waiting
+        again = Backend(BLUE)
+        backends.queue.append(again)
+        # Capture starts again before the 5 s try: the call itself still
+        # refuses (the hold), the frame that follows ends it.
+        with pytest.raises(ValueError, match="held"):
+            await s.call("observe")
+        await eventually(lambda: s.frames_held is None)
+        again.broken.set()
+        await eventually(lambda: len(waits) == 6, timeout=2)
+        assert waits[5] == 0.5
+    finally:
+        del loop.call_later
+
+
 def test_a_running_task_resumes_after_a_short_outage(monkeypatch, tmp_path, backends):
     """The MCP caller only polls task_status: the task is not given up on the
     hold, and plans again once the screen is back."""
