@@ -1664,6 +1664,11 @@ class Session:
         try:
             cancelled = []
             tools = []
+            # The request this stop is for, by its run: the task and the job running
+            # it. Another stop can overlap this one (the app's Esc and an MCP or Live
+            # stop): the first to finish lets the next request start, which this stop
+            # never cancelled and must not close, even when it re-activates this task.
+            run = (self.current, self.job)
             self.drop_audio()
             self.audio_overflow = False
             if self.live is not None:
@@ -1685,17 +1690,35 @@ class Session:
                 # hold that send for tens of seconds: stop waits for it only briefly.
                 waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
             await asyncio.gather(*waits)
-            if self.current:
-                self.stopped.add(self.current)
-                self.tasks.done(self.current)
-                self.current = None
+        except asyncio.CancelledError:
+            # This stop was cancelled while it waited (Live cancels the `task
+            # stop` call that runs it). The job it cancelled left closing its
+            # request to the stop, so the stop still closes it and says so.
+            self._close_stopped(run)
+            self.stopping = False
+            if notify:
+                with suppress(Exception):  # a disconnected client must not mask cancellation
+                    await self._stopped_notice(run)
+            raise
+        else:
+            self._close_stopped(run)
         finally:
             # Never leave the session busy for good, even when the caller is
             # cancelled while waiting.
             self.stopping = False
         if notify:
+            await self._stopped_notice(run)
+
+    def _close_stopped(self, run):
+        if self.current and (self.current, self.job) == run:
+            self.stopped.add(self.current)
+            self.tasks.done(self.current)
+            self.current = None
+
+    async def _stopped_notice(self, run):
+        if self.current is None or (self.current, self.job) == run:  # not over a newer request's labels
             await self.label("Paused")
-            await self.publish_tasks()
+        await self.publish_tasks()
 
     async def close(self):
         async with AsyncExitStack() as cleanup:
