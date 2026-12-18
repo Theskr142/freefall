@@ -224,9 +224,11 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lpa
         ..Default::default()
     };
     // SAFETY: valid monitor handle from the enumeration and a sized struct.
-    if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
-        out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
+    if !unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
+        out.clear();
+        return BOOL(0); // A partial list could assign this display id to another monitor.
     }
+    out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
     BOOL(1)
 }
 
@@ -234,7 +236,11 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lpa
 fn monitors() -> Vec<Monitor> {
     let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
     // SAFETY: the callback only pushes into `found`, which outlives the call.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
+    let complete =
+        unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
+    if !complete.as_bool() {
+        return Vec::new();
+    }
     found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
     found
         .into_iter()
@@ -243,6 +249,16 @@ fn monitors() -> Vec<Monitor> {
             rect: [r.left, r.top, r.right, r.bottom],
         })
         .collect()
+}
+
+// The first WGC frame can take two seconds. Only send it with the coordinates
+// used for planning if the same display still occupies that rectangle (#748).
+fn check_display(display: u32, planned: &[Monitor], current: &[Monitor]) -> Result<(), String> {
+    let index = display.wrapping_sub(1) as usize;
+    match (planned.get(index), current.get(index)) {
+        (Some(before), Some(after)) if before == after => Ok(()),
+        _ => Err("capture: display layout changed or could not be read. Check the displays and retry".into()),
+    }
 }
 
 pub struct WinCapture {
@@ -286,12 +302,10 @@ impl WinCapture {
 
     /// Re-enumerate monitors and drop streams whose layout moved (#748).
     /// The session calls this at the top of every capture cycle, so
-    /// bounds, the display list and the frame crop can never disagree
-    /// with live window/input coordinates. Cheap (EnumDisplayMonitors
-    /// only); a failed enumeration keeps the last known layout.
+    /// a failed enumeration must invalidate the previous bounds too.
     fn refresh_layout(&mut self) {
         let fresh = monitors();
-        if fresh.is_empty() {
+        if fresh == self.monitors {
             return;
         }
         let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
@@ -303,7 +317,6 @@ impl WinCapture {
     }
 
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
-        self.refresh_layout();
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -387,6 +400,14 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        let frame = self.grab_planned(display, plan)?;
+        check_display(display, &self.monitors, &monitors())?;
+        Ok(frame)
+    }
+}
+
+impl WinCapture {
+    fn grab_planned(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
@@ -443,5 +464,32 @@ impl Capture for WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_needs_the_same_monitor_and_bounds_after_capture() {
+        let monitor = Monitor {
+            handle: HMONITOR::default(),
+            rect: [0, 156, 1280, 876],
+        };
+        let moved = Monitor {
+            rect: [0, 0, 1280, 720],
+            ..monitor
+        };
+        let replacement = Monitor {
+            handle: HMONITOR(std::ptr::dangling_mut()),
+            ..monitor
+        };
+        assert!(check_display(1, &[monitor], &[monitor]).is_ok());
+        assert!(check_display(1, &[monitor], &[moved]).is_err());
+        assert!(check_display(1, &[monitor], &[replacement]).is_err());
+        assert!(check_display(1, &[monitor], &[]).is_err());
+        assert!(check_display(2, &[moved, monitor], &[moved]).is_err());
+        assert!(check_display(1, &[monitor, moved], &[monitor]).is_ok());
     }
 }
