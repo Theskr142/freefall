@@ -394,7 +394,14 @@ class DexterPointer:
                 if value.step_status in ("complete", "impossible"):
                     ending.append("done" if value.step_status == "complete" else "impossible")
                     return
-                g = classify(value.rows, lane.held, cfg.button_threshold, cfg.scroll_threshold, cfg.scroll_gain)
+                g = classify(
+                    value.rows,
+                    lane.held,
+                    cfg.button_threshold,
+                    cfg.scroll_threshold,
+                    cfg.scroll_gain,
+                    right_held=lane.right_held,
+                )
                 for line in lane.lines(g):
                     verb = line.split()[0]
                     used[verb == "scroll"] += verb in PRESSES
