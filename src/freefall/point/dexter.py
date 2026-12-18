@@ -377,7 +377,11 @@ class DexterPointer:
                         return
 
         async def receiver() -> None:
+            finished = False  # the step marked complete, its lines queued
             while True:
+                if finished:
+                    ending.append("done")
+                    return
                 kind, value = wire.decode(await ws.recv())
                 if kind != "actions":
                     if kind in ("obs_ack", "keepalive"):
@@ -391,7 +395,11 @@ class DexterPointer:
                 result.inference_ms.append(value.inference_ms)
                 result.steps += 1
                 steps.take(value, frame_now())
-                if value.step_status in ("complete", "impossible"):
+                last = value.step_status in ("complete", "impossible")
+                # A held press is sent only when it comes up. In a step marked
+                # complete, its release is still sent (the drag); a press still
+                # down there was never sent, so the run is not done.
+                if last and not (value.step_status == "complete" and lane.held):
                     ending.append("done" if value.step_status == "complete" else "impossible")
                     return
                 g = classify(
@@ -402,6 +410,10 @@ class DexterPointer:
                     cfg.scroll_gain,
                     right_held=lane.right_held,
                 )
+                if last and g.kind != "release":
+                    result.detail = "Dexter finished during a drag it never let go of, so the drag was not sent"
+                    return
+                finished = last
                 for line in lane.lines(g):
                     verb = line.split()[0]
                     used[verb == "scroll"] += verb in PRESSES
