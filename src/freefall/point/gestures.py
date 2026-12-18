@@ -35,7 +35,9 @@ class Gesture:
     x: float  # 0..1 of the capture
     y: float
     ticks: int = 0  # scroll: + up, - down (wheel lines)
-    at: tuple[float, float] | None = None  # hold: where the button went down, when that was in this step
+    # hold: where the button went down, when that was in this step; release: where
+    # a new press still down at the step's end went down
+    at: tuple[float, float] | None = None
     right_down: bool = False  # the right button is still down at the step's end
     # release: a click or double click that went down and came up again later
     # in the same step, and where it went down
@@ -72,14 +74,17 @@ def classify(
         up = left.index(False)  # let go here, wherever the step then moves
         # A press that goes down and comes up again after that, in the same
         # step, is a click of its own (two: a double click). One still down
-        # at the step's end is the next step's press.
+        # at the step's end is held from the row it went down at.
         rest = left[up:]
         again = _presses(rest, False) - rest[-1]
-        then = None
+        then = at = None
         if again:
             down = up + rest.index(True)
             then = ("double" if again >= 2 else "click", rows[down][0], rows[down][1])
-        return Gesture("release", rows[up][0], rows[up][1], right_down=right_down, then=then)
+        if rest[-1]:
+            down = len(left) - left[::-1].index(False)
+            at = (rows[down][0], rows[down][1])
+        return Gesture("release", rows[up][0], rows[up][1], at=at, right_down=right_down, then=then)
     presses = _presses(left, held)
     if presses >= 2:
         return Gesture("double", x, y, right_down=right_down)
@@ -133,6 +138,8 @@ class Lane:
                 verb, tx, ty = g.then
                 x, y = to_px(tx, ty, self.capture)
                 out.append(f"{verb} {x} {y}")
+            if g.at:
+                self.hold_from = to_px(*g.at, self.capture)
         elif self.held:
             # Any other gesture while a hold is pending: Dexter changed its
             # mind. Drop the hold (nothing was pressed) and do the gesture.

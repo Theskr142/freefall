@@ -43,6 +43,27 @@ def test_the_pointer_sends_both_end_to_end():
     assert point([HOLD, step(0.6, left=(1, 0, 1, 0))]) == [f"drag {at(0.3)} {at(0.6)}", f"click {at(0.6)}"]
 
 
+# A new press still down when the release step ends is held from where it
+# went down (reported on this PR with these two cases).
+AGAIN = step([0.6, 0.6, 0.8, 0.8], left=(1, 0, 1, 1))  # lets go at 0.6, down again at 0.8
+
+
+def test_a_press_still_down_after_the_release_that_comes_up_next_is_a_click():
+    sent = lane_lines([HOLD, AGAIN, step(0.8, left=(0, 0, 0, 0))])
+    assert presses(sent) == [f"drag {at(0.3)} {at(0.6)}", f"click {at(0.8)}"]
+
+
+def test_a_press_still_down_after_the_release_drags_from_where_it_went_down():
+    sent = lane_lines([HOLD, AGAIN, step(0.9, left=(1, 1, 1, 1)), step(0.95, left=(0, 0, 0, 0))])
+    assert presses(sent) == [f"drag {at(0.3)} {at(0.6)}", f"drag {at(0.8)} {at(0.95)}"]
+
+
+def test_the_classifier_reports_where_the_new_press_went_down():
+    g = classify(AGAIN, held=True)
+    assert (g.kind, g.at, g.then) == ("release", (0.8, Y), None)
+    assert classify(step(0.6, left=(1, 0, 0, 0)), held=True).at is None
+
+
 # Controls: the same on #2013's head.
 
 
