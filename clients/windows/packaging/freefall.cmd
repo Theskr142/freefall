@@ -38,6 +38,18 @@ set "MISSING=%HERE%freefall-brain.cmd"
 if not exist "%MISSING%" goto missing
 set "MISSING=%HERE%brain\python\python.exe"
 if not exist "%MISSING%" goto missing
+rem Exit 1 also means a program holds the brain's port but does not answer
+rem as a brain this client can use (another program, or a brain that fails
+rem the check or closes the session). A brain started now could not get
+rem the port and would close at once, and every probe below would fail:
+rem ask the bundled Python whether the brain's address can be bound, as
+rem the brain binds it. 0: it is held (in use, or refused: a program that
+rem holds 0.0.0.0 exclusively, or a port Windows reserves); 1: it is free
+rem (a program on 0.0.0.0 alone does not stop the brain); any other code,
+rem a failed check included, starts the brain as before.
+"%MISSING%" -I -B -c "import errno, socket, sys; a = ('127.0.0.1', 8765); exec('try:\n socket.socket().bind(a)\nexcept OSError as e:\n sys.exit(e.errno not in (errno.EADDRINUSE, errno.EACCES))'); sys.exit(1)" >nul 2>&1
+set "HELD=%errorlevel%"
+if "%HELD%"=="0" goto port_taken
 rem A fresh 32-byte owner token for the brain started here. The brain reads
 rem it once (FREEFALL_OWNER_TOKEN) and every client run below proves it holds
 rem the same token and checks the brain's answer before anything is sent, so
@@ -50,14 +62,28 @@ echo Starting the Freefall brain in its own window...
 rem --only-named-hosted: a key in the environment alone never picks a hosted
 rem safety checker or speech-to-text (as the client's own brain start).
 start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
+rem 3 while waiting: another Freefall's brain got the port first (Freefall
+rem opened twice at once), so the one started here cannot: say so now.
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul
   "%CLIENT%" --fake >nul 2>&1 && goto ready
+  if errorlevel 3 if not errorlevel 4 goto other_freefall
 )
 echo The brain did not answer within a minute. Open the "Freefall brain"
 echo window on the taskbar to see why.
 pause
 exit /b 1
+
+:port_taken
+echo Freefall cannot start its brain: port 8765, the brain's port, is held
+echo by something that does not answer as a brain this Freefall can use,
+echo or Windows reserves it. It may be another program or a Freefall brain
+echo left from before. Close it, then start Freefall again. To find it, run
+echo   netstat -ano ^| findstr :8765
+echo in a terminal: the last number is its process ID in Task Manager. If
+echo nothing is listed, see whether Windows reserves the port:
+echo   netsh interface ipv4 show excludedportrange protocol=tcp
+goto stop
 
 :other_freefall
 echo Freefall is already running: its brain serves only the Freefall that

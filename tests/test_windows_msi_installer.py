@@ -12,6 +12,7 @@ the MSI is built and installed on Windows in CI.
 
 import os
 import re
+import socket
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -327,6 +328,102 @@ def test_the_launcher_waits_longer_than_the_brain_lets_a_task_run():
     seconds = re.fullmatch(r" --seconds (\d+) ", tasks[0])
     assert seconds, tasks[0]
     assert int(seconds.group(1)) > Config().max_seconds
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs the launcher in cmd.exe")
+def test_the_launcher_stops_when_something_else_holds_the_brain_port(tmp_path):
+    """Exit 1 from the probe also comes back when a program holds port 8765
+    but does not answer as a brain the client can use. The launcher started a
+    second brain, which could not get the port and closed at once, then wait
+    out 60 more probes and point at that closed window. It now asks the
+    bundled Python whether the brain's address can be bound and stops with a
+    port message. The check runs for real here, with this Python and a free
+    port in place of 8765; the client and brain are .cmd stand-ins as above."""
+    check = (
+        '"%MISSING%" -I -B -c "import errno, socket, sys; a = (\'127.0.0.1\', 8765); '
+        "exec('try:\\n socket.socket().bind(a)\\nexcept OSError as e:\\n "
+        "sys.exit(e.errno not in (errno.EADDRINUSE, errno.EACCES))'); sys.exit(1)\" >nul 2>&1"
+    )
+    assert START.count(check) == 1
+    assert START.index(check) < START.index("secrets.token_hex") < START.index('start "Freefall brain"')
+    assert 'set "FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session"' in START
+    script = START.replace(r"bin\freefall-windows.exe", r"bin\freefall-windows.cmd")
+    script = script.replace('"%CLIENT%" --fake', 'call "%CLIENT%" --fake')
+    script = script.replace('start "Freefall brain" /min "%HERE%', 'call "%HERE%')
+    script = script.replace('set /p "TASK=What should Freefall do? "', "echo TASK-PROMPT& exit /b 0")
+    not_a_program = tmp_path / "not a program.exe"
+    not_a_program.write_bytes(b"MZ")
+    token_call = 'call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"'
+    script = script.replace(token_call, "echo " + "0" * 64)
+
+    def run(codes, default, port, *, python=sys.executable):
+        here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
+        (here / "bin").mkdir(parents=True)
+        own = script.replace(check, check.replace('"%MISSING%"', f'"{python}"').replace("8765", str(port)))
+        (here / "freefall.cmd").write_text(own, encoding="ascii")
+        (here / "bin/freefall-windows.cmd").write_text(_FAKE_CLIENT, encoding="ascii")
+        for i, code in enumerate(codes, 1):
+            (here / f"bin/code{i}.txt").write_text(f"{code}\n", encoding="ascii")
+        (here / "bin/default.txt").write_text(f"{default}\n", encoding="ascii")
+        (here / "freefall-brain.cmd").write_text('@echo off\n>"%~dp0started.txt" echo started\n', encoding="ascii")
+        (here / "brain/python").mkdir(parents=True)
+        (here / "brain/python/python.exe").write_bytes(b"MZ")
+        done = subprocess.run(
+            ["cmd.exe", "/d", "/c", "call", str(here / "freefall.cmd")],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        probes = int((here / "bin/count.txt").read_text().strip())
+        return done.returncode, done.stdout, probes, (here / "started.txt").exists()
+
+    # A program that listens on the brain's address and never answers: the
+    # client's probe fails (1) and the brain could not bind.
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(16)
+        port = held.getsockname()[1]
+        code, out, probes, started = run([], 1, port)
+        assert code == 1 and probes == 1 and not started, out
+        assert "cannot start its brain: port 8765" in out and "findstr :8765" in out, out
+        assert "within a minute" not in out and "Freefall is ready" not in out and "TASK-PROMPT" not in out
+        # A brain that answers on the port is used as before; no check runs.
+        code, out, probes, started = run([0], 1, port)
+        assert code == 0 and probes == 1 and not started and "TASK-PROMPT" in out, out
+        # A check that cannot run (here the bundled Python is no program)
+        # starts the brain as before, held port or not.
+        code, out, probes, started = run([1, 0], 1, port, python=not_a_program)
+        assert code == 0 and probes == 2 and started and "Freefall is ready" in out, out
+    # A program on 0.0.0.0 only: the brain can still bind 127.0.0.1 there and
+    # is started and waited for, as before (the probe fails until it answers).
+    with socket.socket() as wide:
+        wide.bind(("0.0.0.0", 0))
+        wide.listen(16)
+        code, out, probes, started = run([1, 0], 1, wide.getsockname()[1])
+        assert code == 0 and probes == 2 and started and "port 8765, the brain's port" not in out, out
+    # A program that holds 0.0.0.0 exclusively: binding 127.0.0.1 there is
+    # refused (WSAEACCES) for the brain as well, so this stops too.
+    with socket.socket() as sole:
+        sole.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sole.bind(("0.0.0.0", 0))
+        sole.listen(16)
+        code, out, probes, started = run([], 1, sole.getsockname()[1])
+        assert code == 1 and probes == 1 and not started and "cannot start its brain: port 8765" in out, out
+    # Nothing listens: the brain is started and waited for, as before.
+    with socket.socket() as gone:
+        gone.bind(("127.0.0.1", 0))
+        port = gone.getsockname()[1]
+    code, out, probes, started = run([1, 1, 0], 1, port)
+    assert code == 0 and probes == 3 and started and "port 8765, the brain's port" not in out, out
+    code, out, probes, started = run([], 1, port)
+    assert code == 1 and probes == 61 and started and "within a minute" in out, out
+    # Freefall opened twice at once: the port was still free at the check, then
+    # the other launcher's brain got it first and answers 3 while this one waits.
+    # Say so at once, not after 61 probes that point at a brain that could not start.
+    code, out, probes, started = run([1, 1], 3, port)
+    assert code == 1 and probes == 3 and started and "Freefall is already running" in out, out
+    assert "within a minute" not in out and "Freefall is ready" not in out and "TASK-PROMPT" not in out, out
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():
