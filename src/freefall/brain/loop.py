@@ -109,6 +109,8 @@ BACKGROUND_OPENED = (
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
+# How often a wait for the screen checks Esc twice (the kill switch).
+KILL_POLL_S = 0.05
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -2157,12 +2159,20 @@ class Brain:
 
         A client's frame can reach the brain before the action's
         acknowledgement; when the client says when it posted the input and
-        when each frame was captured, that frame counts (ring.shows_after)."""
+        when each frame was captured, that frame counts (ring.shows_after).
+
+        Esc twice ends the wait at once: the caller reports the run stopped."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+            changed = await self._until_killed(
+                self.ring.wait_change_after(
+                    self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+                )
             )
+            if self.killswitch.stopped:
+                # A stop is no sign that the action did nothing on screen.
+                self._last_mutating_cmd = None
+                return False
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
@@ -2198,6 +2208,21 @@ class Brain:
             return True
         newest = self.ring.newest()
         return False if newest is not None and newest.seq > self._seq_at_mutation else None
+
+    async def _until_killed(self, aw):
+        """Await `aw`, but give up (None) as soon as the kill switch trips:
+        Esc twice must not wait out the rest of a wait for the screen."""
+        task = asyncio.ensure_future(aw)
+        try:
+            while not task.done():
+                if self.killswitch.stopped:
+                    return None
+                await asyncio.wait({task}, timeout=KILL_POLL_S)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
@@ -2509,7 +2534,11 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                refused = (self.cfg.verify_done or acted) and await self._settle()
+                if self.killswitch.stopped:  # Esc twice while the screen caught up
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
+                if refused:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -2563,6 +2592,11 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            if self.killswitch.stopped:
+                # Esc twice during that wait: stopped, also after the last
+                # turn (which would otherwise end as max_turns).
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
             if self._after_repeat(changes0, result):
                 break
         result.turns = turn
