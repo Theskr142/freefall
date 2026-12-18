@@ -98,11 +98,12 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
-# Turns in a row whose every line was refused before a run stops as stuck
+# Turns in a row whose every desktop line was refused before a run stops as stuck
 # (public #1226): a refused line never reaches the client, so the screen
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
-REFUSED_STUCK = "every line was refused"
+# Desktop lines: a task, note or say line in the same turn may have run.
+REFUSED_STUCK = "every desktop line was refused"
 UNREAD_STUCK = "no line could be read"
 MIXED_STUCK = f"{REFUSED_STUCK} or {UNREAD_STUCK}"
 # Ends the reason of those stops when an earlier turn of the run did act.
@@ -2059,13 +2060,16 @@ class Brain:
                     n, unread = self._refused_streak, self._unread_streak
                     cause = REFUSED_STUCK if not unread else UNREAD_STUCK if unread == n else MIXED_STUCK
                     result.status = "stuck"
-                    result.error = f"{cause} in {n} turns in a row, so nothing ran"
+                    # On the desktop: a task, note or other task-list line may
+                    # have run in these turns, and a retry must not repeat it.
+                    result.error = f"{cause} in {n} turns in a row, so nothing ran on the desktop"
                     if ran := self._actions_run:
-                        # Not "nothing ran" for the whole run: a caller deciding
-                        # whether to retry needs to know the run did act.
-                        unit = "action" if ran == 1 else "actions"
+                        # Not for the whole run: a caller deciding whether to
+                        # retry needs to know the run did act.
+                        unit = "desktop action" if ran == 1 else "desktop actions"
                         result.error = (
-                            f"{cause} in the last {n} turns, so nothing ran in them; {ran} {unit} {RAN_BEFORE}"
+                            f"{cause} in the last {n} turns, so nothing ran on the desktop in them; "
+                            f"{ran} {unit} {RAN_BEFORE}"
                         )
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets

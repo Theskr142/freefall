@@ -50,7 +50,7 @@ def test_rejected_only_turns_stop_early():
     assert backend.posted == []  # nothing ran
     assert turns == REFUSED_TURNS_LIMIT < 8
     assert result.status == "stuck"
-    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran on the desktop"
     assert "scroll" not in result.error.lower()  # no model text in the reason
 
 
@@ -59,7 +59,7 @@ def test_prose_only_turns_stop_early():
     assert backend.posted == []
     assert turns == REFUSED_TURNS_LIMIT
     assert result.status == "stuck"
-    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+    assert result.error == f"{UNREAD_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran on the desktop"
 
 
 def test_rejected_lines_with_skipped_lines_after_them_count_too():
@@ -95,14 +95,35 @@ def test_refused_only_turns_still_stop_with_the_refusal_reason(monkeypatch):
     result, turns, backend = background(monkeypatch, [REFUSED] * 8)
     assert backend.posted == []
     assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
-    assert result.error == f"{REFUSED_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran"
+    assert result.error == f"{REFUSED_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran on the desktop"
 
 
 def test_refused_and_rejected_turns_share_one_streak(monkeypatch):
     result, turns, backend = background(monkeypatch, [REFUSED, REJECTED, PROSE, DONE])
     assert backend.posted == []
     assert turns == REFUSED_TURNS_LIMIT and result.status == "stuck"
-    assert result.error == f"{MIXED_STUCK} in 3 turns in a row, so nothing ran"
+    assert result.error == f"{MIXED_STUCK} in 3 turns in a row, so nothing ran on the desktop"
+
+
+@pytest.mark.parametrize("line", ['task add "review the draft"\n', 'note "checked the draft"\n'])
+def test_a_task_list_change_is_not_called_nothing_ran(monkeypatch, line):
+    """A task add or note changes the task list, not the desktop. Three
+    turns of one and a refused shortcut stop as before, and the reason says
+    every desktop line was refused and nothing ran on the desktop, not that
+    nothing ran at all: a retry that took it literally would add the to-do
+    again (#2030 review)."""
+    as_brain_host(monkeypatch, "windows")
+    brain, provider, backend, _ = make([line + REFUSED] * 8, max_turns=8, background=True, platform="windows")
+    result = asyncio.run(brain.run("search for shoes"))
+    assert backend.posted == [] and len(provider.calls) == REFUSED_TURNS_LIMIT
+    assert result.status == "stuck"
+    assert result.error == f"{REFUSED_STUCK} in {REFUSED_TURNS_LIMIT} turns in a row, so nothing ran on the desktop"
+    if line.startswith("task"):
+        assert [t.title for t in brain.tasks.list()].count("review the draft") == REFUSED_TURNS_LIMIT
+    # Not "every line was refused": the task add ran. Every desktop line was.
+    assert failure_message(result).startswith(
+        "Stopped: every planned desktop line was refused for several turns, so nothing ran on the desktop "
+    )
 
 
 def test_guide_refusals_are_still_not_counted():
@@ -122,17 +143,17 @@ def test_the_app_says_why_nothing_ran():
     """The overlay, History and brain.log text: never the repeat guard's
     'kept repeating', since no action ran, and no model text."""
     told = {
-        cause: failure_message(RunResult("stuck", error=f"{cause} in 3 turns in a row, so nothing ran"))
+        cause: failure_message(RunResult("stuck", error=f"{cause} in 3 turns in a row, so nothing ran on the desktop"))
         for cause in (UNREAD_STUCK, MIXED_STUCK, REFUSED_STUCK)
     }
     assert told[UNREAD_STUCK] == (
-        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran "
+        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran on the desktop "
         "(only text, or lines it does not accept)"
     )
     assert told[MIXED_STUCK] == (
-        "Stopped: for several turns every planned line was refused or could not be read, so nothing ran"
+        "Stopped: for several turns every planned desktop line was refused or could not be read, so nothing ran on the desktop"
     )
-    assert told[REFUSED_STUCK].startswith("Stopped: every planned line was refused for several turns")
+    assert told[REFUSED_STUCK].startswith("Stopped: every planned desktop line was refused for several turns")
     assert not any("repeating" in text for text in told.values())
     # A real stuck run says what the app now tells the user.
     result, _, _ = run([PROSE] * 8)
@@ -152,18 +173,21 @@ def test_after_an_earlier_action_the_reason_says_only_the_last_turns_ran_nothing
     result, turns, backend = run([CLICK] + [PROSE] * 7)
     assert clicks(backend) == 1
     assert turns == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
-    assert result.error == f"{UNREAD_STUCK} in the last 3 turns, so nothing ran in them; 1 action {RAN_BEFORE}"
+    assert (
+        result.error
+        == f"{UNREAD_STUCK} in the last 3 turns, so nothing ran on the desktop in them; 1 desktop action {RAN_BEFORE}"
+    )
     assert failure_message(result) == (
-        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran in them, "
-        "after earlier actions ran (only text, or lines it does not accept)"
+        "Stopped: for several turns the model wrote no line Freefall could run, so nothing ran on the desktop in them, "
+        "after earlier desktop actions ran (only text, or lines it does not accept)"
     )
 
 
 def test_with_no_earlier_action_the_reason_still_says_nothing_ran():
     result, _, _ = run([PROSE] * 8)
-    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran"
+    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran on the desktop"
     assert RAN_BEFORE not in result.error
-    assert failure_message(result).endswith("so nothing ran (only text, or lines it does not accept)")
+    assert failure_message(result).endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
 
 
 def test_earlier_actions_are_counted_and_refused_lines_are_not(monkeypatch):
@@ -173,18 +197,24 @@ def test_earlier_actions_are_counted_and_refused_lines_are_not(monkeypatch):
     assert clicks(backend) == 2
     assert turns == 5 and result.status == "stuck"
     assert result.commands > 2
-    assert result.error == f"{REFUSED_STUCK} in the last 3 turns, so nothing ran in them; 2 actions {RAN_BEFORE}"
+    assert (
+        result.error
+        == f"{REFUSED_STUCK} in the last 3 turns, so nothing ran on the desktop in them; 2 desktop actions {RAN_BEFORE}"
+    )
     assert failure_message(result).startswith(
-        "Stopped: every planned line was refused for several turns, so nothing ran in them, after earlier actions ran"
+        "Stopped: every planned desktop line was refused for several turns, so nothing ran on the desktop in them, after earlier desktop actions ran"
     )
 
 
 def test_mixed_stop_after_an_action_says_so_too(monkeypatch):
     result, _, _ = background(monkeypatch, [CLICK, REFUSED, REJECTED, PROSE, DONE])
-    assert result.error == f"{MIXED_STUCK} in the last 3 turns, so nothing ran in them; 1 action {RAN_BEFORE}"
+    assert (
+        result.error
+        == f"{MIXED_STUCK} in the last 3 turns, so nothing ran on the desktop in them; 1 desktop action {RAN_BEFORE}"
+    )
     assert failure_message(result) == (
-        "Stopped: for several turns every planned line was refused or could not be read, "
-        "so nothing ran in them, after earlier actions ran"
+        "Stopped: for several turns every planned desktop line was refused or could not be read, "
+        "so nothing ran on the desktop in them, after earlier desktop actions ran"
     )
 
 
@@ -203,8 +233,8 @@ def test_an_action_the_client_refused_did_not_run():
     brain.executor.execute = refused
     result = asyncio.run(brain.run("search for shoes"))
     assert len(provider.calls) == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
-    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran"
-    assert failure_message(result).endswith("so nothing ran (only text, or lines it does not accept)")
+    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran on the desktop"
+    assert failure_message(result).endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
 
 
 def app_run(monkeypatch, clicks, answer):
@@ -242,11 +272,11 @@ def test_lines_after_a_click_the_client_refused_did_not_run(monkeypatch, clicks)
     the stop after three prose turns says nothing ran."""
     error, turns = app_run(monkeypatch, clicks, lambda ws, c: refuse(ws, c, "no_target_app"))
     assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
-    assert "after earlier actions ran" not in error["message"]
-    assert error["message"].endswith("so nothing ran (only text, or lines it does not accept)")
+    assert "after earlier desktop actions ran" not in error["message"]
+    assert error["message"].endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
 
 
 def test_a_click_the_client_took_did_run(monkeypatch):
     error, turns = app_run(monkeypatch, 1, ack)
     assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
-    assert "so nothing ran in them, after earlier actions ran" in error["message"]
+    assert "so nothing ran on the desktop in them, after earlier desktop actions ran" in error["message"]

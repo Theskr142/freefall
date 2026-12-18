@@ -219,11 +219,14 @@ def failure_message(result) -> str:
         text = "Task exceeded its time limit"
     elif result.status == "stuck" and (result.error or "").startswith((MIXED_STUCK, UNREAD_STUCK, REFUSED_STUCK)):
         # No model text in these: the reason only counts turns (public #1226).
-        # "Nothing ran" covers only those turns when an earlier one acted.
+        # Nothing ran on the desktop (a task-list line may have), and only in
+        # those turns when an earlier one acted.
         error = result.error or ""
-        none = "nothing ran in them, after earlier actions ran" if RAN_BEFORE in error else "nothing ran"
+        none = "nothing ran on the desktop"
+        if RAN_BEFORE in error:
+            none += " in them, after earlier desktop actions ran"
         if error.startswith(MIXED_STUCK):
-            text = f"Stopped: for several turns every planned line was refused or could not be read, so {none}"
+            text = f"Stopped: for several turns every planned desktop line was refused or could not be read, so {none}"
         elif error.startswith(UNREAD_STUCK):
             text = (
                 f"Stopped: for several turns the model wrote no line Freefall could run, so {none} "
@@ -231,7 +234,7 @@ def failure_message(result) -> str:
             )
         else:
             text = (
-                f"Stopped: every planned line was refused for several turns, so {none} "
+                f"Stopped: every planned desktop line was refused for several turns, so {none} "
                 "(for example a system shortcut, which Background and Private mode never send)"
             )
     elif result.status == "stuck":
