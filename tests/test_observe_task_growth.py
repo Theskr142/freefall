@@ -8,8 +8,10 @@ would eventually cut the reply off. observe now lists every active and queued
 task and only the newest eight finished ones, with a count of the rest.
 freefall_tasks and freefall_task_status still read the whole history.
 
-Offline: a Session with its own task store and one frame, no app, model,
-capture or input.
+Offline: an app Session (a fake connection that only collects what is sent)
+with its own task store and one frame, no app, model, capture or input. A
+Session without a connection is a local one, and its observe would start
+capturing this machine's screen.
 """
 
 from __future__ import annotations
@@ -18,9 +20,12 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 
+import pytest
+
 from freefall.config import Config
 from freefall.server.session import Session
 from freefall.types import Frame
+from test_protocol_spec import FakeWS
 
 NOTES = (
     "the invoice number is on the second page, top right",
@@ -31,11 +36,13 @@ NOTES = (
 
 def with_session(body):
     async def run():
-        session = Session(Config())
+        session = Session(Config(), ws=FakeWS())
         session.emit = AsyncMock()
         session.ring.push(Frame(b"\xff\xd8frame", 128, 96, 0.0))
         try:
-            return await body(session)
+            result = await body(session)
+            assert session.capture is None  # nothing captured this machine's screen
+            return result
         finally:
             await session.close()
 
@@ -99,6 +106,57 @@ def test_an_active_or_queued_task_is_always_listed():
     assert shown[queued] == "queued" and shown[active] == "active"
     assert [i for i in shown if i not in (queued, active)] == ids[-8:]
     assert data["tasks_omitted"] == 12
+
+
+@pytest.mark.parametrize("event", ["task.finish", "task.dismiss"])
+def test_a_task_that_finishes_late_is_kept_over_older_finishes(event):
+    # Queued first, finished after eight newer tasks: it finished last, so
+    # observe keeps it (in list order) and leaves out the oldest finish.
+    async def body(session):
+        late = session.tasks.add("an old request that waited")
+        ids = finish(session, 8)
+        await session.receive(json.dumps({"type": event, "data": {"task_id": late.id}}))
+        data, _ = await observe_text(session)
+        return late.id, ids, data
+
+    late, ids, data = with_session(body)
+    assert [t["task_id"] for t in data["tasks"]] == [late, *ids[1:]]
+    assert data["tasks_omitted"] == 1
+    assert data["tasks"][0]["outcome"] == ("completed" if event == "task.finish" else "stopped")
+
+
+def test_finishes_in_one_clock_tick_keep_their_order(monkeypatch):
+    # The history row id orders finishes, not the wall clock: with time
+    # standing still, the task finished last is still the one kept.
+    import freefall.tasks as store
+
+    monkeypatch.setattr(store.time, "time", lambda: 1_000.0)
+
+    async def body(session):
+        late = session.tasks.add("an old request that waited")
+        ids = finish(session, 8)
+        session.tasks.done(late.id)
+        data, _ = await observe_text(session)
+        return late.id, ids, data
+
+    late, ids, data = with_session(body)
+    assert [t["task_id"] for t in data["tasks"]] == [late, *ids[1:]]
+
+
+def test_a_question_waiting_for_the_user_is_always_listed():
+    # A task that ended on a question (needs_input) is done in the store, but
+    # the caller still has to bring the question back: observe keeps it.
+    async def body(session):
+        ids = finish(session, 1)
+        session.asked.add(ids[0])
+        later = finish(session, 20)
+        data, _ = await observe_text(session)
+        return ids[0], later, data, await session.call("task_status", id=ids[0])
+
+    asked, later, data, status = with_session(body)
+    assert [t["task_id"] for t in data["tasks"]] == [asked, *later[-8:]]
+    assert data["tasks"][0]["outcome"] == "needs_input" and data["tasks_omitted"] == 12
+    assert status["outcome"] == "needs_input" and status["notes"]
 
 
 def test_a_stopped_task_is_finished_too():
