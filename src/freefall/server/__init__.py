@@ -200,7 +200,8 @@ class Hub:
                 elif len(self.sessions) > 1:
                     raise ValueError("connect only one app for MCP control")
                 else:
-                    result = {"value": await next(iter(self.sessions)).call(**req)}
+                    with Session.called_by(reader):
+                        result = {"value": await next(iter(self.sessions)).call(**req)}
             except ValueError as exc:
                 result = {"error": str(exc)}
             except Exception:

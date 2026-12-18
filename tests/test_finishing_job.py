@@ -14,6 +14,7 @@ import json
 from freefall.config import Config
 from freefall.server import Hub
 from freefall.server import session as session_module
+from freefall.server.session import CALLER_GONE
 from test_instant import NoNetwork, ack, frame, send, until
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
@@ -87,11 +88,12 @@ class Answer:
         pass
 
 
-async def mcp(hub, **request):
-    """One request through Hub.control, as the MCP bridge sends it."""
-    reader = asyncio.StreamReader()
+async def mcp(hub, caller=None, **request):
+    """One request through Hub.control, as the MCP bridge sends it: one line,
+    and the connection stays open until the answer (feed_eof on `caller` is
+    the bridge hanging up)."""
+    reader = caller or asyncio.StreamReader()
     reader.feed_data((json.dumps(request) + "\n").encode())
-    reader.feed_eof()
     answer = Answer()
     await hub.control(reader, answer)
     return json.loads(answer.data)
@@ -296,3 +298,109 @@ def test_prompt_sends_app_start_on_done_is_never_refused(monkeypatch):
         return refusals
 
     assert asyncio.run(run()) == 0
+
+
+def test_a_caller_that_hangs_up_during_the_wait_starts_no_task(monkeypatch):
+    """The MCP request is cancelled (the bridge closes its connection) while
+    its start waits for the finishing job: the caller has no task ID to follow
+    or stop, so no task may start for it once the old sends drain."""
+    no_model(monkeypatch)
+
+    async def run():
+        async with app() as (ws, s, hub, events):
+            slow = SlowReader(s.ws, listening)
+            await mcp(hub, op="run_task", text="first")
+            await asyncio.wait_for(slow.reached.wait(), 5)
+            caller = asyncio.StreamReader()
+            second = asyncio.create_task(mcp(hub, caller, op="run_task", text="second"))
+            await asyncio.sleep(0.05)
+            waiting = not second.done()
+            caller.feed_eof()  # the caller cancelled: the bridge closed the connection
+            answer = await asyncio.wait_for(second, 5)
+            slow.catch_up()
+            await job_ends(s)
+            await asyncio.sleep(0.05)
+            started = [e for e in drained(events) if e["type"] == "task.updated" and e["data"]["title"] == "second"]
+            # Nothing is held up: the same request from a caller that stays starts.
+            after = await mcp(hub, op="run_task", text="third")
+            await job_ends(s)
+            return waiting, answer, started, after
+
+    waiting, answer, started, after = asyncio.run(run())
+    assert waiting
+    assert answer == {"error": CALLER_GONE}
+    assert started == []  # no task ran for the caller that went away
+    assert after["value"]["title"] == "third"
+
+
+def test_of_two_waiting_callers_only_the_one_that_stays_gets_a_task(monkeypatch):
+    no_model(monkeypatch)
+
+    async def run():
+        async with app() as (ws, s, hub, events):
+            slow = SlowReader(s.ws, listening)
+            await mcp(hub, op="run_task", text="first")
+            await asyncio.wait_for(slow.reached.wait(), 5)
+            leaving = asyncio.StreamReader()
+            gone = asyncio.create_task(mcp(hub, leaving, op="run_task", text="gone"))
+            stays = asyncio.create_task(mcp(hub, op="run_task", text="stays"))
+            await asyncio.sleep(0.05)
+            leaving.feed_eof()
+            gone_answer = await asyncio.wait_for(gone, 5)
+            slow.catch_up()
+            stays_answer = await asyncio.wait_for(stays, 5)
+            await job_ends(s)
+            await asyncio.sleep(0.05)
+            started = {e["data"]["title"] for e in drained(events) if e["type"] == "task.updated"}
+            return gone_answer, stays_answer, started
+
+    gone_answer, stays_answer, started = asyncio.run(run())
+    assert gone_answer == {"error": CALLER_GONE}
+    assert stays_answer["value"]["title"] == "stays"
+    assert "stays" in started and "gone" not in started
+
+
+def start_while_waiting(monkeypatch, during):
+    """A run_task that waits for a finishing job; `during(caller)` acts on the
+    caller's connection while it waits. Returns the answer, whether a task of
+    that title started, and the caller's reader."""
+    no_model(monkeypatch)
+
+    async def run():
+        async with app() as (ws, s, hub, events):
+            slow = SlowReader(s.ws, listening)
+            await mcp(hub, op="run_task", text="first")
+            await asyncio.wait_for(slow.reached.wait(), 5)
+            caller = asyncio.StreamReader()
+            second = asyncio.create_task(mcp(hub, caller, op="run_task", text="second"))
+            await asyncio.sleep(0.05)
+            during(caller)
+            await asyncio.sleep(0.1)
+            slow.catch_up()
+            answer = await asyncio.wait_for(second, 5)
+            await job_ends(s)
+            await asyncio.sleep(0.05)
+            started = any(e["type"] == "task.updated" and e["data"]["title"] == "second" for e in drained(events))
+            return answer, started, caller
+
+    return asyncio.run(run())
+
+
+def test_a_reset_connection_during_the_wait_starts_no_task(monkeypatch):
+    answer, started, _ = start_while_waiting(monkeypatch, lambda c: c.set_exception(ConnectionResetError()))
+    assert answer == {"error": CALLER_GONE} and not started
+
+
+def test_the_wait_reads_nothing_the_caller_sends(monkeypatch):
+    """Watching for a hang-up never reads from the connection: bytes the
+    caller sends while it waits are still there afterwards."""
+    answer, started, caller = start_while_waiting(monkeypatch, lambda c: c.feed_data(b"next\n"))
+    assert answer["value"]["title"] == "second" and started
+    assert asyncio.run(caller.readline()) == b"next\n"
+
+
+def drained(events):
+    out = []
+    while not events.empty():
+        out.append(events.get_nowait())
+    return out
