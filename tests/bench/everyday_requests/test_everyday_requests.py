@@ -24,7 +24,7 @@ from everyday_mac import FakeMac
 from brain_host import as_brain_host
 from freefall.config import Config
 from freefall.server import Hub
-from freefall.server.session import HEADER
+from freefall.server.session import HEADER, Session
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 # True: correct on the first try. Measured with this stub model and FakeMac.
@@ -181,3 +181,28 @@ def test_first_try_score():
     ten = sum(MEASURED[c.id] for c in CASES)
     print(f"\neveryday requests, first try with a stub model: {ten}/10; still page: {MEASURED[STILL_PAGE.id]}")
     assert ten == sum(RECORDED[c.id] for c in CASES)
+
+
+@pytest.mark.parametrize("fail_job", [False, True], ids=["other-task", "failed-job"])
+def test_case_requires_its_own_final_update(monkeypatch, fail_job):
+    """A finished server job is no substitute for the requested task's final update."""
+    case = next(c for c in CASES if c.id == "press-7")
+    emit = Session.emit
+    failure = RuntimeError("failed to publish the final state")
+
+    async def lose_update(self, kind, **data):
+        if kind == "task.updated" and data["title"] == case.text and data["state"] == "done":
+            if fail_job:
+                raise failure
+            await emit(self, "error", code="test", message="missing final update")
+            data.update(task_id=data["task_id"] + 1, title="another request")
+        await emit(self, kind, **data)
+
+    monkeypatch.setattr(Session, "emit", lose_update)
+    with pytest.raises(RuntimeError if fail_job else AssertionError) as caught:
+        asyncio.run(run_case(case, monkeypatch, timeout=1))
+    if fail_job:
+        assert caught.value is failure
+    else:
+        assert "last state active" in str(caught.value)
+        assert "missing final update" in str(caught.value)
