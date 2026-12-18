@@ -42,6 +42,7 @@ mod app {
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_SPACE};
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -53,6 +54,8 @@ mod app {
     const EM_REPLACESEL: u32 = 0x00C2;
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_EVENT: u32 = WM_APP + 2;
+    /// The timer that retries adding the notification area icon.
+    const TIMER_ICON: usize = 1;
 
     // Menu and control ids.
     const ID_TASK: usize = 1;
@@ -123,6 +126,64 @@ mod app {
 
     fn is_tray(hwnd: HWND) -> bool {
         TRAY_HWND.load(std::sync::atomic::Ordering::Relaxed) == hwnd.0 as isize
+    }
+
+    /// Explorer's "TaskbarCreated" message: the notification area was
+    /// created again (Explorer restarted), so every icon must be added again.
+    /// Windows sends it to top-level windows, so the task and settings
+    /// windows receive it for the hidden tray window.
+    static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// The icon the notification area shows, for adding it again.
+    static TRAY_ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    /// Failed retries since the last time the icon was missing.
+    static ICON_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    fn tray_hwnd() -> HWND {
+        HWND(TRAY_HWND.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void)
+    }
+
+    /// Add the notification area icon, or update it when Windows still has
+    /// it. False while the notification area does not take it yet.
+    fn add_icon(tray: HWND) -> bool {
+        let status = with_app(|a| a.status.clone()).unwrap_or_else(|| "Starting the brain...".into());
+        let mut nid = icon_data(tray);
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = HICON(TRAY_ICON.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void);
+        fill_tip(&mut nid, &format!("Freefall: {status}"));
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
+    }
+
+    /// Try again every ICON_RETRY_MS until the icon is there or the retries run out.
+    fn retry_icon(tray: HWND) {
+        ICON_TRIES.store(0, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            SetTimer(Some(tray), TIMER_ICON, t::ICON_RETRY_MS, None);
+        }
+    }
+
+    /// Sign-out, restart, shutdown or Windows Installer's close for files in
+    /// use: stop the task and the brain, close the tray, and never hold the
+    /// session up.
+    fn end_session(e: t::SessionEnd) -> LRESULT {
+        let step = t::session_end(e);
+        with_app(|a| {
+            if step.stop_task {
+                stop_task(a);
+            }
+            if step.stop_brain {
+                drop(a.brain.take());
+            }
+        });
+        if step.close_tray {
+            // As Quit, by the window handle rather than the app state, so this
+            // also holds while a box is open. A task or brain left because the
+            // state was busy is stopped when the message loop ends (run).
+            unsafe {
+                let _ = DestroyWindow(tray_hwnd());
+            }
+        }
+        LRESULT(step.answer)
     }
 
     thread_local! {
@@ -961,6 +1022,14 @@ mod app {
     }
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let taskbar = TASKBAR_CREATED.load(std::sync::atomic::Ordering::Relaxed);
+        if taskbar != 0 && msg == taskbar {
+            let tray = tray_hwnd();
+            if !add_icon(tray) {
+                retry_icon(tray);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_TRAY => {
                 let what = (lp.0 & 0xFFFF) as u32;
@@ -1012,6 +1081,30 @@ mod app {
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_ICON => {
+                let tries = ICON_TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let added = add_icon(hwnd);
+                if added || !t::icon_retry(tries) {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_ICON);
+                    }
+                }
+                if !added && !t::icon_retry(tries) {
+                    with_app(|a| {
+                        append_log(a.task, "The notification area did not take the icon; this window stays open.");
+                        append_log(a.task, "The icon comes back when Explorer restarts.");
+                    });
+                }
+                LRESULT(0)
+            }
+            // The task and settings windows get these (the tray window is
+            // message-only); answering twice is harmless.
+            WM_QUERYENDSESSION => end_session(t::SessionEnd::Asked),
+            WM_ENDSESSION => end_session(if wp.0 != 0 {
+                t::SessionEnd::Ending
+            } else {
+                t::SessionEnd::Cancelled
+            }),
             WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => {
                 with_app(|a| start_request(a, t::Kind::Talk));
                 LRESULT(0)
@@ -1059,11 +1152,35 @@ mod app {
             if RegisterClassW(&class) == 0 {
                 return Err("cannot register the window class".into());
             }
-            // One tray app per user: a second launch just shows the first one's window.
+            // One tray app per user session: a second launch just shows the
+            // first one's window. The named mutex comes first, so two launches
+            // at once cannot both pass the window check; it is held until the
+            // tray closes.
+            let name = wide(t::SINGLE_INSTANCE);
+            let single = CreateMutexW(None, false, PCWSTR(name.as_ptr())).map_err(|e| e.to_string())?;
+            let first = GetLastError() != ERROR_ALREADY_EXISTS;
+            if !first {
+                // The other tray may still be creating its window.
+                for _ in 0..50 {
+                    if let Ok(other) = FindWindowW(w!("FreefallTray"), w!("Freefall task")) {
+                        show(other);
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let _ = CloseHandle(single);
+                error_box("Freefall is already starting or closing. Try again in a moment.");
+                return Ok(());
+            }
             if let Ok(other) = FindWindowW(w!("FreefallTray"), w!("Freefall task")) {
+                let _ = CloseHandle(single);
                 show(other);
                 return Ok(());
             }
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(w!("TaskbarCreated")),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let tray = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("FreefallTray"),
@@ -1086,13 +1203,11 @@ mod app {
                 top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 370).map_err(|e| e.to_string())?;
             build_settings(settings);
 
-            let mut nid = icon_data(tray);
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY;
-            nid.hIcon = icon;
-            fill_tip(&mut nid, "Freefall: starting the brain");
-            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                return Err("cannot add the notification area icon".into());
+            TRAY_ICON.store(icon.0 as isize, std::sync::atomic::Ordering::Relaxed);
+            // Just after sign-in the notification area may not take the icon
+            // yet: retry for a while instead of exiting (the task window opens anyway).
+            if !add_icon(tray) {
+                retry_icon(tray);
             }
 
             let (send, events) = channel();
@@ -1115,7 +1230,7 @@ mod app {
             append_log(
                 task,
                 "Freefall for Windows (preview). Type a task and Run, or Talk (Ctrl+Alt+Space) and say it, or start Live. \
-                 Drive (real clicks and keys) asks you first; risky steps ask again.",
+                 Drive (real clicks and keys) is off in this community build.",
             );
             if RegisterHotKey(
                 Some(task),
@@ -1140,8 +1255,15 @@ mod app {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            // Dropping the app stops the brain it started.
-            APP.with(|a| a.borrow_mut().take());
+            // Dropping the app stops the brain it started. A task still running
+            // (the session ended while a box was open) is stopped first. Then a
+            // new launch may start at once.
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().take() {
+                    stop_task(&app);
+                }
+            });
+            let _ = CloseHandle(single);
         }
         Ok(())
     }

@@ -215,6 +215,74 @@ pub fn stt_path(app_data: &Path) -> PathBuf {
     app_data.join("Freefall").join("tray-stt.txt")
 }
 
+/// The named mutex that keeps one tray app per user session. It is taken
+/// before the window check, so two launches at once cannot both start.
+pub const SINGLE_INSTANCE: &str = "Local\\FreefallTray";
+
+/// Just after sign-in, or while Explorer restarts, the notification area may
+/// not take the icon yet: the tray tries again this often, this many times
+/// (two minutes), instead of exiting. Its task window opens either way.
+pub const ICON_RETRY_MS: u32 = 2000;
+pub const ICON_RETRIES: u32 = 60;
+
+/// Whether to try adding the icon again after `tries` failed retries.
+pub fn icon_retry(tries: u32) -> bool {
+    tries < ICON_RETRIES
+}
+
+/// How Windows ends the session (sign-out, restart or shutdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// WM_QUERYENDSESSION: Windows asks whether the session may end.
+    Asked,
+    /// WM_ENDSESSION with TRUE: it ends now.
+    Ending,
+    /// WM_ENDSESSION with FALSE: the end was cancelled.
+    Cancelled,
+}
+
+/// What the tray does for each step of the end of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStep {
+    /// Stop the running task, as the Stop button does.
+    pub stop_task: bool,
+    /// Stop the brain this tray started, as Quit does.
+    pub stop_brain: bool,
+    /// Close the tray as Quit does. Windows Installer sends the same messages
+    /// when it closes apps whose files are in use (an upgrade or uninstall),
+    /// without ending the session, so the tray never stays without its brain.
+    pub close_tray: bool,
+    /// The window procedure's answer.
+    pub answer: isize,
+}
+
+/// The tray never blocks the end of a session. When Windows asks, the
+/// running task stops at once; when the session (or Windows Installer's
+/// close) goes ahead, the brain stops and the tray closes. A cancelled end
+/// changes nothing more.
+pub fn session_end(e: SessionEnd) -> SessionStep {
+    match e {
+        SessionEnd::Asked => SessionStep {
+            stop_task: true,
+            stop_brain: false,
+            close_tray: false,
+            answer: 1,
+        },
+        SessionEnd::Ending => SessionStep {
+            stop_task: true,
+            stop_brain: true,
+            close_tray: true,
+            answer: 0,
+        },
+        SessionEnd::Cancelled => SessionStep {
+            stop_task: false,
+            stop_brain: false,
+            close_tray: false,
+            answer: 0,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +401,28 @@ mod tests {
             Path::new("C:/Program Files/Freefall/bin/freefall-windows.exe")
         );
         assert!(settings_path(Path::new("C:/A")).ends_with("Freefall/tray-provider.txt"));
+    }
+
+    #[test]
+    fn the_end_of_a_session_stops_the_task_then_the_brain_and_never_blocks() {
+        let asked = session_end(SessionEnd::Asked);
+        assert!(asked.stop_task && !asked.stop_brain && !asked.close_tray);
+        assert_eq!(asked.answer, 1, "the tray never refuses the end of a session");
+        // The session ends, or Windows Installer closes the tray for files in
+        // use: the brain stops and the tray closes, so it never stays without it.
+        let ending = session_end(SessionEnd::Ending);
+        assert!(ending.stop_task && ending.stop_brain && ending.close_tray);
+        assert_eq!(ending.answer, 0);
+        let cancelled = session_end(SessionEnd::Cancelled);
+        assert!(!cancelled.stop_task && !cancelled.stop_brain && !cancelled.close_tray);
+        assert_eq!(cancelled.answer, 0);
+    }
+
+    #[test]
+    fn the_icon_is_retried_for_two_minutes_and_one_tray_runs_per_session() {
+        assert!(icon_retry(0) && icon_retry(ICON_RETRIES - 1));
+        assert!(!icon_retry(ICON_RETRIES));
+        assert_eq!(u64::from(ICON_RETRY_MS) * u64::from(ICON_RETRIES), 120_000);
+        assert_eq!(SINGLE_INSTANCE, "Local\\FreefallTray");
     }
 }
