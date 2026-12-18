@@ -943,6 +943,22 @@ class Session:
             d["outcome"] = None
         return d
 
+    def observed_tasks(self, finished_kept=8):
+        """The tasks MCP observe returns: every active and queued task, and
+        only the newest `finished_kept` finished ones (done or stopped), as
+        the Live model's own list keeps eight. The store keeps the whole app
+        session and observe runs on every step, so the whole history made
+        each observation grow with every finished task. `tasks_omitted`
+        counts the finished ones left out; freefall_tasks and task_status
+        still read them."""
+        listed = self.tasks.list()
+        finished = [t.id for t in listed if t.status == "done"]
+        dropped = set(finished[: max(0, len(finished) - finished_kept)])
+        return dict(
+            tasks=[self.describe_mcp(t) for t in listed if t.id not in dropped],
+            tasks_omitted=len(dropped),
+        )
+
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
             return
@@ -1746,7 +1762,7 @@ class Session:
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
-                    tasks=await self.call("tasks"),
+                    **self.observed_tasks(),
                 )
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
