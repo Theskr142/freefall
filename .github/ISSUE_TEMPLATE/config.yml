@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem in this fork
+    url: https://github.com/Theskr142/freefall/security/advisories/new
+    about: Report privately, please, not as a public issue.
+  - name: Problem in Freefall itself (not specific to this fork)
+    url: https://github.com/walidboulanouar/freefall/issues
+    about: The main project tracks Freefall's own bugs.

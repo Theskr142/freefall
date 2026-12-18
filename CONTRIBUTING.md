@@ -1,3 +1,5 @@
+> **This is an unofficial community fork.** The best place to fix Freefall is the [main project](https://github.com/walidboulanouar/freefall): this fork picks up Windows pull requests from there. A change that only makes sense for this fork can be proposed here as an issue or pull request against the `windows-rc` branch. Every outside change is read in full, reviewed independently and built only on GitHub's throwaway machines before it goes in, and its author is credited in the build notes. Changes under `.github/` are not taken from outside pull requests. The guide below is the main project's, kept as it is.
+
 # Contributing
 
 Thanks for helping. A few rules keep this project safe to run on people's machines.

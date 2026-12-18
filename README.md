@@ -35,6 +35,8 @@ The installer appears in `clients/windows/packaging/out/`.
 
 ## Security
 
+Problems with this fork's Windows build (install, launch, the build itself) go to this repository's [Issues](https://github.com/Theskr142/freefall/issues); questions and ideas to [Discussions](https://github.com/Theskr142/freefall/discussions).
+
 To report a security problem in this fork, use [private vulnerability reporting](https://github.com/Theskr142/freefall/security/advisories/new). Please do not open a public issue. Problems that also affect the main project should go to the main project too, following its [security policy](https://github.com/walidboulanouar/freefall/blob/main/SECURITY.md).
 
 ## License and credit

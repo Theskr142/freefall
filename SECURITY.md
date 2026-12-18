@@ -1,3 +1,5 @@
+> **This is an unofficial community fork.** To report a security problem in this fork's Windows build, use [private vulnerability reporting](https://github.com/Theskr142/freefall/security/advisories/new) here. Please do not open a public issue for it. If the problem is in Freefall itself, report it to the main project too, following [its security policy](https://github.com/walidboulanouar/freefall/blob/main/SECURITY.md). The text below is the main project's policy, kept as it is.
+
 # Security
 
 Freefall can see your screen and, in `--live` mode, control your mouse and keyboard. Treat it like any tool with those powers.
