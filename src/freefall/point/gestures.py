@@ -37,6 +37,9 @@ class Gesture:
     ticks: int = 0  # scroll: + up, - down (wheel lines)
     at: tuple[float, float] | None = None  # hold: where the button went down, when that was in this step
     right_down: bool = False  # the right button is still down at the step's end
+    # release: a click or double click that went down and came up again later
+    # in the same step, and where it went down
+    then: tuple[str, float, float] | None = None
 
 
 def _presses(down: list[bool], before: bool) -> int:
@@ -65,14 +68,23 @@ def classify(
     if scroll:
         ticks = int(scroll) or (1 if scroll > 0 else -1)
         return Gesture("scroll", x, y, ticks, right_down=right_down)
+    if held and not all(left):
+        up = left.index(False)  # let go here, wherever the step then moves
+        # A press that goes down and comes up again after that, in the same
+        # step, is a click of its own (two: a double click). One still down
+        # at the step's end is the next step's press.
+        rest = left[up:]
+        again = _presses(rest, False) - rest[-1]
+        then = None
+        if again:
+            down = up + rest.index(True)
+            then = ("double" if again >= 2 else "click", rows[down][0], rows[down][1])
+        return Gesture("release", rows[up][0], rows[up][1], right_down=right_down, then=then)
     presses = _presses(left, held)
     if presses >= 2:
         return Gesture("double", x, y, right_down=right_down)
     if held:
-        if all(left):
-            return Gesture("hold", x, y, right_down=right_down)
-        up = left.index(False)  # let go here, wherever the step then moves
-        return Gesture("release", rows[up][0], rows[up][1], right_down=right_down)
+        return Gesture("hold", x, y, right_down=right_down)
     if presses and left[-1]:
         # Went down in this step and is still down: a hold from that row.
         down = left.index(True)
@@ -117,6 +129,10 @@ class Lane:
                 out.append(f"click {sx} {sy}")
             else:
                 out.append(f"drag {sx} {sy} {x} {y}")
+            if g.then:
+                verb, tx, ty = g.then
+                x, y = to_px(tx, ty, self.capture)
+                out.append(f"{verb} {x} {y}")
         elif self.held:
             # Any other gesture while a hold is pending: Dexter changed its
             # mind. Drop the hold (nothing was pressed) and do the gesture.
