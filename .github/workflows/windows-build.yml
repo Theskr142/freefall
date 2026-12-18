@@ -42,9 +42,8 @@ jobs:
   #   runners only: its powershell.exe child inherits pwsh 7's PSModulePath
   #   and cannot find Get-FileHash. Remove it once the fix for #1319 is on
   #   windows-rc.
-  # - The everyday-requests bench's timing flake (it fails on upstream main
-  #   too) has hit these four cases and the aggregate score that reads them.
-  # Every other test, the rest of the bench included, still decides the job.
+  # Every other test, the everyday-requests bench included, still decides the
+  # job.
   # scripts/ci/gate.py allows no continue-on-error, so the known ones are not
   # run in this job at all. Take an id out once its fix is on windows-rc.
   python-windows:
@@ -55,11 +54,6 @@ jobs:
     env:
       KNOWN_FAILURES: |
         tests/test_msi_env_restore.py::test_msi_build_gives_back_the_callers_pip_settings
-        tests/bench/everyday_requests/test_everyday_requests.py::test_everyday_request_first_try[scroll-down]
-        tests/bench/everyday_requests/test_everyday_requests.py::test_everyday_request_first_try[scroll-down-still-page]
-        tests/bench/everyday_requests/test_everyday_requests.py::test_everyday_request_first_try[switch-to-safari]
-        tests/bench/everyday_requests/test_everyday_requests.py::test_everyday_request_first_try[open-safari-and-mail]
-        tests/bench/everyday_requests/test_everyday_requests.py::test_first_try_score
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
