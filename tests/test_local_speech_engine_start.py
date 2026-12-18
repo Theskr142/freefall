@@ -154,12 +154,13 @@ def test_cli_voice_names_an_engine_that_cannot_start_and_stops(broken, tmp_path,
 def test_nothing_is_transcribed_and_the_run_stops_when_the_engine_cannot_start(broken):
     read = []
     pipe = VoicePipeline(make_stt(SPEC, Config()), None)
+    # A microphone in real time, with a second of silence before anyone speaks.
     with pytest.raises(LocalSpeechError) as err:
-        asyncio.run(pipe.run(chunks(TWO_UTTERANCES, read)))
+        asyncio.run(pipe.run(chunks(silence(1.0) + tone(1.5) + silence(0.8), read, pace_s=CHUNK_S)))
     assert str(err.value) == MESSAGE
     assert pipe.stt_failures == [] and pipe.events == [] and broken.attempts == 1
-    first_end = int((0.3 + 1.5 + 0.8) * RATE * 2)  # the first utterance ends here
-    assert read and read[-1] < first_end, "it stops before the first utterance is over"
+    # The failed load stops the run at the next chunk, not at the end of an utterance.
+    assert read and read[-1] < int(1.0 * RATE * 2), "it stops before the speech starts"
 
 
 def test_speech_during_a_slow_load_is_heard_in_full(working, monkeypatch):
@@ -237,7 +238,9 @@ def test_push_to_talk_keeps_the_overlay_short_and_logs_the_reason(broken):
         return events, session.last_error
 
     events, last_error = asyncio.run(go())
-    assert events == [("error", {"code": "audio", "message": "Speech model not ready. See Settings."})]
+    # The engine could not transcribe, so the app may use its own speech-to-text.
+    short = {"code": "audio", "message": "Speech model not ready. See Settings.", "speech_fallback": True}
+    assert events == [("error", short)]
     assert last_error == MESSAGE
 
 
