@@ -10,6 +10,12 @@ freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
+If a dry-run reports `bad_command: interrupted by the user`, look for a
+line such as `dry-run: a mouse click interrupted the preview`. The input
+monitor can cancel a queued command before the client parses it. Retry
+with the mouse, touchpad and keyboard idle after launch. The `--fake`
+client has no input monitor.
+
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). Background
@@ -61,12 +67,6 @@ Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
-
-If a dry-run reports `bad_command: interrupted by the user`, look for a
-line such as `dry-run: mouse movement interrupted the preview`. The input
-monitor can cancel a queued command before the client parses it. Retry
-with the mouse, touchpad and keyboard idle after launch. The `--fake`
-client has no input monitor.
 
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
