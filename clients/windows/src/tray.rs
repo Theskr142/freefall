@@ -283,6 +283,87 @@ pub fn session_end(e: SessionEnd) -> SessionStep {
     }
 }
 
+// ---- Start when I sign in ----
+
+/// The signed-in user's Run key: an entry there starts the tray at that
+/// user's sign-in, for that user only. The tray writes it only when the user
+/// turns "Start when I sign in" on; the installer never does.
+pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Where Task Manager's Startup apps page records an entry it turned off.
+pub const RUN_APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+/// The tray's value name in both keys.
+pub const RUN_VALUE: &str = "Freefall tray";
+/// The argument the uninstaller runs the tray with, to take its entry away.
+pub const FORGET_SIGN_IN: &str = "--forget-sign-in";
+/// The argument the Run entry starts the tray with: only the icon appears,
+/// no window (the window opens if the icon cannot be added).
+pub const AT_SIGN_IN: &str = "--at-sign-in";
+
+/// The user's sign-in entry for the tray, as the tray reads and changes it
+/// (the registry in `src/bin/tray.rs`, a fake in the tests).
+pub trait SignInEntry {
+    /// The command in the Run key, if there is one.
+    fn run(&self) -> Option<String>;
+    fn set_run(&mut self, command: &str) -> Result<(), String>;
+    /// Deleting an entry that is not there succeeds.
+    fn delete_run(&mut self) -> Result<(), String>;
+    /// Task Manager's record for the entry, if it made one.
+    fn approved(&self) -> Option<Vec<u8>>;
+    fn delete_approved(&mut self) -> Result<(), String>;
+}
+
+/// The Run command for this tray: its path in quotes, then `AT_SIGN_IN`.
+pub fn sign_in_command(tray_exe: &Path) -> String {
+    format!("\"{}\" {AT_SIGN_IN}", tray_exe.display())
+}
+
+/// Whether a Run command starts this tray: its path (Windows paths ignore
+/// case), quoted or not, with no argument or `AT_SIGN_IN` only.
+fn starts_this_tray(command: &str, tray_exe: &Path) -> bool {
+    let command = command.trim();
+    let (path, rest) = match command.strip_prefix('"') {
+        Some(quoted) => match quoted.split_once('"') {
+            Some((path, rest)) => (path, rest.trim()),
+            None => return false,
+        },
+        None => (command, ""),
+    };
+    (rest.is_empty() || rest == AT_SIGN_IN) && path.eq_ignore_ascii_case(&tray_exe.display().to_string())
+}
+
+/// Whether Task Manager turned the entry off. It writes a binary value whose
+/// first byte is odd (3 or 7) for off and even (2 or 6) for on.
+fn turned_off_in_task_manager(approved: Option<Vec<u8>>) -> bool {
+    approved.is_some_and(|b| b.first().is_some_and(|first| first & 1 == 1))
+}
+
+/// What the tray menu's check mark shows: the Run entry starts this tray and
+/// Task Manager has not turned it off.
+pub fn starts_at_sign_in(entry: &impl SignInEntry, tray_exe: &Path) -> bool {
+    entry.run().is_some_and(|c| starts_this_tray(&c, tray_exe)) && !turned_off_in_task_manager(entry.approved())
+}
+
+/// The menu item. On: the Run entry starts this tray, and Task Manager's
+/// "off" for it is cleared, since the user just asked for it. Off: as
+/// `forget_sign_in`.
+pub fn set_start_at_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path, on: bool) -> Result<(), String> {
+    if !on {
+        return forget_sign_in(entry, tray_exe);
+    }
+    entry.set_run(&sign_in_command(tray_exe))?;
+    entry.delete_approved()
+}
+
+/// Off, and what the uninstaller runs: the entry goes only if it starts this
+/// tray, so removing one copy leaves another copy's entry alone.
+pub fn forget_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path) -> Result<(), String> {
+    if entry.run().is_some_and(|c| starts_this_tray(&c, tray_exe)) {
+        entry.delete_run()?;
+        entry.delete_approved()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +505,134 @@ mod tests {
         assert!(!icon_retry(ICON_RETRIES));
         assert_eq!(u64::from(ICON_RETRY_MS) * u64::from(ICON_RETRIES), 120_000);
         assert_eq!(SINGLE_INSTANCE, "Local\\FreefallTray");
+    }
+
+    /// The registry for one user, in memory.
+    #[derive(Default)]
+    struct FakeEntry {
+        run: Option<String>,
+        approved: Option<Vec<u8>>,
+        fail: bool,
+    }
+
+    impl SignInEntry for FakeEntry {
+        fn run(&self) -> Option<String> {
+            self.run.clone()
+        }
+        fn set_run(&mut self, command: &str) -> Result<(), String> {
+            if self.fail {
+                return Err("access denied".into());
+            }
+            self.run = Some(command.to_string());
+            Ok(())
+        }
+        fn delete_run(&mut self) -> Result<(), String> {
+            if self.fail {
+                return Err("access denied".into());
+            }
+            self.run = None;
+            Ok(())
+        }
+        fn approved(&self) -> Option<Vec<u8>> {
+            self.approved.clone()
+        }
+        fn delete_approved(&mut self) -> Result<(), String> {
+            self.approved = None;
+            Ok(())
+        }
+    }
+
+    const TRAY: &str = "C:\\Program Files\\Freefall\\bin\\freefall-tray.exe";
+
+    #[test]
+    fn start_when_i_sign_in_is_off_until_the_user_turns_it_on() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry::default();
+        assert!(!starts_at_sign_in(&e, tray), "nothing turns it on by itself");
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(
+            e.run.as_deref(),
+            Some("\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\" --at-sign-in")
+        );
+        assert!(starts_at_sign_in(&e, tray));
+        set_start_at_sign_in(&mut e, tray, false).unwrap();
+        assert_eq!(e.run, None);
+        assert!(!starts_at_sign_in(&e, tray));
+        assert_eq!(RUN_KEY, "Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        assert_eq!((FORGET_SIGN_IN, AT_SIGN_IN), ("--forget-sign-in", "--at-sign-in"));
+    }
+
+    #[test]
+    fn task_managers_off_shows_unchecked_and_turning_it_on_clears_it() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry {
+            run: Some(sign_in_command(tray)),
+            approved: Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ..Default::default()
+        };
+        assert!(!starts_at_sign_in(&e, tray));
+        e.approved = Some(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(starts_at_sign_in(&e, tray));
+        e.approved = Some(vec![7]);
+        assert!(!starts_at_sign_in(&e, tray));
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(e.approved, None);
+        assert!(starts_at_sign_in(&e, tray));
+    }
+
+    #[test]
+    fn only_this_trays_entry_is_taken_away() {
+        let tray = Path::new(TRAY);
+        // Another copy of the tray (an older build in another folder) keeps its entry.
+        let other = "\"C:\\Users\\me\\AppData\\Local\\Programs\\Freefall\\freefall-tray.exe\"";
+        let mut e = FakeEntry {
+            run: Some(other.into()),
+            approved: Some(vec![3]),
+            ..Default::default()
+        };
+        assert!(!starts_at_sign_in(&e, tray));
+        forget_sign_in(&mut e, tray).unwrap();
+        assert_eq!(e.run.as_deref(), Some(other));
+        assert_eq!(e.approved, Some(vec![3]));
+        // This tray's entry goes, whatever the case of its path and with or
+        // without quotes; a missing entry is not an error.
+        for command in [
+            "\"c:\\program files\\freefall\\BIN\\freefall-tray.exe\"",
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\"  --at-sign-in ",
+            "C:\\Program Files\\Freefall\\bin\\freefall-tray.exe",
+        ] {
+            e.run = Some(command.into());
+            e.approved = Some(vec![2]);
+            forget_sign_in(&mut e, tray).unwrap();
+            assert_eq!((e.run.as_deref(), e.approved.as_deref()), (None, None), "{command}");
+        }
+        forget_sign_in(&mut e, tray).unwrap();
+        // An entry that starts this tray with any other argument, or with an
+        // unclosed quote, is not this tray's: it stays.
+        for command in [
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\" --forget-sign-in",
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe",
+        ] {
+            e.run = Some(command.into());
+            assert!(!starts_at_sign_in(&e, tray), "{command}");
+            forget_sign_in(&mut e, tray).unwrap();
+            assert_eq!(e.run.as_deref(), Some(command));
+        }
+        // Turning it on replaces an entry of the same name that starts another copy.
+        e.run = Some(other.into());
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(e.run, Some(sign_in_command(tray)));
+    }
+
+    #[test]
+    fn a_registry_error_is_reported() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(set_start_at_sign_in(&mut e, tray, true), Err("access denied".into()));
+        e.run = Some(sign_in_command(tray));
+        assert_eq!(forget_sign_in(&mut e, tray), Err("access denied".into()));
     }
 }

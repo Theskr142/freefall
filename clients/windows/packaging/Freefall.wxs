@@ -74,6 +74,23 @@
       <ComponentRef Id="TrayStartMenuEntry" />
     </Feature>
 
+    <!-- "Start when I sign in" (the tray's menu) is a value in the signed-in
+         user's Run key that the tray writes only when that user turns it on;
+         nothing here writes it. Windows Installer cannot take away one value
+         it did not write, so on uninstall (not an upgrade) it runs the tray
+         with forget-sign-in, as the uninstalling user and before the files
+         go: the tray removes that user's entry if it starts this install's
+         tray. A failure there does not stop the uninstall. -->
+    <CustomAction Id="ForgetSignIn"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]bin\freefall-tray.exe&quot; --forget-sign-in"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetSignIn" Before="RemoveFiles" Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
     <!-- License, progress and a last page. The last page names the folder,
          set at run time so [INSTALLFOLDER] is the real one. -->
     <ui:WixUI Id="WixUI_Minimal" />
