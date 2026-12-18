@@ -114,14 +114,19 @@ pub fn is_frame_host_image(image_path: &str) -> bool {
 /// without that child (the app is suspended) stays with the frame host and
 /// never matches a Store app target. (From public #75 by Kaviraj19.)
 pub fn owner(w: &RawWindow) -> (u32, isize) {
-    if w.class == FRAME_HOST_CLASS
-        && w.frame_host
-        && let Some((_, pid, hwnd)) = w
+    if w.class == FRAME_HOST_CLASS && w.frame_host {
+        // During a transition, picking the first CoreWindow can bind a different
+        // app as the enumeration order changes. Wait for one unambiguous owner.
+        let mut candidates = w
             .hosted
             .iter()
-            .find(|(class, pid, _)| class == CORE_WINDOW_CLASS && *pid != w.pid)
-    {
-        return (*pid, *hwnd);
+            .filter(|(class, pid, _)| class == CORE_WINDOW_CLASS && *pid != w.pid);
+        if let (Some((_, pid, hwnd)), None) = (candidates.next(), candidates.next())
+            && *pid != 0
+            && *hwnd != 0
+        {
+            return (*pid, *hwnd);
+        }
     }
     (w.pid, w.hwnd)
 }
@@ -427,6 +432,26 @@ mod tests {
         let mut other = raw(2, 7, [0, 0, 1, 1]);
         other.hosted = vec![(CORE_WINDOW_CLASS.into(), 42, 12)];
         assert_eq!(owner(&other), (7, 2));
+    }
+
+    #[test]
+    fn ambiguous_or_stale_core_windows_do_not_bind_by_enumeration_order() {
+        let mut frame = raw(1, 500, [0, 0, 300, 400]);
+        frame.class = FRAME_HOST_CLASS.into();
+        frame.frame_host = true;
+        let core = |pid, hwnd| (CORE_WINDOW_CLASS.to_owned(), pid, hwnd);
+        for children in [
+            vec![core(42, 12), core(43, 13)],
+            vec![core(43, 13), core(42, 12)],
+            vec![core(42, 12), core(42, 13)],
+            vec![core(0, 12)],
+            vec![core(42, 0)],
+        ] {
+            frame.hosted = children;
+            assert_eq!(owner(&frame), (500, 1));
+        }
+        frame.hosted = vec![core(42, 12)];
+        assert_eq!(owner(&frame), (42, 12));
     }
 
     #[test]
