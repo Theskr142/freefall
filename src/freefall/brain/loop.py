@@ -1488,6 +1488,10 @@ class Brain:
             # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
+            if res.posted_client_t is not None:
+                # This line's own post time, for its app-response clock: the
+                # watcher can start after the next line has already been sent.
+                timing.extra["posted_client_t"] = res.posted_client_t
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
@@ -1671,11 +1675,28 @@ class Brain:
 
     # -------------------------------------------------------------- app watch
     async def _watch_app_response(self, timing: ActionTiming) -> None:
+        """The first frame that shows this line's effect, judged as _settle
+        judges it: with the client's post time, a frame captured before the
+        input is not its response however late it arrives, and one captured
+        after it is, even when it beat the acknowledgement."""
         if timing.dispatched_t is None:
             return
-        f = await self.ring.wait_change_after(timing.dispatched_t, self.cfg.app_response_timeout_s)
+        client_t = timing.extra.get("posted_client_t")
+        if client_t is not None:
+            import math
+
+            # A frame captured at the input's own time counts too, as in
+            # _moved_since_mutation: a coarse clock (Windows) can stamp the
+            # change with the post time itself. wait_change_after only takes
+            # frames captured after client_t, so pass the float just below it.
+            client_t = math.nextafter(client_t, -math.inf)
+        f = await self.ring.wait_change_after(timing.dispatched_t, self.cfg.app_response_timeout_s, client_t=client_t)
         if f is not None:
-            timing.app_response_t = f.t
+            # A frame that beat the acknowledgement already showed the change
+            # when the ack arrived: its app clock is 0, never negative. The
+            # client's own clock cannot time it instead, since its unit and
+            # origin are the client's (seconds, or epoch milliseconds).
+            timing.app_response_t = max(f.t, timing.dispatched_t)
             timing.extra["app_frame_seq"] = f.seq
 
     # ------------------------------------------------------------------- turn
