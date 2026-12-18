@@ -746,6 +746,20 @@ impl<T: Transport> Client<T> {
             error: Some("bad_command: interrupted by the user".into()),
             observed: None,
         }));
+        // The wire error also covers a cancelled preview (#2178). Show the trigger
+        // locally without repeating command text or recording input details.
+        if self.cfg.mode == Mode::DryRun && d == Decision::Interrupt && !cmd_ids.is_empty() {
+            use safety::UserEventKind::*;
+            let reason = match e.kind {
+                MouseMove => "mouse movement",
+                MouseDown | MouseUp => "a mouse click",
+                KeyDown { .. } | KeyUp => "a key press",
+                Scroll => "scrolling",
+            };
+            self.log.push(format!(
+                "dry-run: {reason} interrupted the preview. Queued commands were cancelled."
+            ));
+        }
         let nack = InputNack {
             scope,
             cmd_ids,

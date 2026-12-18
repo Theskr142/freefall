@@ -62,6 +62,12 @@ the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
+If a dry-run reports `bad_command: interrupted by the user`, look for a
+line such as `dry-run: mouse movement interrupted the preview`. The input
+monitor can cancel a queued command before the client parses it. Retry
+with the mouse, touchpad and keyboard idle after launch. The `--fake`
+client has no input monitor.
+
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
