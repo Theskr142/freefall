@@ -322,7 +322,7 @@ mod app {
                     let text = String::from_utf8_lossy(&o.stdout).to_string();
                     let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
                     Event::Consent {
-                        question: t::consent_question(&who, &private, kind),
+                        question: t::consent_question(&who, &private, kind, token.is_none()),
                         args,
                         kind,
                     }

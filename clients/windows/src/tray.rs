@@ -167,8 +167,13 @@ pub fn recipients(output: &str) -> Option<String> {
         .map(|l| l.trim().to_string())
 }
 
-/// The question the tray asks before a run sends anything.
-pub fn consent_question(recipients: &str, private: &str, kind: Kind) -> String {
+/// Said first when the tray uses a brain it did not start (no owner token).
+pub const UNVERIFIED_BRAIN: &str = "Freefall did not start the brain at this address: it was already running \
+     and cannot prove it is Freefall's. What you share goes to whatever program answers there.";
+
+/// The question the tray asks before a run sends anything. `unverified`:
+/// the tray did not start the brain, so nothing proves who receives it.
+pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool) -> String {
     let screen = if private.trim().is_empty() {
         "your full screen (display 1)".to_string()
     } else {
@@ -179,8 +184,13 @@ pub fn consent_question(recipients: &str, private: &str, kind: Kind) -> String {
         Kind::Talk => format!("{screen}, your microphone until you press Talk again,"),
         Kind::Live => format!("{screen}, your microphone until you stop Live,"),
     };
+    let warning = if unverified {
+        format!("{UNVERIFIED_BRAIN}\n\n")
+    } else {
+        String::new()
+    };
     format!(
-        "This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
+        "{warning}This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
          {recipients}\n\nEsc twice stops everything. Start the task?"
     )
 }
@@ -306,11 +316,13 @@ mod tests {
         let r = recipients(out).unwrap();
         assert!(r.contains("Anthropic"));
         assert_eq!(recipients("connected"), None);
-        let q = consent_question(&r, "", Kind::Text);
+        let q = consent_question(&r, "", Kind::Text, false);
         assert!(q.contains("full screen") && q.contains("Anthropic") && q.contains("Esc twice"));
-        assert!(consent_question(&r, "notepad", Kind::Text).contains("only the windows of notepad"));
-        assert!(consent_question(&r, "", Kind::Talk).contains("your microphone until you press Talk again"));
-        assert!(consent_question(&r, "", Kind::Live).contains("your microphone until you stop Live"));
+        assert!(consent_question(&r, "notepad", Kind::Text, false).contains("only the windows of notepad"));
+        assert!(consent_question(&r, "", Kind::Talk, false).contains("your microphone until you press Talk again"));
+        assert!(consent_question(&r, "", Kind::Live, false).contains("your microphone until you stop Live"));
+        assert!(!q.contains(UNVERIFIED_BRAIN));
+        assert!(consent_question(&r, "", Kind::Text, true).starts_with(UNVERIFIED_BRAIN));
     }
 
     #[test]
