@@ -76,7 +76,7 @@ Before a task it runs a connection check and asks, in a dialog, with the
 hosted services the brain named. Talk (or Ctrl+Alt+Space) records until it
 is pressed again; Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for
-becomes a Yes/No dialog (No is the default). Settings also hold the Live
+is denied, as in the headless client. Settings also hold the Live
 model and its key, and the speech-to-text for Talk. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed

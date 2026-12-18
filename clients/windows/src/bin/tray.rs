@@ -919,21 +919,8 @@ mod app {
                 set_status(app, "No brain: see the log, fix Settings, then Save.");
                 show(app.task);
             }
-            Event::Line(l) => {
-                append_log(app.task, &l);
-                // A confirmation: only the user's Yes allows the step; No is the default.
-                if let Some(question) = t::confirm_request(&l) {
-                    show(app.task);
-                    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-                    let yes = ask(app.task, &question, style);
-                    if !tell_client(app, if yes { "yes" } else { "no" }) {
-                        append_log(app.task, "The task ended before the answer.");
-                    }
-                    unsafe {
-                        let _ = PostMessageW(Some(app.tray), WM_EVENT, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
+            // Only shown: confirmations are denied in this build.
+            Event::Line(l) => append_log(app.task, &l),
             Event::Consent { question, args, kind } => {
                 if ask(app.task, &question, MB_YESNO | MB_ICONQUESTION) {
                     set_status(

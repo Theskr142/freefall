@@ -110,8 +110,8 @@ pub fn check_provider(spec: &str) -> Result<String, String> {
 
 /// The client's arguments for one request, once the user said yes to the
 /// recipients in the tray's dialog: `--yes` carries that answer. Drive is
-/// refused in this build. Confirmations are
-/// always asked (`--confirm ask`): the tray shows each one.
+/// refused in this build. Confirmations are denied, as in the headless
+/// client.
 pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     if r.mode == "drive" {
         return Err("Drive is off in this build.".into());
@@ -153,18 +153,9 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     args.extend([
         "--seconds".into(),
         seconds.to_string(),
-        "--confirm".into(),
-        "ask".into(),
         "--yes".into(),
     ]);
     Ok(args)
-}
-
-/// The question a `confirm-request:` line asks, or None for any other line.
-pub fn confirm_request(line: &str) -> Option<String> {
-    let rest = line.strip_prefix(freefall_client_core::runner::CONFIRM_PREFIX)?.trim();
-    let summary = rest.split(" (type yes").next().unwrap_or(rest).trim();
-    Some(format!("Freefall wants to: {summary}\n\nAllow this step?"))
 }
 
 /// The connection check's line naming where the screen, text and audio go
@@ -266,8 +257,6 @@ mod tests {
                 "open the File menu",
                 "--seconds",
                 "300",
-                "--confirm",
-                "ask",
                 "--yes"
             ]
         );
@@ -303,14 +292,9 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_line_becomes_a_question() {
-        let line =
-            "confirm-request: press return (send) (type yes and Enter within 60 s to allow it; anything else denies)";
-        assert_eq!(
-            confirm_request(line).unwrap(),
-            "Freefall wants to: press return (send)\n\nAllow this step?"
-        );
-        assert_eq!(confirm_request("say: hi"), None);
+    fn live_models_name_their_key_and_no_confirmation_is_asked() {
+        let a = client_args("ws://b", &req(Kind::Text, "t", "dry-run", "")).unwrap();
+        assert!(!a.contains(&"--confirm".to_string()), "confirmations stay denied");
         assert_eq!(live_key_env("gemini-live:gemini-live-1"), Some("GEMINI_API_KEY"));
         assert_eq!(live_key_env("openai-realtime:x"), Some("OPENAI_API_KEY"));
         assert_eq!(live_key_env("fake"), None);
