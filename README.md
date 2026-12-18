@@ -1,3 +1,50 @@
+# Freefall for Windows (community fork)
+
+> **Unofficial.** This is a community fork of [Freefall](https://github.com/walidboulanouar/freefall). It is not made, reviewed or supported by the Freefall maintainers. Please do not report problems with this fork on the main project.
+
+Freefall is a voice and screen agent: you say what you want, and it works your computer for you. This fork focuses on making Freefall work well on **Windows 11**.
+
+**Where it stands.** The Windows build is an early preview. By default it only shows what it would do (dry run). Background mode can act through Windows accessibility controls without moving the pointer. Full mouse and keyboard control (drive mode) waits for a consent screen, and voice in the installed app is still being built.
+
+## What this fork is
+
+- **Upstream first.** Each build starts from the latest code on the main project's main branch.
+- **Windows fixes added early.** Windows fixes that are still waiting for review upstream are added as soon as they pass our tests. Every one of them is also sent to the main project as a pull request. Where this fork deliberately does something differently from the main project, each build's notes say so.
+- **Contributions from others.** Windows fixes and ideas from other people's pull requests are included only after they have been read in full, reviewed independently and tested on a clean machine. The authors keep their names in the history and are credited in each build's notes.
+- **Nothing hidden.** The notes for each build list every pull request it contains, with its author and the exact commit.
+
+The Windows code lives on the [`windows-rc`](https://github.com/Theskr142/freefall/tree/windows-rc) branch. This `main` branch holds the fork's own test tooling.
+
+## Download
+
+Installers will appear on the [Releases](https://github.com/Theskr142/freefall/releases) page once a build has passed its checks. There is no release yet.
+
+Until a build is signed, Windows may warn that the installer is from an unknown publisher. Check the SHA-256 in the release notes before you run it.
+
+## Build it yourself
+
+On Windows with Python 3.13, Rust 1.98.1 and the .NET SDK:
+
+```powershell
+git clone -b windows-rc https://github.com/Theskr142/freefall
+cd freefall
+pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
+```
+
+The installer appears in `clients/windows/packaging/out/`.
+
+## Security
+
+To report a security problem in this fork, use [private vulnerability reporting](https://github.com/Theskr142/freefall/security/advisories/new). Please do not open a public issue. Problems that also affect the main project should go to the main project too, following its [security policy](https://github.com/walidboulanouar/freefall/blob/main/SECURITY.md).
+
+## License and credit
+
+MIT, like the main project. See [LICENSE](LICENSE). Freefall is the work of [its contributors](https://github.com/walidboulanouar/freefall/graphs/contributors). This fork adds Windows work by Theskr142 and the people credited in each build.
+
+---
+
+*The original Freefall README follows.*
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
