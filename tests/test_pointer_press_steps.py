@@ -41,7 +41,7 @@ def lane_lines(steps):
     """What the receiver sends for these steps (same calls as DexterPointer)."""
     lane = Lane(CAP, cursor=(200, 150))
     for rows in steps:
-        lane.lines(classify(rows, lane.held, right_held=lane.right_held))
+        lane.lines(classify(rows, lane.held, right_held=lane.right_held, double_held=lane.double_held))
     return lane.sent
 
 

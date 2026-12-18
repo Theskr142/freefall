@@ -15,7 +15,9 @@ a run that stops mid-hold leaves no button down in the target app.
 A press can start after a step's first row and last into the next step.
 `classify` is told whether each button was down at the end of the step
 before, so that is still one press: one click, one right click, or one drag
-from the row the button went down at to the row it came up at.
+from the row the button went down at to the row it came up at. The same
+goes for the second press of a double click that is still down when its
+step ends: it is part of the double click, not a third click.
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ class Gesture:
     ticks: int = 0  # scroll: + up, - down (wheel lines)
     at: tuple[float, float] | None = None  # hold: where the button went down, when that was in this step
     right_down: bool = False  # the right button is still down at the step's end
+    left_down: bool = False  # the left button is still down at the step's end
+    left_kept: bool = False  # the left button was down on every row of the step
 
 
 def _presses(down: list[bool], before: bool) -> int:
@@ -51,35 +55,40 @@ def classify(
     scroll_threshold: float = 0.5,
     scroll_gain: float = 1.0,
     right_held: bool = False,
+    double_held: bool = False,
 ) -> Gesture:
     """The gesture one step's rows perform, given whether left (`held`) and
-    right (`right_held`) were down at the end of the step before."""
+    right (`right_held`) were down at the end of the step before.
+    `double_held`: the left button is still down from a double click."""
     x, y = rows[-1][0], rows[-1][1]
     left = [r[2] > button_threshold for r in rows]
     right = [r[3] > button_threshold for r in rows]
-    right_down = right[-1]
+    # The buttons at the step's end, and whether left stayed down all through it.
+    buttons = dict(right_down=right[-1], left_down=left[-1], left_kept=all(left))
     # A right button still down from the step before is the same right click.
     if _presses(right, right_held):
-        return Gesture("right", x, y, right_down=right_down)
+        return Gesture("right", x, y, **buttons)
     scroll = sum(r[4] for r in rows if abs(r[4]) >= scroll_threshold) * scroll_gain
     if scroll:
         ticks = int(scroll) or (1 if scroll > 0 else -1)
-        return Gesture("scroll", x, y, ticks, right_down=right_down)
-    presses = _presses(left, held)
+        return Gesture("scroll", x, y, ticks, **buttons)
+    # A left button still down from a double click is that double click.
+    presses = _presses(left, held or double_held)
     if presses >= 2:
-        return Gesture("double", x, y, right_down=right_down)
+        return Gesture("double", x, y, **buttons)
     if held:
         if all(left):
-            return Gesture("hold", x, y, right_down=right_down)
+            return Gesture("hold", x, y, **buttons)
         up = left.index(False)  # let go here, wherever the step then moves
-        return Gesture("release", rows[up][0], rows[up][1], right_down=right_down)
+        return Gesture("release", rows[up][0], rows[up][1], **buttons)
     if presses and left[-1]:
-        # Went down in this step and is still down: a hold from that row.
-        down = left.index(True)
-        return Gesture("hold", x, y, at=(rows[down][0], rows[down][1]), right_down=right_down)
+        # Went down in this step and is still down: a hold from the row it
+        # last went down at (after a double click's own press came up).
+        down = len(left) - left[::-1].index(False) if not all(left) else 0
+        return Gesture("hold", x, y, at=(rows[down][0], rows[down][1]), **buttons)
     if presses:
-        return Gesture("click", x, y, right_down=right_down)
-    return Gesture("move", x, y, right_down=right_down)
+        return Gesture("click", x, y, **buttons)
+    return Gesture("move", x, y, **buttons)
 
 
 def to_px(x: float, y: float, capture: Rect) -> tuple[int, int]:
@@ -97,6 +106,7 @@ class Lane:
     cursor: tuple[int, int] | None = None  # last commanded point, frame px
     hold_from: tuple[int, int] | None = None
     right_held: bool = False  # the right button was down at the end of the last step
+    double_held: bool = False  # the left button is still down from a double click
     sent: list[str] = field(default_factory=list)
 
     @property
@@ -107,6 +117,10 @@ class Lane:
         x, y = to_px(g.x, g.y, self.capture)
         out: list[str] = []
         self.right_held = g.right_down
+        # Stays set while that press stays down through steps that do not use
+        # the left button; a new press inside a scroll or right step clears it.
+        keeps = self.double_held and g.kind in ("move", "scroll", "right") and g.left_kept
+        self.double_held = (g.kind == "double" and g.left_down) or keeps
         if g.kind == "hold":
             if self.hold_from is None:
                 self.hold_from = to_px(*g.at, self.capture) if g.at else (x, y)

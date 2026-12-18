@@ -401,6 +401,7 @@ class DexterPointer:
                     cfg.scroll_threshold,
                     cfg.scroll_gain,
                     right_held=lane.right_held,
+                    double_held=lane.double_held,
                 )
                 for line in lane.lines(g):
                     verb = line.split()[0]
