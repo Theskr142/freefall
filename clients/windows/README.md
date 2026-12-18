@@ -8,7 +8,7 @@ WebSocket like the macOS app does.
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--text "..." | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]]
                  [--mode dry-run|background|guide] [--private APP]
-                 [--seconds N] [--confirm ask|deny] [--yes]
+                 [--seconds N] [--confirm deny] [--yes]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -26,9 +26,8 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 - **Drive** (real clicks and keys with `SendInput`) is refused in this
   community build, with or without `--drive-consent`, and `open` lines never
   launch anything.
-- **Confirmations** (`--confirm ask`): each `confirm.request` is printed as a
-  `confirm-request: ...` line and only a `yes` line on stdin approves it;
-  silence until the countdown denies. Without the flag every one is denied.
+- **Confirmations** are all denied in this community build, and
+  `--confirm ask` is refused.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost

@@ -4,15 +4,15 @@
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
 //!                  [--voice | --voice-file WAV] [--live [--live-provider SPEC] [--speak]]
-//!                  [--confirm ask|deny] [--yes]
+//!                  [--confirm deny] [--yes]
 //! ```
 //!
 //! A task is typed (`--text`), spoken (`--voice`: the microphone until Enter
 //! or the end of input; `--voice-file`: a WAV file) or Live (`--live`: the
 //! screen and the microphone stream to the Live model until Enter, Esc twice
 //! or `--seconds`). Drive is refused in this build.
-//! Confirmations are denied unless `--confirm ask`: then each one is printed
-//! as a `confirm-request:` line and answered by a `yes` line on stdin.
+//! Confirmations are denied: this build refuses `--confirm ask`, which
+//! printed each one as a `confirm-request:` line and took a `yes` on stdin.
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
@@ -121,6 +121,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.drive_consent {
         return Err("--drive-consent goes with --mode drive, which is off in this build".into());
     }
+    // Community Windows build: --confirm ask is refused too, so every
+    // confirmation is denied, as in the tray and the headless client.
+    if a.confirm_ask {
+        return Err("--confirm ask is off in this build: every confirmation is denied".into());
+    }
     // With --live, --voice-file stands in for the microphone.
     let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
         .iter()
@@ -143,7 +148,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--confirm ask|deny] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--confirm deny] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -827,8 +832,12 @@ mod tests {
     fn voice_live_and_confirm_flags() {
         let v = parse_args(&s(&["--voice"])).unwrap();
         assert_eq!(v.voice, Some(Voice::Mic));
-        let f = parse_args(&s(&["--voice-file", "a.wav", "--confirm", "ask"])).unwrap();
-        assert!(f.voice == Some(Voice::File("a.wav".into())) && f.confirm_ask);
+        let f = parse_args(&s(&["--voice-file", "a.wav", "--confirm", "deny"])).unwrap();
+        assert!(f.voice == Some(Voice::File("a.wav".into())) && !f.confirm_ask);
+        assert!(
+            parse_args(&s(&["--voice-file", "a.wav", "--confirm", "ask"])).is_err(),
+            "--confirm ask is refused in this build"
+        );
         assert!(
             parse_args(&s(&["--text", "hi", "--voice"])).is_err(),
             "one task at a time"
