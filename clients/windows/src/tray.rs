@@ -9,13 +9,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// The modes the task window offers, in its order. Drive asks first, in a
-/// dialog of its own, every time.
-pub const MODES: [(&str, &str); 4] = [
+/// The modes the task window offers, in its order. Drive is not offered:
+/// this build refuses it.
+pub const MODES: [(&str, &str); 3] = [
     ("Dry-run: plan and show, touch nothing", "dry-run"),
     ("Background: act in the Private app only", "background"),
     ("Guide: point, you click", "guide"),
-    ("Drive: real clicks and keys (asks first)", "drive"),
 ];
 
 /// How a task is given.
@@ -110,10 +109,13 @@ pub fn check_provider(spec: &str) -> Result<String, String> {
 }
 
 /// The client's arguments for one request, once the user said yes to the
-/// recipients (and to Drive, for a Drive request) in the tray's dialogs:
-/// `--yes` and `--drive-consent` carry those answers. Confirmations are
+/// recipients in the tray's dialog: `--yes` carries that answer. Drive is
+/// refused in this build. Confirmations are
 /// always asked (`--confirm ask`): the tray shows each one.
 pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
+    if r.mode == "drive" {
+        return Err("Drive is off in this build.".into());
+    }
     let task = r.task.trim();
     if r.kind == Kind::Text && task.is_empty() {
         return Err("Type what Freefall should do first, or press Talk and say it.".into());
@@ -148,9 +150,6 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     if !private.is_empty() {
         args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
     }
-    if r.mode == "drive" {
-        args.push("--drive-consent".into());
-    }
     args.extend([
         "--seconds".into(),
         seconds.to_string(),
@@ -159,21 +158,6 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
         "--yes".into(),
     ]);
     Ok(args)
-}
-
-/// The Drive warning, asked before every Drive request.
-pub fn drive_question(private: &str) -> String {
-    let scope = if private.trim().is_empty() {
-        "anywhere on your screen".to_string()
-    } else {
-        format!("in {} only", private.trim())
-    };
-    format!(
-        "Drive mode moves your pointer and types for real, {scope}, while the task runs.\n\n\
-         Do not use the mouse or keyboard meanwhile: any input of yours takes over and stops the agent. \
-         Esc twice stops everything. Risky steps (sending, deleting, paying) still ask you first.\n\n\
-         Allow Drive for this task?"
-    )
 }
 
 /// The question a `confirm-request:` line asks, or None for any other line.
@@ -310,10 +294,12 @@ mod tests {
                 .any(|w| w == ["--live-provider", "gemini-live:gemini-live-1"])
         );
         assert!(l.contains(&"--speak".to_string()) && l.windows(2).any(|w| w == ["--seconds", "1800"]));
-        let d = client_args("ws://b", &req(Kind::Text, "t", "drive", "notepad")).unwrap();
-        assert!(d.contains(&"--drive-consent".to_string()));
-        assert!(drive_question("notepad").contains("in notepad only"));
-        assert!(drive_question("").contains("anywhere on your screen"));
+        assert!(
+            client_args("ws://b", &req(Kind::Text, "t", "drive", "notepad"))
+                .unwrap_err()
+                .contains("off in this build")
+        );
+        assert!(MODES.iter().all(|m| m.1 != "drive"), "Drive is not offered");
     }
 
     #[test]

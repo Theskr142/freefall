@@ -832,16 +832,6 @@ mod app {
             Ok(a) => a,
             Err(e) => return append_log(app.task, &e),
         };
-        // Drive: its own question, every time, before the recipients'.
-        if mode == "drive"
-            && !ask(
-                app.task,
-                &t::drive_question(&private),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            )
-        {
-            return append_log(app.task, "Drive not allowed: nothing started.");
-        }
         append_log(
             app.task,
             &match kind {

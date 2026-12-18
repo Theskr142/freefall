@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
 //!                  [--voice | --voice-file WAV] [--live [--live-provider SPEC] [--speak]]
 //!                  [--confirm ask|deny] [--yes]
 //! ```
@@ -10,7 +10,7 @@
 //! A task is typed (`--text`), spoken (`--voice`: the microphone until Enter
 //! or the end of input; `--voice-file`: a WAV file) or Live (`--live`: the
 //! screen and the microphone stream to the Live model until Enter, Esc twice
-//! or `--seconds`). Drive posts real input and needs `--drive-consent`.
+//! or `--seconds`). Drive is refused in this build.
 //! Confirmations are denied unless `--confirm ask`: then each one is printed
 //! as a `confirm-request:` line and answered by a `yes` line on stdin.
 //!
@@ -110,17 +110,16 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // Drive posts real clicks and keys at the pointer the user also uses: it
-    // runs only with the user's explicit consent for this run (the tray asks
-    // in a dialog of its own; in a terminal, the flag is the answer). The
-    // drive fixes from the #55 review (held keys, takeover, Esc twice, a
-    // cut-short SendInput, Private-mode targets) run on the Windows desktop
-    // in tests/e2e_windows.rs.
-    if a.mode == Mode::Drive && !a.drive_consent {
-        return Err("drive mode posts real clicks and keys: add --drive-consent to allow it for this run".into());
+    // Community Windows build: Drive stays refused, with or without
+    // --drive-consent, until the fork's maintainer turns it on. Upstream's
+    // TODO(drive) still applies: the drive fixes from the #55 review (held
+    // keys, takeover, Esc twice, a cut-short SendInput, Private-mode targets)
+    // have not run on a real Windows desktop with a real planner.
+    if a.mode == Mode::Drive {
+        return Err("drive mode is off in this build: it would post real clicks and keys".into());
     }
-    if a.drive_consent && a.mode != Mode::Drive {
-        return Err("--drive-consent goes with --mode drive".into());
+    if a.drive_consent {
+        return Err("--drive-consent goes with --mode drive, which is off in this build".into());
     }
     // With --live, --voice-file stands in for the microphone.
     let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
@@ -144,7 +143,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N] [--confirm ask|deny] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--confirm ask|deny] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -1161,13 +1160,11 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
+        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(
-            parse_args(&s(&["--mode", "drive"]))
-                .unwrap_err()
-                .contains("--drive-consent")
+            parse_args(&s(&["--mode", "drive", "--drive-consent", "--text", "hi"])).is_err(),
+            "drive stays refused in this build, consent or not"
         );
-        let drive = parse_args(&s(&["--mode", "drive", "--drive-consent", "--text", "hi"])).unwrap();
-        assert!(drive.mode == Mode::Drive && drive.drive_consent);
         assert!(
             parse_args(&s(&["--drive-consent"])).is_err(),
             "consent only goes with drive"

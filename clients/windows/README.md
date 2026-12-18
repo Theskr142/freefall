@@ -7,7 +7,7 @@ WebSocket like the macOS app does.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--text "..." | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]]
-                 [--mode dry-run|background|guide|drive --drive-consent] [--private APP]
+                 [--mode dry-run|background|guide] [--private APP]
                  [--seconds N] [--confirm ask|deny] [--yes]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
@@ -23,11 +23,9 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
   which talks back (`you:` and `live:` lines, its voice on the speaker with
   `--speak`) and acts through the same commands as a task, until Enter, Esc
   twice or `--seconds`.
-- **Drive** (`--mode drive --drive-consent`): real clicks and keys with
-  `SendInput`; the flag is the user's yes for this run (the tray asks in a
-  dialog of its own). A brain gives Drive only to the app that started it
-  (owner token) or when its config sets `drive_allowed`. `open` lines launch
-  apps, folders and web addresses through the shell, in Drive only.
+- **Drive** (real clicks and keys with `SendInput`) is refused in this
+  community build, with or without `--drive-consent`, and `open` lines never
+  launch anything.
 - **Confirmations** (`--confirm ask`): each `confirm.request` is printed as a
   `confirm-request: ...` line and only a `yes` line on stdin approves it;
   silence until the countdown denies. Without the flag every one is denied.
@@ -76,8 +74,8 @@ token and runs each task with `freefall-windows` next to it, so consent,
 the disclosure, Private mode, Esc twice and the owner proof are the client's.
 Before a task it runs a connection check and asks, in a dialog, with the
 hosted services the brain named. Talk (or Ctrl+Alt+Space) records until it
-is pressed again; Live runs until it is pressed again; Drive asks in a
-warning dialog of its own every time; each confirmation the brain asks for
+is pressed again; Live runs until it is pressed again; Drive is not
+offered; each confirmation the brain asks for
 becomes a Yes/No dialog (No is the default). Settings also hold the Live
 model and its key, and the speech-to-text for Talk. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
@@ -108,10 +106,11 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive runs only with `--drive-consent` (the tray asks first). The drive
-fixes above are tested with fakes on any OS and on a real desktop by
+This community build refuses Drive, with or without `--drive-consent`. The
+drive fixes above are tested with fakes on any OS and by
 `tests/e2e_windows.rs` (`drive_session_clicks_and_types_with_send_input`:
-SendInput clicks and typing into the fixture app).
+SendInput clicks and typing into the fixture app), not yet with a real
+planner on a real desktop.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
