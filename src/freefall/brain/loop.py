@@ -752,8 +752,15 @@ class Brain:
         if cmd.verb not in draw.ALL_DRAW_VERBS:
             return False
         timing.extra["draw_checked"] = True
+        name = cmd.args.get("id")
+        takes_slot = bool(cmd.args.get("keep")) and draw.base_verb(cmd.verb) not in ("clear", "erase")
+        takes_slot = takes_slot and not (name and name in self.draw_budget.kept)
         why = self._draw_refusal(cmd)
         if why is None:
+            if takes_slot:
+                # A new kept slot: skips_past_stroke_limit gives it back if
+                # the line is skipped. A redraw of a kept id takes none.
+                timing.extra["draw_kept_slot"] = True
             return False
         if assessment is not None:
             assessment.cancel()
@@ -780,6 +787,11 @@ class Brain:
         first = not self._stroke_capped
         self._stroke_capped = True
         self._not_run(cmd)
+        if timing.extra.get("draw_kept_slot"):
+            # refuses_draw gave this line a new kept slot, and it never
+            # reaches the screen. A skipped redraw of a kept id keeps the
+            # slot of the drawing still shown.
+            self.draw_budget.release(cmd)
         if assessment is not None:
             assessment.cancel()
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
@@ -834,7 +846,10 @@ class Brain:
 
     def draw_event(self, kind: str, ids: list[str] | None = None, by: str = "user") -> None:
         """The client reported something about the drawings (`draw.event`)."""
-        if kind == "cleared":
+        # The macOS client wipes its board when drawing is paused
+        # (DrawOverlay.setPaused) and reports only `paused`, so a pause
+        # frees every kept slot just as a clear does.
+        if kind in ("cleared", "paused"):
             self.draw_budget.cleared()
         elif kind == "dismissed":
             self.draw_budget.dismissed(ids or [])
