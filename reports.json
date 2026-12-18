@@ -276,10 +276,10 @@
     "verdict": "Review needed"
   },
   "1993": {
-    "base": null,
+    "base": "2a563a4d4ed8cb9bc462d7e97de3753e4363d534",
     "head": "027dfd78c3988184332f5cd1081fa20e99fc754d",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 50181632709,
+    "verdict": "No new test failures"
   },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
