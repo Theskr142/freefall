@@ -2592,11 +2592,14 @@ class Brain:
 def timing_table(timings: list[ActionTiming]) -> str:
     cols = ["observation", "transport", "inference", "line", "dispatch", "app_response", "feedback", "total"]
     short = ["obs", "net", "inf", "line", "disp", "app", "fb", "total"]
-    head = pad("#", 5, ">") + "  " + pad("command", 34) + "".join(pad(s, 7, ">") for s in short)
+    # Each cell is a space and then six columns, not seven columns: a clock of
+    # 1,000,000 ms or more fills seven and would run into the cell before it,
+    # so two numbers read as one. Under 1,000,000 the width is the same.
+    head = pad("#", 5, ">") + "  " + pad("command", 34) + "".join(" " + pad(s, 6, ">") for s in short)
     rows = [head, "-" * len(head)]
     for t in timings:
         c = t.clocks()
-        cells = "".join(pad("-" if c[k] is None else f"{c[k]:.0f}", 7, ">") for k in cols)
+        cells = "".join(" " + pad("-" if c[k] is None else f"{c[k]:.0f}", 6, ">") for k in cols)
         # By columns, not characters: a CJK command is twice as wide as it is
         # long, and cutting it by length pushes every number out of its column.
         cmd = pad(truncate(t.command, 34), 34)
