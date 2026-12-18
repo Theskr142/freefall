@@ -828,6 +828,14 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // The Windows preview never moves the pointer. Incidental motion
+        // should not cancel its queue. Clicks, scrolls and keys still can.
+        if self.cfg.mode == Mode::DryRun
+            && self.cfg.platform.as_deref() == Some("windows")
+            && e.kind == safety::UserEventKind::MouseMove
+        {
+            return Ok(Decision::Ignore);
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);

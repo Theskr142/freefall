@@ -719,6 +719,33 @@ fn a_stop_mid_drag_lets_go_where_the_button_went_down() {
 }
 
 #[test]
+fn windows_preview_plans_typing_during_pointer_motion_but_escape_twice_still_stops() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    c.cfg.platform = Some("windows".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let typing = json!([{"cmd_id": "c1", "line": "type \"olá do freefall\"", "frame_seq": 1, "mode": "dry-run"}]);
+    let motion = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+    };
+    c.set_user_monitor(monitor(vec![vec![motion(1.0), motion(1.05), motion(1.1)]]));
+    let result = command(&mut brain, &mut c, typing);
+    assert_eq!(result[0]["observed"]["planned"], json!(["unicode 15 chars"]));
+
+    c.set_user_monitor(monitor(vec![vec![esc(2.0)]]));
+    brain.say(ev::COMMANDS, json!({"cmds": [{"cmd_id": "c2", "line": "wait 5000"}]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], "user-input");
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], false);
+    assert_eq!(c.on_user_event(esc(2.1)).unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], "escape");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
     let (mut c, mut brain, h) = drive_session();
     // Nothing before c1; the user clicks before c2.

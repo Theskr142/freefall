@@ -95,10 +95,12 @@ checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
-Esc twice stops the session in every mode. Takeover (user input interrupting
-the agent) applies while commands run or the agent holds a key or button,
-and not in background or guide mode, as in the macOS app: the rest of the
-batch never runs and held keys are let go.
+Esc twice stops the session in every mode. In dry-run, moving the mouse alone
+lets the preview continue. Clicking, scrolling or pressing a key can still
+interrupt it. A `type` command only plans the text and sends no keystrokes.
+In Drive, user input during a command or while the
+agent holds a key or button cancels the rest of the batch and releases held
+keys. Background and Guide let you keep working.
 
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
