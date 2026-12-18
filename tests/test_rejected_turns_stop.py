@@ -36,9 +36,9 @@ def run(script, max_turns=8, **cfg):
     return result, len(provider.calls), backend
 
 
-def background(monkeypatch, script, max_turns=8):
+def background(monkeypatch, script, max_turns=8, **cfg):
     as_brain_host(monkeypatch, "windows")
-    return run(script, max_turns, background=True, platform="windows")
+    return run(script, max_turns, background=True, platform="windows", **cfg)
 
 
 def clicks(backend):
@@ -164,13 +164,15 @@ def test_the_app_says_why_nothing_ran():
 
 
 CLICK = "click 10 10\n"
+# The click runs: not dry-run, and no early done check on the stand-in decider.
+LIVE = dict(dry_run=False, early_done_threshold=None)
 
 
 def test_after_an_earlier_action_the_reason_says_only_the_last_turns_ran_nothing():
     """A caller deciding whether to retry must not read "nothing ran" as the
     whole run doing nothing: the reason, which the CLI prints in its result
     line, and the app's task note both say the earlier turn did act."""
-    result, turns, backend = run([CLICK] + [PROSE] * 7)
+    result, turns, backend = run([CLICK] + [PROSE] * 7, **LIVE)
     assert clicks(backend) == 1
     assert turns == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
     assert (
@@ -193,7 +195,7 @@ def test_with_no_earlier_action_the_reason_still_says_nothing_ran():
 def test_earlier_actions_are_counted_and_refused_lines_are_not(monkeypatch):
     # Two clicks ran; the refused lines after them were handed to the
     # dispatcher (result.commands counts them) but never sent.
-    result, turns, backend = background(monkeypatch, [CLICK, CLICK, REFUSED, REFUSED, REFUSED, DONE])
+    result, turns, backend = background(monkeypatch, [CLICK, CLICK, REFUSED, REFUSED, REFUSED, DONE], **LIVE)
     assert clicks(backend) == 2
     assert turns == 5 and result.status == "stuck"
     assert result.commands > 2
@@ -207,7 +209,7 @@ def test_earlier_actions_are_counted_and_refused_lines_are_not(monkeypatch):
 
 
 def test_mixed_stop_after_an_action_says_so_too(monkeypatch):
-    result, _, _ = background(monkeypatch, [CLICK, REFUSED, REJECTED, PROSE, DONE])
+    result, _, _ = background(monkeypatch, [CLICK, REFUSED, REJECTED, PROSE, DONE], **LIVE)
     assert (
         result.error
         == f"{MIXED_STUCK} in the last 3 turns, so nothing ran on the desktop in them; 1 desktop action {RAN_BEFORE}"
@@ -216,6 +218,23 @@ def test_mixed_stop_after_an_action_says_so_too(monkeypatch):
         "Stopped: for several turns every planned desktop line was refused or could not be read, "
         "so nothing ran on the desktop in them, after earlier desktop actions ran"
     )
+
+
+def test_a_dry_run_click_did_not_run():
+    """Dry-run: the click is replayed and answered ok, but nothing reaches the
+    desktop, so the stop after three prose turns says nothing ran."""
+    result, turns, backend = run([CLICK] + [PROSE] * 7, early_done_threshold=None)
+    assert clicks(backend) == 1  # the recording backend took it; dry-run posts no input
+    assert turns == 1 + REFUSED_TURNS_LIMIT and result.status == "stuck"
+    assert result.error == f"{UNREAD_STUCK} in 3 turns in a row, so nothing ran on the desktop"
+    assert failure_message(result).endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
+
+
+def test_dry_run_clicks_before_refused_turns_did_not_run(monkeypatch):
+    result, _, _ = background(monkeypatch, [CLICK, CLICK, REFUSED, REFUSED, REFUSED, DONE], early_done_threshold=None)
+    assert result.status == "stuck"
+    assert result.error == f"{REFUSED_STUCK} in 3 turns in a row, so nothing ran on the desktop"
+    assert "after earlier desktop actions ran" not in failure_message(result)
 
 
 def test_an_action_the_client_refused_did_not_run():
@@ -237,7 +256,7 @@ def test_an_action_the_client_refused_did_not_run():
     assert failure_message(result).endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
 
 
-def app_run(monkeypatch, clicks, answer):
+def app_run(monkeypatch, clicks, answer, mode="background"):
     """The app's brain over real WebSocket frames: one turn of `clicks` click
     lines, then prose turns. The client answers the first click with
     `answer(ws, cmd)`; the others in that turn never reach it after a refusal."""
@@ -247,7 +266,7 @@ def app_run(monkeypatch, clicks, answer):
     planner(monkeypatch, [first] + [[PROSE.strip()]] * 6, seen)
 
     async def run():
-        async with client("background", platform="macos") as (ws, s):
+        async with client(mode, platform="macos") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_turns = 8
             await send(ws, "input.text.append", text="search for shoes")
@@ -280,3 +299,19 @@ def test_a_click_the_client_took_did_run(monkeypatch):
     error, turns = app_run(monkeypatch, 1, ack)
     assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
     assert "so nothing ran on the desktop in them, after earlier desktop actions ran" in error["message"]
+
+
+def test_a_click_the_dry_run_client_answered_did_not_run(monkeypatch):
+    """Dry-run mode: the client answers the click ok without posting input
+    (observed via dry-run), so the stop says nothing ran on the desktop."""
+
+    async def dry_run_ok(ws, cmd):
+        observed = {"via": "dry-run", "planned": [cmd["line"]]}  # as the Rust client answers in Dry-run
+        await send(
+            ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True, observed=observed)]
+        )
+
+    error, turns = app_run(monkeypatch, 1, dry_run_ok, mode="dry-run")
+    assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
+    assert "after earlier desktop actions ran" not in error["message"]
+    assert error["message"].endswith("so nothing ran on the desktop (only text, or lines it does not accept)")

@@ -1485,9 +1485,11 @@ class Brain:
                     self._skip_stopped(cmd, timing, held)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
-        if res.error is None and cmd.verb in MUTATING:
+        if res.error is None and cmd.verb in MUTATING and not self.cfg.dry_run:
             # Sent, and the client or the OS took it. A line dropped before
-            # this point (after an interrupt, a refused draw, a skip) never ran.
+            # this point (after an interrupt, a refused draw, a skip) never ran,
+            # and in dry-run nothing reaches the desktop (the app's Dry-run
+            # client answers ok with no input posted).
             self._actions_run += 1
         if moves_focus(cmd):
             self._note_focus_moved()
