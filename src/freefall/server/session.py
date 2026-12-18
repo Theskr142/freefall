@@ -253,6 +253,11 @@ def failure_note(result, message: str) -> str:
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
+# How long a new start waits for a job whose task already finished: it is
+# only sending its last task list and "Listening" label, which wait while the
+# app's socket drains. Past this the start is refused busy, as before.
+FINISHING_JOB_WAIT_S = 2.0
+
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
@@ -282,6 +287,9 @@ class Session:
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
+        # The planner or instant job whose task is done and that is only
+        # sending its last updates (see FINISHING_JOB_WAIT_S).
+        self.finishing_job = None
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
         # turn would share one cmd_id. acting_owner is the Live tool task that
@@ -1084,6 +1092,19 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
+    async def wait_finishing_job(self):
+        """A task reported completed whose job is still sending its last task
+        list and "Listening" label (a slow app reader) holds the turn only
+        until those drain: wait for it, up to FINISHING_JOB_WAIT_S, so the
+        caller's next start is not refused busy. The old job's label goes out
+        before the new task's. Never cancels the job."""
+        job = self.job
+        if job is None or job.done() or job is not self.finishing_job or self.current is not None:
+            return
+        if self.stopping or self.acting:
+            return
+        await asyncio.wait({job}, timeout=FINISHING_JOB_WAIT_S)
+
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
         from ..cli import _key_vendor
@@ -1097,6 +1118,7 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        await self.wait_finishing_job()
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1296,6 +1318,7 @@ class Session:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
+        self.finishing_job = asyncio.current_task()
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
@@ -1403,6 +1426,7 @@ class Session:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None
+        self.finishing_job = asyncio.current_task()
         await self.publish_tasks()
         await self.label("Listening")
 
