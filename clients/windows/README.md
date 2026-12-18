@@ -46,6 +46,10 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+If another program uses port 8765, the Start menu launcher tries local ports
+8766 through 8775 for its own brain. It prints the port it chose and checks
+the brain's identity before sending a task.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
