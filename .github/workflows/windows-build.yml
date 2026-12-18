@@ -45,8 +45,8 @@ jobs:
   # - The everyday-requests bench's timing flake (it fails on upstream main
   #   too) has hit these four cases and the aggregate score that reads them.
   # Every other test, the rest of the bench included, still decides the job.
-  # A second step runs only the known ones without failing the job, so their
-  # state stays visible.
+  # scripts/ci/gate.py allows no continue-on-error, so the known ones are not
+  # run in this job at all. Take an id out once its fix is on windows-rc.
   python-windows:
     name: python-windows
     if: github.repository_owner != 'walidboulanouar'
@@ -73,11 +73,6 @@ jobs:
           python -m pip install --disable-pip-version-check -e ".[dev]"
           $known = @($env:KNOWN_FAILURES -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
           python -m pytest -p no:cacheprovider @($known | ForEach-Object { "--deselect"; $_ })
-      - name: Known failures only (shown, does not fail the job)
-        continue-on-error: true
-        run: |
-          $known = @($env:KNOWN_FAILURES -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-          python -m pytest -p no:cacheprovider @known
 
   # ci.yml's rust job, Windows row, as it is there.
   rust-windows:
