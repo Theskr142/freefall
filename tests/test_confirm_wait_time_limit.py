@@ -32,11 +32,12 @@ SLOW = 1.0  # one such answer fits in the limit, two do not
 ASKS = [[DELETE], [DELETE], ['done "deleted"']]  # each line asks; one per turn, so the turn check runs too
 
 
-def app_run(monkeypatch, waits, turns=ASKS, ack_lines=True, response_s=0.05):
+def app_run(monkeypatch, waits, turns=ASKS, ack_lines=True, response_s=0.05, approve=True, session=None):
     """The app's brain over real WebSocket frames, in Background mode. The
-    client answers confirmation i with Yes after waits[i] seconds and
-    acknowledges each command unless `ack_lines` is False. No frame follows
-    a line, so the brain waits `response_s` for the screen to react."""
+    client answers confirmation i with Yes (or `approve`) after waits[i]
+    seconds and acknowledges each command unless `ack_lines` is False. No
+    frame follows a line, so the brain waits `response_s` for the screen to
+    react. `session`, if given, is called with the server's session first."""
     as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, turns, seen)
@@ -46,6 +47,8 @@ def app_run(monkeypatch, waits, turns=ASKS, ack_lines=True, response_s=0.05):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_seconds = LIMIT
             s.cfg.app_response_timeout_s = response_s
+            if session is not None:
+                session(s)
             await send(ws, "input.text.append", text="delete the two files")
             asked, sent, errors = 0, [], []
             async with asyncio.timeout(20):
@@ -55,7 +58,7 @@ def app_run(monkeypatch, waits, turns=ASKS, ack_lines=True, response_s=0.05):
                     if kind == "confirm.request":
                         await asyncio.sleep(waits[asked] if asked < len(waits) else 0)
                         asked += 1
-                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=approve)
                     elif kind == "computer.commands":
                         for c in data["cmds"]:
                             sent.append(c["line"])
@@ -102,6 +105,69 @@ def test_control_the_tasks_own_time_still_counts(monkeypatch):
     took = time.perf_counter() - t0
     assert (state, sent, errors, asked) == ("stopped", ["click 10 10"], ["timeout"], 0)
     assert LIMIT - 0.2 <= took < LIMIT + 5
+
+
+# Only the wait for the answer is the user's. The writes around it (the
+# "Waiting for you" label, the request itself, the "Working" label after the
+# answer) are the task's own: one that hangs still ends the task at its limit.
+ONE = [[DELETE], ['done "deleted"']]
+STUCK = LIMIT + 0.5
+
+
+def slow_write(which):
+    """Makes one of the three writes around the first prompt take STUCK
+    seconds: "waiting" (the label before), "request" (the request frame) or
+    "working" (the label after the answer)."""
+
+    def patch(s):
+        label, emit = s.label, s.emit
+        state = {"asked": False, "slowed": False}
+
+        async def stall():
+            if not state["slowed"]:
+                state["slowed"] = True
+                await asyncio.sleep(STUCK)
+
+        async def slow_label(value):
+            if (which == "waiting" and value == "Waiting for you") or (
+                which == "working" and value == "Working" and state["asked"]
+            ):
+                await stall()
+            return await label(value)
+
+        async def slow_emit(kind, **data):
+            if kind == "confirm.request":
+                if which == "request":
+                    await stall()
+                state["asked"] = True
+            return await emit(kind, **data)
+
+        s.label, s.emit = slow_label, slow_emit
+
+    return patch
+
+
+def test_a_stuck_waiting_label_counts_toward_the_limit(monkeypatch):
+    state, sent, errors, asked = app_run(monkeypatch, (0,), turns=ONE, session=slow_write("waiting"))
+    assert (state, sent, errors, asked) == ("stopped", [], ["timeout"], 0)
+
+
+def test_a_stuck_request_write_counts_toward_the_limit(monkeypatch):
+    state, sent, errors, asked = app_run(monkeypatch, (0,), turns=ONE, session=slow_write("request"))
+    assert (state, sent, errors, asked) == ("stopped", [], ["timeout"], 0)
+
+
+def test_a_stuck_working_label_after_the_answer_counts_toward_the_limit(monkeypatch):
+    state, sent, errors, asked = app_run(monkeypatch, (0,), turns=ONE, session=slow_write("working"))
+    assert (state, sent, errors, asked) == ("stopped", [], ["timeout"], 1)
+
+
+def test_control_a_slow_no_is_the_users_time_too(monkeypatch):
+    """A No after more than the whole limit ends the task the way a quick No
+    does (the user stopped it), not as a timeout."""
+    slow = app_run(monkeypatch, (STUCK,), turns=ONE, approve=False)
+    quick = app_run(monkeypatch, (0,), turns=ONE, approve=False)
+    assert slow == quick == ("stopped", [], ["stopped"], 1)
 
 
 # ------------------------------------------------------------- command line

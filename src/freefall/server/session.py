@@ -426,8 +426,11 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            async with asyncio.timeout(timeout):
-                return await future
+            # The person answers a confirmation: the wait for it, not the
+            # writes around it, is outside the task's time limit (UserWait).
+            with self.user_wait.waiting(kind == "confirm.request"):
+                async with asyncio.timeout(timeout):
+                    return await future
         except TimeoutError:
             return None
         finally:

@@ -1648,10 +1648,13 @@ class UserWait:
 
     A run's time limit (max_seconds) is for the run's own work: the model,
     the screen and the actions, not the time the user takes to read and
-    answer. Each prompt keeps its own countdown. The elapsed-time check
-    subtracts `total`, and a limit entered through `limit` does not run
-    while a prompt is open, so it never cancels one. Shared by reference,
-    like TypedLine: a session's gates all hold its one."""
+    answer. Only the wait for the answer counts here, from the moment the
+    question is out (the app's request sent, the terminal prompt shown) to
+    the answer or the prompt's own countdown; the writes around it are the
+    run's. The elapsed-time check subtracts `total`, and a limit entered
+    through `limit` does not run while an answer is awaited, so it never
+    cancels a prompt. Shared by reference, like TypedLine: a session's
+    gates all hold its one."""
 
     def __init__(self) -> None:
         self.total = 0.0
@@ -1661,9 +1664,12 @@ class UserWait:
         self._limits: dict[asyncio.Timeout, float | None] = {}
 
     @contextmanager
-    def waiting(self) -> Iterator[None]:
-        """Around the wait for an answer. Prompts can nest (a terminal
-        prompt inside the gate's): the outermost one counts."""
+    def waiting(self, active: bool = True) -> Iterator[None]:
+        """Around the wait for an answer; `active=False` measures nothing.
+        Waits can nest: the outermost one counts."""
+        if not active:
+            yield
+            return
         loop = asyncio.get_running_loop()
         if not self._open:
             self._since = loop.time()
@@ -2401,8 +2407,7 @@ class SafetyGate:
             ok = False
             if self.confirm is not None:
                 try:
-                    with self.user_wait.waiting():
-                        ok = await self.confirm(cmd, v)
+                    ok = await self.confirm(cmd, v)
                 except Exception:
                     ok = False
             if ok:
