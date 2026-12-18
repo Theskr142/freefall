@@ -158,10 +158,11 @@ pub fn private_app_names(windows: &[(isize, WindowInfo)], image: &dyn Fn(u32) ->
         };
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
         let key = name.to_ascii_lowercase();
-        // Do not suggest a shared host or print control characters to the terminal.
+        // The brain checks target_app with str.isprintable(). Do not list a
+        // name it will reject or let direction controls reorder the output.
         if !key.ends_with(".exe")
             || key == ".exe"
-            || name.chars().any(char::is_control)
+            || !freefall_pycompat::text::is_printable(name)
             || is_frame_host_image(name)
             || exe_matches(&key, TERMINAL)
         {
@@ -437,6 +438,9 @@ mod tests {
             Some(FRAME_HOST_IMAGE),
             None,
             Some("bad\nname.exe"),
+            Some("My\u{00a0}Editor.exe"),
+            Some("app\u{200b}.exe"),
+            Some("report\u{202e}cod.exe"),
         ];
         let raw_windows: Vec<_> = (0..images.len())
             .map(|i| raw(i as isize, i as u32, [0, 0, 10, 10]))

@@ -29,8 +29,9 @@ freefall-windows --private CalculatorApp.exe --mode guide --text "Where is the s
 ```
 
 The list prints one name per line, once per app. It omits minimized windows,
-Windows Terminal and the shared Store app frame host. It stays local and
-starts no brain or capture. Window titles and full paths are never printed.
+Windows Terminal, the shared Store app frame host and names with nonprinting
+characters that the brain rejects. Listing starts no brain or capture. It
+never prints window titles or full paths.
 The next run resolves the topmost instance again, so bring the window you
 want to the front first if several instances are open.
 
