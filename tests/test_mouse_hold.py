@@ -12,13 +12,28 @@ from freefall.decide.fake import FakeDecider
 from freefall.providers.gemini_computer_use import action_to_lines
 from freefall.safety.gate import SafetyGate
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 M = Mapping(1280, 800, 0, 0, 1440, 900)
 
 
 def test_gemini_mouse_down_up_map_to_hold_release():
-    assert action_to_lines("mouse_down", {"x": 500, "y": 500}, width=1280, height=800) == ["move 640 400", "hold mouse left"]
-    assert action_to_lines("mouse_up", {"x": 500, "y": 500}, width=1280, height=800) == ["move 640 400", "release mouse"]
+    assert action_to_lines("mouse_down", {"x": 500, "y": 500}, width=1280, height=800) == [
+        "move 640 400",
+        "hold mouse left",
+    ]
+    assert action_to_lines("mouse_up", {"x": 500, "y": 500}, width=1280, height=800) == [
+        "move 640 400",
+        "release mouse",
+    ]
     assert action_to_lines("mouse_up", {}, width=1280, height=800) == ["release mouse"]
     for line in ("move 640 400", "hold mouse left", "release mouse"):
         assert isinstance(parse_line(line, width=1280, height=800), Command)
@@ -57,6 +72,27 @@ def test_conflicting_gesture_cannot_lose_a_held_button(gesture):
     asyncio.run(run())
 
 
+def test_stop_after_a_conflict_releases_once_at_the_original_press():
+    async def run():
+        backend = DryRunBackend()
+        executor = Executor(backend, SessionClock())
+        frame = Frame(b"", 100, 100, 0.0)
+        for line in ("move 10 20", "hold mouse middle", "move 40 50"):
+            assert not (await executor.execute(parse_line(line), frame)).error
+        start, _, moved = backend.posted
+        assert (start.x, start.y) != (moved.x, moved.y)
+        await executor.execute(parse_line("click 60 70"), frame)
+        executor.killswitch.trigger("stop")
+        executor.release_all()
+        executor.release_all()
+        assert [(e.kind, e.button, e.x, e.y) for e in backend.posted[3:]] == [
+            ("mouse_drag", "middle", start.x, start.y),
+            ("mouse_up", "middle", start.x, start.y),
+        ]
+
+    asyncio.run(run())
+
+
 def test_held_button_still_drags_until_release_then_clicks_normally():
     held = HeldState()
     plan_events(parse_line("hold mouse middle"), M, held)
@@ -71,7 +107,7 @@ def test_held_button_still_drags_until_release_then_clicks_normally():
 
 def test_mouse_hold_is_risk_checked():
     d = FakeDecider({"risk": 0})
-    asyncio.run(SafetyGate(d).check(parse_line("hold mouse")))
+    asyncio.run(SafetyGate(d, platform="macos").check(parse_line("hold mouse")))
     assert d.calls and d.calls[0]["questions"] == ["risk"]
 
 
