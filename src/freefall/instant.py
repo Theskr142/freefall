@@ -136,11 +136,21 @@ _BROWSER_FAMILY = re.compile(
 )
 
 
-def is_browser(app: str | None) -> bool:
+# The Linux client sends the matched --private name, which can be an
+# executable name or WM_CLASS. Match it whole, never a helper or a path.
+_LINUX_BROWSER_NAMES = frozenset(
+    {"google-chrome", "google-chrome-stable", "chromium-browser", "firefox-esr", "brave-browser", "microsoft-edge"}
+)
+
+
+def is_browser(app: str | None, *, platform: str | None = None) -> bool:
     """True when `app` (a reported or target app name) is a known web browser."""
     if not isinstance(app, str):
         return False
-    name = re.sub(r"\.exe$", "", app.strip().lower()).strip()
+    name = app.strip().lower()
+    if platform == "linux" and name in _LINUX_BROWSER_NAMES:
+        return True
+    name = re.sub(r"\.exe$", "", name).strip()
     return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
@@ -255,7 +265,7 @@ def match(
         # only this copy: the text that gets typed must stay as it was sent.
         m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
         if m and m.lastgroup:
-            if m.lastgroup in BROWSER_ONLY and not is_browser(app):
+            if m.lastgroup in BROWSER_ONLY and not is_browser(app, platform=platform):
                 # Not here, and not as anything else either: "open the find
                 # bar" must not become `open "find bar"`.
                 return None

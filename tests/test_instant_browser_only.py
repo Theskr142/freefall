@@ -74,6 +74,25 @@ def test_browser_shortcuts_run_locally_in_a_browser(app):
     assert instant.match("go back", platform="windows", app=app).keys == ("alt", "left")
 
 
+@pytest.mark.parametrize(
+    "app",
+    [" Google-Chrome ", "google-chrome-stable", "chromium-browser", "firefox-esr", "brave-browser", "microsoft-edge"],
+)
+def test_linux_browser_target_names_use_local_shortcuts(app):
+    assert instant.match("find", platform="linux", app=app).keys == ("control", "f")
+    assert instant.match("go back", platform="linux", app=app).keys == ("alt", "left")
+    for platform in ("macos", "windows"):
+        assert instant.match("find", platform=platform, app=app) is None
+
+
+@pytest.mark.parametrize(
+    "app", ["google-chrome-helper", "google-chrome.exe", "google-chrome Settings", "/tmp/google-chrome", "pid:42"]
+)
+def test_linux_browser_names_must_match_the_whole_target(app):
+    for text in BROWSER_PHRASES:
+        assert instant.match(text, platform="linux", app=app) is None
+
+
 @pytest.mark.parametrize("app", ["Xcode", "Mail", "Visual Studio Code", None])
 def test_undo_stays_global(app):
     assert instant.match("undo", platform="macos", app=app).keys == ("cmd", "z")
@@ -135,8 +154,16 @@ def test_reload_with_a_browser_in_front_runs_locally(monkeypatch):
     assert net.calls == []
 
 
-@pytest.mark.parametrize("target, front, instant_reload", [("Xcode", "Safari", False), ("Google Chrome", None, True)])
-def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, front, instant_reload):
+@pytest.mark.parametrize(
+    "platform, target, front, instant_reload",
+    [
+        (None, "Xcode", "Safari", False),
+        (None, "Google Chrome", None, True),
+        ("linux", "google-chrome", None, True),
+        ("linux", "google-chrome-helper", "Firefox", False),
+    ],
+)
+def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, platform, target, front, instant_reload):
     """With a target app, input goes there: a Safari report in front does
     not make reload instant when the target is Xcode, and a browser target
     needs no report."""
@@ -156,6 +183,7 @@ def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, f
 
     async def run():
         async with client("dry-run") as (ws, s):
+            s.platform = platform
             s.target_app = target
             await send(ws, "client.state", held=[], frontmost_app=front)
             await send(ws, "input.text.append", text="reload")
