@@ -560,34 +560,17 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
-                    self.killswitch.trigger("no fresh frame")
-            elif (
-                s.platform == "windows"
-                and s.mode == "background"
+            if (
+                error == "bad_command: element takes no text"
                 and cmd.verb == "el_type"
-                and error == "bad_command: element takes no text"
+                and s.platform == "windows"
+                and s.mode == "background"
                 and self._recoveries < MAX_RECOVERIES
             ):
-                # Windows plan_act rejected the insert before SetValue. A UIA
-                # error during SetValue is different: the text may be there.
-                self._recoveries += 1
-                self.feedback.append(
-                    "The element took no text. Check the new screen and list for an editable field. "
-                    "Do not repeat the same element command."
-                )
-                deadline = s.clock.now() + 5
-                fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
-                if fresh is None:
+                await self._replan_refused_insert(frame)
+            elif error == "stale_target":
+                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-                else:
-                    # wait_for can return an older same-size table on timeout.
-                    table = await s.elements.wait_for(
-                        fresh.seq, fresh.width, fresh.height, timeout=max(0, deadline - s.clock.now())
-                    )
-                    if table is None or table.frame_seq < fresh.seq:
-                        self.killswitch.trigger("no fresh element list")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
@@ -605,6 +588,26 @@ class SessionBrain(Brain):
                     x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
+
+    async def _replan_refused_insert(self, frame):
+        """Windows plan_act refused this insert before SetValue. Never replay a failed write."""
+        s = self.executor.s
+        self._recoveries += 1
+        self.feedback.append(
+            "The element took no text. Check the new screen and list for an editable field. "
+            "Do not repeat the same element command."
+        )
+        deadline = s.clock.now() + 5
+        fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
+        if fresh is None:
+            self.killswitch.trigger("no fresh frame")
+            return
+        # wait_for can return an older same-size table on timeout.
+        table = await s.elements.wait_for(
+            fresh.seq, fresh.width, fresh.height, timeout=max(0, deadline - s.clock.now())
+        )
+        if table is None or table.frame_seq < fresh.seq:
+            self.killswitch.trigger("no fresh element list")
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
