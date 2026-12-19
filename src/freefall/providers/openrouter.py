@@ -61,13 +61,15 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
+        # Another stream can learn the requirement while this request is in flight.
+        sent_with_reasoning = self.reasoning_required
         try:
             async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
                 yield text
             return
         except ProviderError as exc:
             # An HTTP 400 comes before any text, so nothing was yielded yet.
-            if self.reasoning_required or not reasoning_mandatory(exc):
+            if sent_with_reasoning or not reasoning_mandatory(exc):
                 raise
         self.reasoning_required = True
         async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
