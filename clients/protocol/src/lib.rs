@@ -1,6 +1,13 @@
-//! Client <-> brain wire contract, v1. The source of truth is
-//! `protocol/freefall-protocol.v1.json`; `clients/core/tests/spec.rs` checks this file
-//! against it.
+//! Client <-> brain wire contract, v1, shared by the Rust clients and the
+//! Rust brain. The source of truth is `protocol/freefall-protocol.v1.json`;
+//! `clients/core/tests/spec.rs` checks the client side of this file against
+//! it and `clients/protocol/tests/spec.rs` the brain side ([`brain`]).
+//!
+//! The client payload types below are what the Windows and Linux clients
+//! send (a subset of each schema). [`brain`] holds what the brain receives:
+//! every field of every client-to-brain payload.
+
+pub mod brain;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -186,6 +193,12 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The owner proof of a client whose launcher started the brain: a
+    /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -279,6 +292,11 @@ pub struct AxElement {
     /// `Some(false)` for a disabled element; omitted when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Title and text of the dialog, sheet or alert the element sits in
+    /// (`Delete "Report 12"? This cannot be undone.`), for the brain's
+    /// safety gate; omitted outside a dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -317,6 +335,17 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    /// The brain's speech-to-text spec. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+    /// Speech-to-text runs on this computer. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_local: Option<bool>,
+    /// The brain's answer to the owner proof: HMAC-SHA256(token,
+    /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
+    /// the brain holds no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -381,6 +410,10 @@ pub struct Say {
 pub struct ErrorEvent {
     pub code: String,
     pub message: String,
+    /// Push to talk only: the brain could not transcribe the recording, so a
+    /// client may transcribe its own copy on device (the Mac app does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_fallback: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
