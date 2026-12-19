@@ -563,6 +563,22 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif (
+                s.platform == "windows"
+                and s.mode == "background"
+                and cmd.verb == "el_type"
+                and error == "bad_command: element takes no text"
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                # Windows plan_act rejected the insert before SetValue. A UIA
+                # error during SetValue is different: the text may be there.
+                self._recoveries += 1
+                self.feedback.append(
+                    "The element took no text. Check the new screen and list for an editable field. "
+                    "Do not repeat the same element command."
+                )
+                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                    self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.

@@ -27,6 +27,12 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+In Background mode, if Windows reports that an element takes no text
+before an insert starts, the planner gets another turn on a newer frame.
+It can choose a different field. The client never automatically resends
+the text. An error during the write still stops the task because some
+text may already have reached the app.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out

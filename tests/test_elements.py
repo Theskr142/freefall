@@ -21,7 +21,7 @@ from freefall.server import Hub
 from freefall.server.session import ACTION_TIMES_KEPT
 from freefall.types import Frame
 
-from test_server import frame, send, until
+from test_server import ack, frame, send, until
 from ws_test_server import socket_dir, ws_connection
 from brain_host import as_brain_host
 
@@ -434,6 +434,42 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await until(ws, "task.updated", state="done")
             # The replanned turn saw the stale_target feedback.
             assert "stale_target" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "error", ["bad_command: element takes no text", "uia: act: 0x80131509", "bad_command: the field is read-only"]
+)
+def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
+    as_brain_host(monkeypatch, "windows")
+    planner = FakeProvider(script=['type #1 "hello"\npress enter\n', 'type #2 "hello"\ndone "filled"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(platform="windows", decider="fake") as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD))
+            await send(ws, "input.text.append", text="fill the search field")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'type #1 "hello"'
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=False, error=error)]
+            )
+            await ws.send(frame(18, "red"))
+            await send(ws, "ax.elements", **payload(dict(FIELD, n=2, placeholder="New field"), seq=18, table="t2"))
+            if error != "bad_command: element takes no text":
+                await until(ws, "task.updated", state="stopped")
+                assert len(planner.calls) == 1
+                return
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["line"] == 'type #2 "hello"' and second["element"]["table"] == "t2"
+            feedback = planner.calls[1]["messages"][1].content
+            assert "New field" in feedback and "editable field" in feedback
+            await ack(ws, second)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "filled"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
 
     asyncio.run(run())
 
