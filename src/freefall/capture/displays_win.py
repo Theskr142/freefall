@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import re
 from ctypes import wintypes
+from itertools import count
 
 from .._win32 import ensure_dpi_aware
 from ..types import DisplayGeometry
@@ -46,7 +47,7 @@ user32.EnumDisplayMonitors.restype = wintypes.BOOL
 
 
 def _display_number(device: str, fallback: int) -> int:
-    """'\\\\.\\DISPLAY2' -> 2 (stable per monitor), else the enumeration index."""
+    """'\\\\.\\DISPLAY2' -> 2 (stable per monitor), else the supplied fallback."""
     match = re.search(r"(\d+)$", device or "")
     return int(match.group(1)) if match else fallback
 
@@ -54,6 +55,7 @@ def _display_number(device: str, fallback: int) -> int:
 def list_displays() -> list[DisplayGeometry]:
     ensure_dpi_aware()
     found: list[DisplayGeometry] = []
+    numbered: set[int] = set()
 
     def collect(hmonitor, _hdc, _rect, _lparam):
         info = _MONITORINFOEXW()
@@ -61,9 +63,13 @@ def list_displays() -> list[DisplayGeometry]:
         if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
             return True
         rect = info.rcMonitor
+        number = _display_number(info.szDevice, 0)
+        if number in numbered:
+            number = 0
+        numbered.add(number)
         found.append(
             DisplayGeometry(
-                display_id=_display_number(info.szDevice, len(found) + 1),
+                display_id=number,
                 x=float(rect.left),
                 y=float(rect.top),
                 width_pt=float(rect.right - rect.left),
@@ -78,6 +84,12 @@ def list_displays() -> list[DisplayGeometry]:
     callback = _MONITORENUMPROC(collect)
     if not user32.EnumDisplayMonitors(None, None, callback, 0):
         raise OSError(ctypes.get_last_error(), "EnumDisplayMonitors failed")
+    # A later DISPLAY1 can claim the first monitor's fallback. Keep free
+    # enumeration indices and put collisions beyond the range of all indices.
+    spare = (n for n in count(len(found) + 1) if n not in numbered)
+    for index, display in enumerate(found, 1):
+        if not display.display_id:
+            display.display_id = next(spare) if index in numbered else index
     found.sort(key=lambda d: (not d.is_main, d.x, d.y))
     return found
 
