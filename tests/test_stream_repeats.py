@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from freefall.brain.stream_guard import StreamGuard
+from freefall.brain.stream_guard import MAX_PENDING, StreamGuard
 from freefall.live.base import LiveEvent
 from freefall.providers.base import Delta
 from freefall.providers.fake import FakeProvider, unreliable
@@ -54,6 +54,32 @@ def test_a_restart_with_other_lines_is_not_trusted():
 def test_the_same_offset_with_other_text_is_not_trusted():
     text, g = _through([Delta("click 1 1\n", 0), Delta("click 2 2\n", 0)])
     assert text == "click 1 1\n" and g.diverged
+
+
+@pytest.mark.parametrize("short_first", [True, False])
+def test_matching_fragments_at_a_gap_keep_the_longest_once(short_first):
+    prefix, tail = 'say "', 'café"\n'
+    parts = [Delta(tail[:3], len(prefix)), Delta(tail, len(prefix))]
+    if not short_first:
+        parts.reverse()
+    text, g = _through(parts)
+    assert text == "" and g.missing == 1 and g.diverged is None
+    assert g.feed(Delta(prefix, 0)) == prefix + tail
+    assert g.feed(parts[0]) == ""
+    assert g.text == prefix + tail and g.missing == 0 and g.diverged is None
+
+
+def test_conflicting_pending_fragments_still_stop_the_stream():
+    text, g = _through([Delta("cat", 5), Delta("carpet", 5), Delta('say "', 0)])
+    assert text == "" and g.diverged and g.missing == 0
+
+
+def test_extending_a_pending_fragment_needs_no_extra_slot():
+    text, g = _through([Delta("x", i) for i in range(1, MAX_PENDING + 1)])
+    assert text == "" and g.missing == MAX_PENDING
+    assert g.feed(Delta("xy", MAX_PENDING)) == ""
+    assert g.feed(Delta("a", 0)) == "a" + "x" * MAX_PENDING + "y"
+    assert g.missing == 0 and g.diverged is None
 
 
 def test_a_gap_that_never_fills_holds_back_what_follows():
