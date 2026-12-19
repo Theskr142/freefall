@@ -119,6 +119,34 @@ def test_a_broken_file_means_no_notes_and_is_never_overwritten(store):
     assert store.path.read_text(encoding="utf-8") == "{not json"
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"apps":{"Mail":["first"],"Mail":["second"]}}',
+        rb'{"apps":{"Mail":["first"],"M\u0061il":["second"]}}',
+        b'{"apps":{"Mail":["first"]},"apps":{"Mail":["second"]}}',
+        b'{"version":2,"version":1,"apps":{"Mail":["first"]}}',
+    ],
+)
+def test_duplicate_json_keys_cannot_silently_replace_notes(store, content):
+    store.path.parent.mkdir(parents=True)
+    store.path.write_bytes(content)
+    with pytest.raises(AppNotesError, match="duplicate key"):
+        store.add("Calendar", "New note")
+    with pytest.raises(AppNotesError, match="duplicate key"):
+        store.remove("Mail")
+    assert store.path.read_bytes() == content
+    assert store.for_app("Mail") is None
+    store.clear()
+    assert not store.path.exists()
+
+
+def test_the_same_key_in_different_objects_is_fine(store):
+    store.add("apps", "First")
+    assert store.add("version", "Second") == ("version", ["Second"])
+    assert store.all() == {"apps": ["First"], "version": ["Second"]}
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 def test_the_notes_file_is_owner_only(store):
     store.add("Mail", MAIL_NOTE)

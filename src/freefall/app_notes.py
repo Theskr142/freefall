@@ -115,6 +115,15 @@ def _check_line(line: str) -> str:
     return line
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # By default JSON keeps only the last value for a repeated key. The next
+    # edit would then erase the earlier notes, even when editing another app.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in app notes")
+    return obj
+
+
 class AppNotes:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
@@ -127,7 +136,7 @@ class AppNotes:
     def _read(self) -> dict[str, list[str]]:
         """The stored notes; raises AppNotesError when the file is unreadable."""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
