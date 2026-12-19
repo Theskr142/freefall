@@ -466,6 +466,54 @@ def test_the_install_check_follows_the_trays_start_menu_entry():
     assert CHECK.index("$TrayExe = Join-Path") < CHECK.index("$TrayLink") < CHECK.index("New-ItemProperty")
 
 
+def test_the_install_check_starts_the_tray_and_quits_it():
+    # The install check posts the tray menu's Quit to the tray's own windows,
+    # by the names and id the tray uses.
+    tray = (ROOT / "clients/windows/src/bin/tray.rs").read_text(encoding="utf-8")
+    assert "const ID_QUIT: usize = 4;" in tray and "$TrayIdQuit = 4" in CHECK
+    # It waits for the status line the tray sets once the brain started
+    # (Ready) or failed (No brain, which fails the check), read with a
+    # bounded WM_GETTEXT, and both windows must be the started process's.
+    assert "const ID_STATUS: usize = 5;" in tray and "$TrayIdStatus = 5" in CHECK
+    assert 'set_status(app, "Ready. Esc twice stops a task.")' in tray
+    assert 'set_status(app, "No brain: see the log, fix Settings, then Save.")' in tray
+    assert "GetWindowTextW" not in CHECK
+    assert "SendMessageTimeoutW($Control, 0x000D, [IntPtr]256, $Text, 0x0002, $TimeoutMs, [ref]$Result)" in CHECK
+    assert 'if (-not $Status.StartsWith("Ready"))' in CHECK
+    # Both waits run on one monotonic deadline each, capped sleeps and
+    # reads, and end when the tray exits.
+    assert "[System.Diagnostics.Stopwatch]::StartNew()" in CHECK and "$Watch.Restart()" in CHECK
+    assert "$LeftMs = 30000 - $Watch.ElapsedMilliseconds" in CHECK
+    assert CHECK.count("$LeftMs = 90000 - $Watch.ElapsedMilliseconds") == 2
+    assert "Get-ControlText $StatusControl ([Math]::Min(1000, $LeftMs))" in CHECK
+    assert CHECK.count("Start-Sleep -Milliseconds ([Math]::Min(500, $LeftMs))") == 2
+    assert CHECK.count("if ($Tray.HasExited)") == 2
+    assert "for ($i = 0; $i -lt 180" not in CHECK
+    # Ready must come with the tray's own brain, the install folder's python
+    # as its child, and Quit must end that brain too.
+    assert '$BrainExe = Join-Path $InstallDir "brain\\python\\python.exe"' in CHECK
+    assert 'Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Tray.Id)"' in CHECK
+    assert "if ($Brains.Count -ne 1)" in CHECK
+    assert CHECK.index("$Brain = Get-Process") < CHECK.index("PostMessageW($TrayWindow")
+    assert "if (-not $Brain.WaitForExit(15000))" in CHECK
+    assert CHECK.count("-ne $Tray.Id)") == 2
+    assert "if (-not [FreefallCheck.User32]::PostMessageW(" in CHECK
+    assert 'lpszClassName: w!("FreefallTray")' in tray
+    assert 'w!("Freefall task")' in tray and 'w!("Freefall tray")' in tray
+    for needle in (
+        'FindWindowW("FreefallTray", "Freefall task")',
+        'FindWindowExW([IntPtr](-3), [IntPtr]::Zero, "FreefallTray", "Freefall tray")',
+        "PostMessageW($TrayWindow, 0x0111, [IntPtr]$TrayIdQuit, [IntPtr]::Zero))",
+        "if (-not $Tray.WaitForExit(30000))",
+        "still running from $InstallDir after the tray closed",
+    ):
+        assert needle in CHECK, needle
+    # The tray starts from its Start menu entry's target, before the
+    # uninstall, which cannot remove files that are still running.
+    assert CHECK.index("$TrayLink = ") < CHECK.index("Start-Process -FilePath $TrayLink.TargetPath")
+    assert CHECK.index("Start-Process -FilePath $TrayLink.TargetPath") < CHECK.index('Write-Host "uninstall"')
+
+
 def test_ci_and_release_install_check_and_remove_the_msi():
     for name, text in WORKFLOWS.items():
         job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)

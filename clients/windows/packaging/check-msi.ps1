@@ -9,6 +9,10 @@
     its version and the uninstall command);
   - the Start menu entry "Freefall" points at freefall.cmd in the install folder,
     and "Freefall (tray)" at bin\freefall-tray.exe, which is there;
+  - the tray started from that entry opens its task window, starts its own
+    brain from the install folder (the status line says Ready, and the
+    brain's python is the tray's child), and its Quit closes the tray and
+    that brain (nothing from the install folder keeps running);
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
   - the exact installed client and bundled brain complete a loopback --fake
@@ -141,6 +145,107 @@ try {
   $TrayLink = (New-Object -ComObject WScript.Shell).CreateShortcut($TrayShortcut)
   if ($TrayLink.TargetPath -ne $TrayExe) { throw "the tray's Start menu entry points at '$($TrayLink.TargetPath)', expected '$TrayExe'" }
   Write-Host "Start menu: Freefall (tray) -> $($TrayLink.TargetPath)"
+
+  # Started from that entry's target, the installed tray opens its task
+  # window and starts its brain; the tray menu's Quit (WM_COMMAND with
+  # ID_QUIT to its message-only window) closes it and that brain, so nothing
+  # from the install folder is left running for the uninstall. Both windows
+  # must belong to the process started here.
+  Add-Type -Namespace FreefallCheck -Name User32 -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+[DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wp, System.Text.StringBuilder lp, uint flags, uint timeout, out IntPtr result);
+'@
+  function Get-WindowPid([IntPtr] $Window) {
+    $WindowPid = [uint32]0
+    [void][FreefallCheck.User32]::GetWindowThreadProcessId($Window, [ref]$WindowPid)
+    $WindowPid
+  }
+  # WM_GETTEXT with a time limit (SMTO_ABORTIFHUNG): a hung tray fails the
+  # check instead of blocking it.
+  function Get-ControlText([IntPtr] $Control, [uint32] $TimeoutMs) {
+    $Text = New-Object System.Text.StringBuilder 256
+    $Result = [IntPtr]::Zero
+    $Sent = [FreefallCheck.User32]::SendMessageTimeoutW($Control, 0x000D, [IntPtr]256, $Text, 0x0002, $TimeoutMs, [ref]$Result)
+    if ($Sent -eq [IntPtr]::Zero) { return $null }
+    $Text.ToString()
+  }
+  $TrayIdQuit = 4
+  $TrayIdStatus = 5
+  $BrainExe = Join-Path $InstallDir "brain\python\python.exe"
+  $Tray = Start-Process -FilePath $TrayLink.TargetPath -WorkingDirectory $InstallDir -PassThru
+  $TrayClosed = $false
+  try {
+    # Each wait has one deadline on a monotonic clock: every sleep and read
+    # gets at most what is left of it, and a tray that exits ends the wait.
+    $Watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $TaskWindow = [IntPtr]::Zero
+    while ($TaskWindow -eq [IntPtr]::Zero) {
+      if ($Tray.HasExited) { throw "the installed tray exited (code $($Tray.ExitCode)) before opening its task window" }
+      $LeftMs = 30000 - $Watch.ElapsedMilliseconds
+      if ($LeftMs -le 0) { break }
+      Start-Sleep -Milliseconds ([Math]::Min(500, $LeftMs))
+      $TaskWindow = [FreefallCheck.User32]::FindWindowW("FreefallTray", "Freefall task")
+    }
+    if ($TaskWindow -eq [IntPtr]::Zero) { throw "the installed tray opened no task window in 30 s" }
+    if ((Get-WindowPid $TaskWindow) -ne $Tray.Id) { throw "the Freefall task window is not the started tray's (pid $(Get-WindowPid $TaskWindow), expected $($Tray.Id))" }
+    # Quit once the brain has started: the tray stops a brain it holds, and
+    # one still starting is not held yet. No brain is a failure here.
+    $StatusControl = [FreefallCheck.User32]::GetDlgItem($TaskWindow, $TrayIdStatus)
+    if ($StatusControl -eq [IntPtr]::Zero) { throw "the tray's task window has no status line" }
+    $Status = ""
+    $Watch.Restart()
+    while (-not ($Status.StartsWith("Ready") -or $Status.StartsWith("No brain"))) {
+      if ($Tray.HasExited) { throw "the installed tray exited (code $($Tray.ExitCode)) before its brain started" }
+      $LeftMs = 90000 - $Watch.ElapsedMilliseconds
+      if ($LeftMs -le 0) { break }
+      Start-Sleep -Milliseconds ([Math]::Min(500, $LeftMs))
+      $LeftMs = 90000 - $Watch.ElapsedMilliseconds
+      if ($LeftMs -le 0) { break }
+      $Read = Get-ControlText $StatusControl ([Math]::Min(1000, $LeftMs))
+      if ($null -ne $Read) { $Status = $Read }
+    }
+    if (-not $Status.StartsWith("Ready")) { throw "the installed tray's brain did not start in 90 s (status: '$Status')" }
+    Write-Host "tray status: $Status"
+    # Ready also follows a brain that was already listening, which the tray
+    # only uses. This one must be the tray's own: the install folder's
+    # python, started by the tray.
+    $Children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Tray.Id)")
+    $Brains = @($Children | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $BrainExe, [StringComparison]::OrdinalIgnoreCase) })
+    if ($Brains.Count -ne 1) {
+      $Seen = ($Children | ForEach-Object { "$($_.Name) ($($_.ProcessId)) $($_.ExecutablePath)" }) -join ", "
+      throw "Ready, but the tray did not start one brain from ${BrainExe} (its children: '$Seen')"
+    }
+    $Brain = Get-Process -Id $Brains[0].ProcessId
+    Write-Host "tray brain: $BrainExe ($($Brain.Id))"
+    $TrayWindow = [FreefallCheck.User32]::FindWindowExW([IntPtr](-3), [IntPtr]::Zero, "FreefallTray", "Freefall tray")
+    if ($TrayWindow -eq [IntPtr]::Zero) { throw "the installed tray has no tray window" }
+    if ((Get-WindowPid $TrayWindow) -ne $Tray.Id) { throw "the Freefall tray window is not the started tray's (pid $(Get-WindowPid $TrayWindow), expected $($Tray.Id))" }
+    if (-not [FreefallCheck.User32]::PostMessageW($TrayWindow, 0x0111, [IntPtr]$TrayIdQuit, [IntPtr]::Zero)) { throw "Quit could not be posted to the installed tray" }
+    if (-not $Tray.WaitForExit(30000)) { throw "Quit did not close the installed tray in 30 s" }
+    if (-not $Brain.WaitForExit(15000)) { throw "Quit closed the tray, but its brain ($($Brain.Id)) still runs after 15 s" }
+    $TrayClosed = $true
+    Write-Host "tray: started from its Start menu entry, opened its task window, started its own brain, closed it and the brain on Quit"
+  } finally {
+    # Whatever happened, nothing from the install folder may stay running:
+    # the uninstall cannot remove files in use. A leftover after a clean
+    # Quit is a failure; after an earlier failure it is only stopped.
+    $InstallPrefix = $InstallDir.TrimEnd("\") + "\"
+    for ($i = 0; $i -lt 20; $i++) {
+      $Left = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($InstallPrefix, [StringComparison]::OrdinalIgnoreCase) })
+      if (-not $Left) { break }
+      Start-Sleep -Milliseconds 500
+    }
+    if ($Left) {
+      $Names = ($Left | ForEach-Object { "$($_.Name) ($($_.Id))" }) -join ", "
+      $Left | Stop-Process -Force -ErrorAction SilentlyContinue
+      if ($TrayClosed) { throw "still running from $InstallDir after the tray closed: $Names" }
+      Write-Host "stopped what was left running from ${InstallDir}: $Names"
+    }
+  }
 
   # The install never turns "Start when I sign in" on. Then the entry is
   # written as the tray's menu item writes it, for the uninstall to take away.
