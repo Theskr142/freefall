@@ -5,6 +5,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from types import SimpleNamespace
 
 import msgpack
 import pytest
@@ -238,6 +239,74 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     obs = [d for k, d in fake.seen if k == "obs"]
     assert all(len(o["state"]) == 5 for o in obs)
     assert [o["frame_id"] for o in obs] == sorted({o["frame_id"] for o in obs})
+
+
+@pytest.mark.parametrize("reply_tick", [0, 1, 3])
+def test_first_action_row_reaches_the_next_observation(monkeypatch, reply_tick):
+    # Reply in the tick already sent, just before the next observation, or
+    # after a gap. Only the first row carries the wheel pulse.
+    tick = 0
+    monkeypatch.setattr("freefall.point.dexter.time", SimpleNamespace(perf_counter=lambda: tick / 32))
+    _, cfg = decode(pack("server_config", **(SERVER_CONFIG | {"control_hz": 32})))
+    first, second = [0.2, 0.3, 0, 0, 1], [0.6, 0.7, 0, 0, 0]
+    observations, lines = [], []
+    replies = asyncio.Queue()
+    received = asyncio.Event()
+
+    async def send(data):
+        nonlocal tick
+        obs = msgpack.unpackb(data, raw=False)
+        if obs["type"] != "obs":
+            return
+        fid = obs["frame_id"]
+        observations.append((fid, obs["state"]))
+        if obs["request"]:
+            received.clear()
+            if fid == 0:
+                tick = reply_tick
+            replies.put_nowait(
+                pack(
+                    "actions",
+                    session_id="s1",
+                    read_frame_id=fid,
+                    first_frame_id=fid + 2,
+                    inference_ms=1.0,
+                    rows=[first, second] if fid == 0 else [second],
+                    step_status=None if fid == 0 else "complete",
+                )
+            )
+            await received.wait()
+        tick = max(tick, fid + 1)
+
+    async def recv():
+        reply = await replies.get()
+        received.set()
+        return reply
+
+    async def dispatch(line):
+        lines.append(line)
+        return True
+
+    async def play():
+        p = DexterPointer("ws://127.0.0.1:8770/ws", max_seconds=1)
+        p._stop_after_press = False
+        frames = ring_with(masked_jpeg())
+        frame = frames.newest()
+        lane = Lane(Rect(0, 0, 100, 100), cursor=(50, 50))
+        result = PointResult("timeout")
+        ws = SimpleNamespace(send=send, recv=recv)
+        async with asyncio.timeout(5):
+            await p._play(
+                ws, "s1", cfg, "Scroll", frames, frame, p._source(frame), lane, dispatch, lambda: False, result
+            )
+        return result
+
+    result = asyncio.run(play())
+    assert result.status == "done"
+    assert lines == ["scroll 60 70 0 -40"]
+    start = max(1, reply_tick)
+    assert observations[1:3] == [(start, first), (start + 1, second)]
+    assert sum(state[4] for _, state in observations) == 1
 
 
 def test_pointer_times_out_without_the_last_command_ack(monkeypatch):
