@@ -146,14 +146,20 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
 
 /// Local suggestions for `--private`. Keep the spelling of the topmost
 /// instance and use the same ASCII case folding as `exe_matches`.
-pub fn private_app_names(windows: &[(isize, WindowInfo)], image: &dyn Fn(u32) -> Option<String>) -> Vec<String> {
+pub fn private_app_names(
+    windows: &[RawWindow],
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut names = std::collections::BTreeMap::new();
-    for (_, window) in windows {
-        if !window.on_screen || !seen.insert(window.owner.pid) {
+    for window in windows.iter().filter(|w| w.on_screen()) {
+        let (pid, _) = owner(window);
+        // As in window_infos, omit processes that cannot supply a binding.
+        if !seen.insert(pid) || start_time(pid).is_none() {
             continue;
         }
-        let Some(path) = image(window.owner.pid) else {
+        let Some(path) = image(pid) else {
             continue;
         };
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
@@ -312,10 +318,14 @@ mod tests {
             "not ApplicationFrameHost.exe: never re-attributed"
         );
         let list = window_infos(&[frame.clone()], &|pid| Some(pid as u64));
-        let names = private_app_names(&list, &|pid| match pid {
-            42 => Some(r"C:\Apps\CalculatorApp.exe".into()),
-            _ => Some(FRAME_HOST_IMAGE.into()),
-        });
+        let names = private_app_names(
+            std::slice::from_ref(&frame),
+            &|pid| Some(pid as u64),
+            &|pid| match pid {
+                42 => Some(r"C:\Apps\CalculatorApp.exe".into()),
+                _ => Some(FRAME_HOST_IMAGE.into()),
+            },
+        );
         assert_eq!(names, ["CalculatorApp.exe"]);
         assert_eq!(
             (list[0].0, list[0].1.owner.pid),
@@ -405,26 +415,45 @@ mod tests {
     }
 
     #[test]
+    fn listing_checks_each_on_screen_process_once() {
+        let mut minimized = raw(1, 1, [0, 0, 10, 10]);
+        minimized.iconic = true;
+        let mut windows = vec![minimized];
+        windows.extend((2..102).map(|i| raw(i, 2, [0, 0, 10, 10])));
+        windows.push(raw(102, 3, [0, 0, 10, 10]));
+        let checks = std::cell::RefCell::new(Vec::new());
+        let start = |pid| {
+            checks.borrow_mut().push(pid);
+            (pid != 3).then_some(1)
+        };
+        let image = |pid| {
+            assert_eq!(pid, 2);
+            Some("Editor.exe".to_string())
+        };
+        let names = private_app_names(&windows, &start, &image);
+        assert_eq!(names, ["Editor.exe"]);
+        assert_eq!(checks.into_inner(), [2, 3]);
+    }
+
+    #[test]
     fn private_app_names_are_unique_visible_targets_without_paths() {
         let mut hidden = raw(1, 1, [0, 0, 10, 10]);
         hidden.iconic = true;
-        let list = window_infos(
-            &[
-                hidden,
-                raw(2, 2, [0, 0, 10, 10]),
-                raw(3, 2, [0, 0, 10, 10]),
-                raw(4, 3, [0, 0, 10, 10]),
-                raw(5, 4, [0, 0, 10, 10]),
-            ],
-            &|_| Some(1),
-        );
+        let windows = [
+            hidden,
+            raw(2, 2, [0, 0, 10, 10]),
+            raw(3, 2, [0, 0, 10, 10]),
+            raw(4, 3, [0, 0, 10, 10]),
+            raw(5, 4, [0, 0, 10, 10]),
+        ];
         let image = |pid| match pid {
             2 => Some(r"C:\Apps\笔记.exe".into()),
             3 => Some(r"D:\Apps\My Editor.EXE".into()),
             4 => Some("C:/Tools/my editor.exe".into()),
             _ => panic!("queried a minimized window"),
         };
-        let names = private_app_names(&list, &image);
+        let names = private_app_names(&windows, &|_| Some(1), &image);
+        let list = window_infos(&windows, &|_| Some(1));
         assert_eq!(names, ["My Editor.EXE", "笔记.exe"]);
         for name in names {
             assert!(find_target(&list, &name, &image).is_ok());
@@ -445,8 +474,8 @@ mod tests {
         let raw_windows: Vec<_> = (0..images.len())
             .map(|i| raw(i as isize, i as u32, [0, 0, 10, 10]))
             .collect();
-        let windows = window_infos(&raw_windows, &|_| Some(1));
-        assert!(private_app_names(&windows, &|pid| images[pid as usize].map(String::from)).is_empty());
+        let image = |pid: u32| images[pid as usize].map(String::from);
+        assert!(private_app_names(&raw_windows, &|_| Some(1), &image).is_empty());
     }
 
     #[test]

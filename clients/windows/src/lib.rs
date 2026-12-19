@@ -95,7 +95,11 @@ fn list_apps() -> Result<(), String> {
     use std::io::Write;
 
     win::init()?;
-    let names = winlist::private_app_names(&win::probe::windows(), &win::probe::image_path);
+    let names = winlist::private_app_names(
+        &win::probe::raw_windows(),
+        &win::probe::start_time,
+        &win::probe::image_path,
+    );
     if names.is_empty() {
         eprintln!("No apps found for --private. Open or restore an app window and try again.");
     }
