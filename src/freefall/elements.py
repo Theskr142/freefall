@@ -32,6 +32,10 @@ PROMPT_VALUE_CHARS = 60
 # element without a name of its own; dialog: the title and text of the dialog,
 # sheet or alert around it. The safety gate reads all three.
 TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog")
+# layer: the open menu, popover, sheet or dialog an element sits in. The
+# client lists those elements first; the prompt marks them, so the model
+# targets what is on top instead of a control behind it with the same name.
+LAYERS = ("menu", "popover", "sheet", "dialog")
 ACTIONABLE = {
     "AXButton",
     "AXCheckBox",
@@ -119,6 +123,8 @@ class ElementTable:
                 line += " = " + quote(value[:PROMPT_VALUE_CHARS])
             if el.get("enabled") is False:
                 line += " (disabled)"
+            if el.get("layer"):
+                line += f" (in open {el['layer']})"
             out.append(f"{line} @{cx},{cy}")
         return out
 
@@ -153,13 +159,15 @@ def parse_table(data: dict) -> ElementTable:
         raise ValueError("invalid or oversized element list")
     w, h = frame
     out: dict[int, dict] = {}
+    seen: set[int] = set()
     for e in els:
         if not isinstance(e, dict):
             raise ValueError("invalid element")
         n, role = _int(e.get("n")), _clean_text(e.get("role"))
         box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or n < 1 or role is None or None in box or n in out:
+        if n is None or n < 1 or role is None or None in box or n in seen:
             raise ValueError("invalid element")
+        seen.add(n)
         x, y, ew, eh = box
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
             continue  # not on the frame: the model cannot see it, so it does not get it
@@ -170,6 +178,8 @@ def parse_table(data: dict) -> ElementTable:
                 el[k] = v
         if e.get("enabled") is False:
             el["enabled"] = False
+        if e.get("layer") in LAYERS:
+            el["layer"] = e["layer"]
         out[n] = el
         if len(out) >= MAX_ELEMENTS:
             break
@@ -238,7 +248,8 @@ class ElementStore:
                 break
             self._changed.clear()
             try:
-                await asyncio.wait_for(self._changed.wait(), left)
+                async with asyncio.timeout(left):  # not wait_for: see tests/test_no_wait_for.py
+                    await self._changed.wait()
             except TimeoutError:
                 break
         return self.for_frame(width, height)
