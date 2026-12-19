@@ -131,6 +131,38 @@ def test_each_missing_piece_fails(change, needle):
     assert any(needle in p for p in found), found
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[~];[INSTALLFOLDER]bin-old",
+        r"[~];[INSTALLFOLDER]bin\tools",
+        "prefix[INSTALLFOLDER]bin;[~]",
+        "[~];[installfolder]bin",  # MSI property names are case-sensitive.
+    ],
+)
+def test_path_requires_the_bin_directory_as_a_whole_entry(value):
+    t = good()
+    t["Environment"][0]["Value"] = value
+    t["Environment"].append({"Name": "=-*OTHER", "Value": "[INSTALLFOLDER]bin"})
+    assert any("PATH" in problem for problem in check_msi.problems(t))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[INSTALLFOLDER]bin;[~]",
+        "[~];[INSTALLFOLDER]BIN",
+        "[~];[INSTALLFOLDER]bin\\",
+        '[~];"[INSTALLFOLDER]bin"',
+        "[~];[INSTALLFOLDER]bin-old;[INSTALLFOLDER]bin",
+    ],
+)
+def test_path_accepts_the_bin_directory_among_other_entries(value):
+    t = good()
+    t["Environment"][0]["Value"] = value
+    assert check_msi.problems(t) == []
+
+
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():
     t = good()
     t["Shortcut"][0]["Target"] = "[#fLaunch]"

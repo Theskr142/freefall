@@ -189,6 +189,18 @@ def install_paths(tables: dict[str, Table]) -> dict[str, str]:
     return found
 
 
+def _bin_on_path(value: str) -> bool:
+    # Match a whole PATH entry, not bin-old or bin\tools. The MSI property
+    # name is case-sensitive even though the Windows directory name is not.
+    root = "[INSTALLFOLDER]"
+    for entry in value.split(";"):
+        if entry.startswith('"') and entry.endswith('"'):
+            entry = entry[1:-1]
+        if entry.startswith(root) and entry[len(root) :].rstrip("\\/").lower() == "bin":
+            return True
+    return False
+
+
 def problems(tables: dict[str, Table]) -> list[str]:
     out = []
     paths = install_paths(tables)
@@ -213,7 +225,7 @@ def problems(tables: dict[str, Table]) -> list[str]:
             out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
 
     if not any(
-        re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
+        re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and _bin_on_path(e.get("Value", ""))
         for e in tables.get("Environment", [])
     ):
         out.append("Environment table: bin\\ is not added to PATH")
