@@ -141,6 +141,25 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     out
 }
 
+// At 3840x2160 or 2160x3840 the default cap gives exact 2x2 boxes. Add all four
+// samples before dividing so the box filter rounds only once.
+fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
+    let mut data = vec![0u8; width as usize * height as usize * 4];
+    let stride = src.width as usize * 4;
+    for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
+        let start = 2 * y * stride;
+        let (top, bottom) = src.data[start..start + 2 * stride].split_at(stride);
+        let boxes = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for ((a, b), pixel) in boxes.zip(row.chunks_exact_mut(4)) {
+            for c in 0..4 {
+                let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
+                pixel[c] = (sum / 4) as u8;
+            }
+        }
+    }
+    Bgra { width, height, data }
+}
+
 /// Scale down to at most `max_width` wide (box filter), keeping the aspect.
 pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     if src.width <= max_width {
@@ -152,6 +171,9 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
 }
 
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
+    if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
+        return half_size(&src, w, h);
+    }
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
         let y0 = y as u64 * src.height as u64 / h as u64;
@@ -588,6 +610,49 @@ mod tests {
         assert_eq!((d.width, d.height), (2, 1));
         assert_eq!(d.data[0], 50, "four pixels averaged");
         assert_eq!(downscale(b.clone(), 1920), b, "small frames untouched");
+    }
+
+    #[test]
+    fn half_size_averages_all_four_channels_once_per_box() {
+        let mut src = Bgra::black(4, 4);
+        for (i, pixel) in src.data.chunks_exact_mut(4).enumerate() {
+            let v = i as u8;
+            pixel.copy_from_slice(&[v, 255 - v, 255, v * 13]);
+        }
+        // First blue box sums to 1 + 11. Averaging each row first would give 2.
+        src.data[5 * 4] = 7;
+        let small = downscale(src, 2);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!(
+            small.data,
+            [3, 252, 255, 32, 4, 250, 255, 58, 10, 244, 255, 136, 12, 242, 255, 162]
+        );
+    }
+
+    #[test]
+    fn almost_half_size_includes_the_last_row_and_column() {
+        for (w, h, expected) in [(3, 4, 63), (4, 5, 42), (5, 5, 28)] {
+            let mut src = Bgra::black(w, h);
+            let last = src.data.len() - 4;
+            src.data[last] = 255;
+            let small = downscale(src, 2);
+            assert_eq!((small.width, small.height), (2, 2));
+            assert_eq!(small.data[12], expected);
+        }
+    }
+
+    #[test]
+    fn fit_averages_exact_portrait_boxes_but_keeps_an_odd_edge() {
+        // Height sets the cap. The odd-width case has a three-pixel
+        // last column, even though the height halves exactly.
+        for (width, expected) in [(4, [63, 32, 1, 255]), (5, [42, 21, 0, 255])] {
+            let mut src = Bgra::black(width, 6);
+            let last = src.data.len() - 4;
+            src.data[last..].copy_from_slice(&[255, 128, 4, 255]);
+            let out = fit(src, 3);
+            assert_eq!((out.width, out.height), (2, 3));
+            assert_eq!(&out.data[20..], &expected);
+        }
     }
 
     #[test]
