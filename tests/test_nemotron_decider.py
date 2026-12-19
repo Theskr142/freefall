@@ -140,6 +140,16 @@ def test_bad_output_raises_malformed_decision(reply):
         asyncio.run(NemotronDecider().decide([QUESTIONS[2]], text="hi"))
 
 
+@pytest.mark.parametrize(("status", "body"), [(307, {"detail": "moved"}), (308, GOOD)])
+def test_redirect_reports_http_status_even_if_the_body_contains_answers(status, body):
+    seen = []
+    reply = httpx.Response(status, headers={"Location": "/v1/systemone/"}, json=body)
+    with server(reply, seen), pytest.raises(MalformedDecision) as err:
+        asyncio.run(NemotronDecider().decide(QUESTIONS, text="hi"))
+    assert str(err.value) == f"Nemotron server answered HTTP {status}"
+    assert len(seen) == 1
+
+
 @pytest.mark.parametrize("reply", MALFORMED.values(), ids=MALFORMED.keys())
 def test_gate_asks_on_bad_output(reply):
     # A neutral click the offline check alone would allow: a malformed reply
