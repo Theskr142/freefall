@@ -91,7 +91,9 @@ def denormalize_coord(value: int | float, size: int) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"invalid coordinate: {value!r}")
     clamped = max(0.0, min(float(GRID_SIZE - 1), float(value)))
-    px = int((clamped / float(GRID_SIZE)) * size)
+    # Rounding either the division or the product can cross a pixel boundary.
+    numerator, denominator = clamped.as_integer_ratio()
+    px = numerator * size // (denominator * GRID_SIZE)
     return max(0, min(size - 1, px))
 
 
