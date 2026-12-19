@@ -32,6 +32,8 @@ use crate::winlist;
 /// skips it and `release_all` lets go of it.
 #[derive(Default)]
 pub struct WinInput {
+    /// Whether a successful Drive post may still bring a window forward (#939).
+    focus: keys::FocusInput,
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
@@ -256,19 +258,21 @@ impl WinInput {
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
-        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
-        let driven = keys::drive(
-            events,
-            screen,
-            &layout_fn(layout),
-            &mut self.held,
-            &mut send,
-            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-            &mut |ms, held| {
-                std::thread::sleep(Duration::from_millis(ms));
-                watch.check(held)
-            },
-        );
+        let watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let driven = self.focus.post(events, watch, |watch| {
+            keys::drive(
+                events,
+                screen,
+                &layout_fn(layout),
+                &mut self.held,
+                &mut send,
+                &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+                &mut |ms, held| {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    watch.check(held)
+                },
+            )
+        });
         self.held_layout.after_batch(&self.held, layout);
         driven?;
         Ok("hid-events")
