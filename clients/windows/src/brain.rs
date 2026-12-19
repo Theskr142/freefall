@@ -171,13 +171,22 @@ fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+        loop {
+            // read_until keeps bytes read before an error. Report that last
+            // diagnostic just as at EOF, then stop reading the failed pipe.
+            let result = reader.read_until(b'\n', &mut buf);
+            if buf.is_empty() {
+                break;
+            }
             let line = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
             let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
             lines.push(line);
             if lines.len() > KEEP_LINES {
                 lines.remove(0);
+            }
+            if result.is_err() {
+                break;
             }
         }
     })
@@ -265,6 +274,48 @@ pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in a
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    struct FailingPipe(&'static [u8]);
+
+    impl Read for FailingPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::Error::other("pipe read failed"));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    fn captured(stream: impl Read + Send + 'static) -> Vec<String> {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        read_lines(stream, output.clone()).join().unwrap();
+        Arc::try_unwrap(output).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_read_error_keeps_the_last_partial_brain_diagnostic() {
+        let bytes = b"starting\r\nmodel failed to load";
+        assert_eq!(captured(FailingPipe(bytes)), ["starting", "model failed to load"]);
+    }
+
+    #[test]
+    fn eof_and_a_read_error_between_lines_do_not_add_empty_lines() {
+        assert_eq!(
+            captured(&b"starting\r\nmodel failed to load"[..]),
+            ["starting", "model failed to load"]
+        );
+        assert_eq!(captured(FailingPipe(b"starting\r\n")), ["starting"]);
+        assert!(captured(FailingPipe(b"")).is_empty());
+    }
+
+    #[test]
+    fn a_partial_line_still_obeys_the_output_limit_and_decoding() {
+        let mut bytes = b"older\n".repeat(KEEP_LINES);
+        bytes.extend_from_slice(b"last\xff");
+        let lines = captured(std::io::Cursor::new(bytes).chain(FailingPipe(b"")));
+        assert_eq!(lines.len(), KEEP_LINES);
+        assert_eq!(lines.last().unwrap(), "last\u{fffd}");
+    }
 
     fn free_addr() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
