@@ -69,9 +69,12 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
 
 
 def create(model: str, config, **kw) -> QwenOmniBackend:
-    return QwenOmniBackend(
+    backend = QwenOmniBackend(
         model or "qwen3.8-omni-flash-realtime",
         api_key=config.api_key("dashscope"),
         base_url=config.base_url("dashscope") or DEFAULT_BASE_URL,
         **kw,
     )
+    # live.state reports this name. The inherited "qwen-realtime" is not a Live provider spec.
+    backend.name = f"qwen:{backend.model}"
+    return backend
