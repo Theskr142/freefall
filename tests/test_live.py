@@ -540,28 +540,6 @@ def test_live_agent_end_to_end_with_fake_backend():
     assert seen and any(t.get("vad") == "end" for t in trace)
 
 
-def test_live_prompt_path_survives_json_and_command_escapes():
-    async def run():
-        s, _ = local_session()
-        await s.live_start()
-        try:
-            # Read the example as the backend sees it, after Python string escaping.
-            prompt = s.live.backend.system
-            (example,) = [line for line in prompt.splitlines() if line.lstrip().startswith("{") and "C:" in line]
-            args = json.loads(example)
-            (line,) = args["lines"]
-            s.live_act = AsyncMock(return_value=[f"{line} (ok)"])
-            assert (await s.live.tool_act(**args))["ok"]
-            s.live_act.assert_awaited_once_with([line])
-            cmd = parse_line(line)
-            assert isinstance(cmd, Command) and cmd.verb == "type"
-            assert cmd.args["text"] == r"C:\new\test.txt"
-        finally:
-            await s.live_stop()
-
-    asyncio.run(run())
-
-
 def test_act_rejects_raw_coordinates_and_unknown_refs():
     async def run():
         s, _ = local_session()
@@ -859,6 +837,28 @@ def test_act_failed_fails_closed_when_no_outcome_group_reads():
 
 def test_a_repeat_guard_skip_counts_as_not_run():
     assert act_failed("click 10 10 (skipped: the same action already ran in the last two turns)")
+
+
+def test_live_prompt_path_survives_json_and_command_escapes():
+    async def run():
+        s, _ = local_session()
+        try:
+            await s.live_start()
+            # Read the example as the backend sees it, after Python string escaping.
+            prompt = s.live.backend.system
+            (example,) = [line for line in prompt.splitlines() if line.lstrip().startswith("{") and "C:" in line]
+            args = json.loads(example)
+            (line,) = args["lines"]
+            s.live_act = AsyncMock(return_value=[f"{line} (ok)"])
+            assert (await s.live.tool_act(**args))["ok"]
+            s.live_act.assert_awaited_once_with([line])
+            cmd = parse_line(line)
+            assert isinstance(cmd, Command) and cmd.verb == "type"
+            assert cmd.args["text"] == r"C:\new\test.txt"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
