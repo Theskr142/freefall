@@ -52,6 +52,34 @@ def test_replay_ignores_directories_with_jsonl_suffix(tmp_path, capsys):
     assert "no runs" in capsys.readouterr().out
 
 
+def test_replay_marks_the_skipped_repeat_instead_of_a_third_dispatch(tmp_path, capsys):
+    """#2404: three planner lines, but the client only received two."""
+    row = dict(
+        type="timing",
+        command='type "hello"',
+        index=1,
+        frame_t=0.0,
+        request_t=0.1,
+        headers_t=0.2,
+        line_start_t=0.3,
+        line_done_t=0.4,
+        dispatched_t=0.5,
+    )
+    events = [
+        dict(row, turn=1),  # older record without extra
+        dict(row, turn=2, extra={"verdict": "allow"}),
+        dict(row, turn=3, extra={"verdict": "deny", "repeat_skipped": True}),
+    ]
+    path = tmp_path / "run.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    assert main(["replay", str(path)]) == 0
+    first, second, skipped = [line for line in capsys.readouterr().out.splitlines() if 'type "hello"' in line]
+    for line in (first, second):
+        assert "skipped" not in line and line.split()[-4:] == ["100", "-", "-", "500"]
+    assert '[skipped repeat] type "hello"' in skipped
+    assert skipped.split()[-8:] == ["100", "100", "100", "100", "-", "-", "-", "-"]
+
+
 @pytest.mark.parametrize(
     "encoding, expected",
     [
