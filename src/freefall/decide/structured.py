@@ -77,6 +77,9 @@ def answers(questions, rows, backend, start):
         probs = row.get("probabilities")
         if probs is not None:
             if isinstance(probs, list):
+                # A map would silently keep only the last probability for a repeated option.
+                if q.kind == "choice" and len(probs) != len(q.options):
+                    raise ValueError("Invalid choice probabilities")
                 try:
                     probs = {str(p["value"]): p["probability"] for p in probs}
                 except (KeyError, TypeError):
