@@ -28,8 +28,10 @@ them before sharing that list.
 Esc twice stops everything.
 
 In Background mode, if Windows reports that an element takes no text
-before an insert starts, the planner gets another turn on a newer frame.
-It can choose a different field. The client never automatically resends
+before an insert starts, Freefall waits up to five seconds for a newer
+frame and an updated or reconfirmed element list. If either is missing,
+the task stops. Otherwise the planner can choose a different field on
+its next turn. The client never automatically resends
 the text. An error during the write still stops the task because some
 text may already have reached the app.
 

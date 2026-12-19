@@ -474,6 +474,45 @@ def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_windows_refused_insert_needs_a_current_table(monkeypatch, confirmed):
+    as_brain_host(monkeypatch, "windows")
+    planner = FakeProvider(script=['type #1 "hello"\n', 'done "checked"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(platform="windows", decider="fake") as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD))
+            await send(ws, "input.text.append", text="fill the search field")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["element"]["table"] == "t1"
+            await ws.send(frame(18, "red"))
+            if confirmed:
+                await send(ws, "ax.elements", table="t1", frame_seq=18, frame=[W, H], unchanged=True)
+            else:
+                # Expire the wait immediately. The store still returns t1 for frame 17.
+                wait = s.elements.wait_for
+
+                async def expired(seq, width, height, timeout=0.3):
+                    return await wait(seq, width, height, timeout=0)
+
+                monkeypatch.setattr(s.elements, "wait_for", expired)
+            error = "bad_command: element takes no text"
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=False, error=error)]
+            )
+            if confirmed:
+                last = (await until(ws, "computer.commands"))["cmds"][0]
+                assert last["line"] == 'done "checked"' and last["seq"] == 18
+                await ack(ws, last)
+                await until(ws, "task.updated", state="done")
+            else:
+                await until(ws, "task.updated", state="stopped")
+                assert len(planner.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_local_executor_refuses_element_commands():
     from freefall.act.executor import Executor
     from freefall.act.quartz import DryRunBackend

@@ -577,8 +577,17 @@ class SessionBrain(Brain):
                     "The element took no text. Check the new screen and list for an editable field. "
                     "Do not repeat the same element command."
                 )
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                deadline = s.clock.now() + 5
+                fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
+                if fresh is None:
                     self.killswitch.trigger("no fresh frame")
+                else:
+                    # wait_for can return an older same-size table on timeout.
+                    table = await s.elements.wait_for(
+                        fresh.seq, fresh.width, fresh.height, timeout=max(0, deadline - s.clock.now())
+                    )
+                    if table is None or table.frame_seq < fresh.seq:
+                        self.killswitch.trigger("no fresh element list")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
