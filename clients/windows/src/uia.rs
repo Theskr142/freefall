@@ -70,7 +70,8 @@ pub mod property {
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
 
-    pub const CACHED: [i32; 8] = [
+    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
+    pub const CACHED: [i32; 9] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
@@ -79,6 +80,7 @@ pub mod property {
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
+        NATIVE_WINDOW_HANDLE,
     ];
 
     /// Cached too, each only when the system accepts it: they tell a dialog
@@ -112,6 +114,91 @@ pub fn clip_value(v: &str) -> String {
     v.chars().take(MAX_VALUE_CHARS).collect()
 }
 
+/// Each top-level window of the target is read as its own root, and UI
+/// Automation may list an owned window (a dialog) below its owner as well,
+/// so its controls would be read twice. Take out the copy below another
+/// root, and keep the root.
+///
+/// Only a matching nonzero window handle identifies a copy. Keep both
+/// reads if the standalone root is missing part of the nested tree or
+/// would lose a readable control or its dialog context.
+pub fn drop_nested_windows(roots: &mut [UiaElement], frame: [u32; 2]) {
+    if roots.len() < 2 {
+        return;
+    }
+
+    // element_table drops a control whose centre is outside the frame.
+    // Even a one-pixel difference can cross that boundary.
+    fn inside([x, y, w, h]: [i64; 4], frame: [u32; 2]) -> bool {
+        (0..i64::from(frame[0])).contains(&x.saturating_add(w / 2))
+            && (0..i64::from(frame[1])).contains(&y.saturating_add(h / 2))
+    }
+
+    fn covers(root: &UiaElement, copy: &UiaElement, frame: [u32; 2]) -> bool {
+        // A count alone can mistake an unrelated extra node for a lost
+        // control. Check each child in tree order, without reading values.
+        if root.window != copy.window || root.process_id != copy.process_id || root.control_type != copy.control_type {
+            return false;
+        }
+        if copy.is_password {
+            return true; // Neither walk can see this part of the copy.
+        }
+        if root.is_password {
+            return false;
+        }
+        // A matching handle identifies the window, but the standalone
+        // read can lack a control's cached names or bounds. Require the
+        // fields used by locate, including its one-pixel tolerance. Keep
+        // conflicting enabled states ambiguous as well.
+        root.name == copy.name
+            && root.help_text == copy.help_text
+            && root.automation_id == copy.automation_id
+            && root.rect.iter().zip(copy.rect).all(|(a, b)| a.abs_diff(b) <= 1)
+            && (!inside(copy.rect, frame) || inside(root.rect, frame))
+            && root.is_enabled == copy.is_enabled
+            && (!is_dialog(copy) || is_dialog(root))
+            && root.children.len() >= copy.children.len()
+            && root
+                .children
+                .iter()
+                .zip(&copy.children)
+                .all(|(r, c)| covers(r, c, frame))
+    }
+
+    // Decide on the original trees before pruning any of them. A dialog
+    // under another dialog must give the same result in either root order.
+    fn plan(e: &UiaElement, own: isize, roots: &[UiaElement], frame: [u32; 2], in_dialog: bool, keep: &mut Vec<bool>) {
+        let in_dialog = in_dialog || is_dialog(e);
+        for c in &e.children {
+            // An unmarked or untitled child can inherit its enclosing
+            // dialog's text. That context is absent from a separate root.
+            let inherits = in_dialog && (c.is_password || !is_dialog(c) || c.name.trim().is_empty());
+            let duplicate = c.window != 0 && c.window != own && !inherits && roots.iter().any(|r| covers(r, c, frame));
+            keep.push(!duplicate);
+            if !duplicate && !c.is_password {
+                plan(c, own, roots, frame, in_dialog, keep);
+            }
+        }
+    }
+    fn prune(e: &mut UiaElement, keep: &mut impl Iterator<Item = bool>) {
+        e.children.retain_mut(|c| {
+            let retain = keep.next().unwrap_or(true);
+            if retain && !c.is_password {
+                prune(c, keep);
+            }
+            retain
+        });
+    }
+    let mut keep = Vec::new();
+    for r in roots.iter().filter(|r| !r.is_password) {
+        plan(r, r.window, roots, frame, false, &mut keep);
+    }
+    let mut keep = keep.into_iter();
+    for r in roots.iter_mut().filter(|r| !r.is_password) {
+        prune(r, &mut keep);
+    }
+}
+
 /// The control patterns an element supports, asked at act time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Patterns {
@@ -130,6 +217,9 @@ pub struct Patterns {
 pub struct UiaElement {
     /// Index of the live IUIAutomationElement in the backend's store.
     pub handle: usize,
+    /// UIA_NativeWindowHandlePropertyId: the window this node is, 0 when it
+    /// is not a window of its own or the handle is unknown.
+    pub window: isize,
     pub patterns: Patterns,
     pub control_type: i32,
     pub name: String,
@@ -199,18 +289,22 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, rect within a pixel. None when it is gone, and None when
+/// more than one control matches: twins cannot be told apart, so neither is
+/// acted on.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
     start_time: &dyn Fn(u32) -> Option<u64>,
     target: TargetBinding,
 ) -> Option<&'a UiaElement> {
+    /// Keeps the first match in `first` and returns the second, if any.
     fn walk<'a>(
         e: &'a UiaElement,
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
+        first: &mut Option<&'a UiaElement>,
     ) -> Option<&'a UiaElement> {
         if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
@@ -231,11 +325,16 @@ pub fn locate<'a>(
             && close(n.rect[2], el.w)
             && close(n.rect[3], el.h)
         {
-            return Some(e);
+            if first.is_some() {
+                return Some(e);
+            }
+            *first = Some(e);
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children.iter().find_map(|c| walk(c, el, start_time, target, first))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    let mut first = None;
+    let twin = roots.iter().find_map(|r| walk(r, el, start_time, target, &mut first));
+    if twin.is_some() { None } else { first }
 }
 
 /// What the backend does through UI Automation for one action.
@@ -482,6 +581,61 @@ mod tests {
     }
 
     #[test]
+    fn locate_picks_neither_of_two_twins() {
+        let (window, me) = fixture();
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        let found = |roots: &[UiaElement]| locate(roots, button, &start, me).map(|e| e.handle);
+        // A copy of the button with another handle, placed before or after it.
+        let twin = |change: &dyn Fn(&mut UiaElement)| {
+            let mut t = window.children[2].clone();
+            t.handle = 7;
+            change(&mut t);
+            t
+        };
+        let with = |t: UiaElement, first: bool| {
+            let mut w = window.clone();
+            w.children.insert(if first { 0 } else { w.children.len() }, t);
+            w
+        };
+        assert_eq!(found(std::slice::from_ref(&window)), Some(2));
+        let same: [&dyn Fn(&mut UiaElement); 3] = [
+            &|_| {},
+            &|t| t.is_enabled = false,
+            // One pixel apart is inside the tolerance.
+            &|t| t.rect[0] += 1,
+        ];
+        for change in same {
+            for first in [false, true] {
+                assert_eq!(found(&[with(twin(change), first)]), None);
+            }
+        }
+        // A twin inside the match, and one under another root.
+        let mut nested = window.clone();
+        nested.children[2].children.push(twin(&|_| {}));
+        assert_eq!(found(&[nested]), None);
+        assert_eq!(found(&[window.clone(), twin(&|_| {})]), None);
+        assert_eq!(found(&[twin(&|_| {}), window.clone()]), None);
+        // Controls: whatever tells the two apart, or keeps the copy out of
+        // the walk, leaves the one button.
+        let apart: [&dyn Fn(&mut UiaElement); 7] = [
+            &|t| t.rect[0] += 2,
+            &|t| t.automation_id = "other".into(),
+            &|t| t.name = "Press me too".into(),
+            &|t| t.help_text = "Help".into(),
+            &|t| t.control_type = control::EDIT,
+            &|t| t.is_password = true,
+            &|t| t.process_id = 11,
+        ];
+        for change in apart {
+            for first in [false, true] {
+                assert_eq!(found(&[with(twin(change), first)]), Some(2));
+            }
+        }
+    }
+
+    #[test]
     fn locate_finds_the_table_element_and_never_a_password_field() {
         let (window, me) = fixture();
         let start = |pid: u32| (pid == 10).then_some(99);
@@ -619,5 +773,350 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    const ME: TargetBinding = TargetBinding {
+        pid: 10,
+        start_time: 99,
+    };
+
+    /// A window of the target: `window` is its handle, 0 when unknown.
+    fn win(window: isize, name: &str, children: Vec<UiaElement>) -> UiaElement {
+        UiaElement {
+            window,
+            control_type: control::WINDOW,
+            name: name.into(),
+            is_enabled: true,
+            process_id: ME.pid,
+            rect: [0, 0, 400, 300],
+            children,
+            ..Default::default()
+        }
+    }
+
+    /// A "Save" button; `handle` tells one read of it from another.
+    fn save(handle: usize) -> UiaElement {
+        UiaElement {
+            handle,
+            control_type: control::BUTTON,
+            name: "Save".into(),
+            is_enabled: true,
+            process_id: ME.pid,
+            rect: [300, 250, 80, 30],
+            ..Default::default()
+        }
+    }
+
+    /// The handles of every "Save" read, in tree order.
+    fn saves(roots: &[UiaElement]) -> Vec<usize> {
+        fn walk(e: &UiaElement, out: &mut Vec<usize>) {
+            if e.name == "Save" {
+                out.push(e.handle);
+            }
+            e.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut out = Vec::new();
+        roots.iter().for_each(|r| walk(r, &mut out));
+        out
+    }
+
+    /// The "Save" rows of the table, and the read that a lookup of the first one reaches.
+    fn listed(roots: &[UiaElement]) -> (usize, Option<usize>) {
+        let start = |_: u32| Some(ME.start_time);
+        let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &start)).collect();
+        let (table, _) = element_table(&nodes, ME, [400, 300]);
+        let rows: Vec<_> = table.iter().filter(|e| e.title.as_deref() == Some("Save")).collect();
+        let found = rows.first().and_then(|row| locate(roots, row, &start, ME));
+        (rows.len(), found.map(|e| e.handle))
+    }
+
+    fn deduped(mut roots: Vec<UiaElement>) -> Vec<UiaElement> {
+        drop_nested_windows(&mut roots, [400, 300]);
+        roots
+    }
+
+    #[test]
+    fn a_dialog_listed_under_its_owner_is_read_once() {
+        let dialog = |handle| win(0xD1, "Save As", vec![save(handle)]);
+        let owner = || win(0xA0, "Notes", vec![save(5), dialog(11)]);
+        for owner_first in [true, false] {
+            let roots = if owner_first {
+                vec![owner(), dialog(21)]
+            } else {
+                vec![dialog(21), owner()]
+            };
+            // As read: the dialog's button twice, so a lookup picks neither.
+            assert_eq!(saves(&roots).len(), 3);
+            let roots = deduped(roots);
+            // The copy under the owner is gone; both roots and the owner's own button stay.
+            assert_eq!(roots.len(), 2, "no root is taken out");
+            let mut left = saves(&roots);
+            left.sort();
+            assert_eq!(left, [5, 21]);
+            let names: Vec<_> = roots.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(
+                names,
+                if owner_first {
+                    ["Notes", "Save As"]
+                } else {
+                    ["Save As", "Notes"]
+                }
+            );
+        }
+        // With only the dialog's button, the table has one row and the lookup reaches the root's read.
+        let roots = vec![win(0xA0, "Notes", vec![dialog(11)]), dialog(21)];
+        assert_eq!(listed(&roots), (2, None), "as read: twins");
+        assert_eq!(listed(&deduped(roots)), (1, Some(21)));
+        // A dialog of the dialog, listed under both: each window once.
+        let inner = |handle| win(0xD2, "Confirm", vec![save(handle)]);
+        let roots = deduped(vec![
+            win(0xA0, "Notes", vec![win(0xD1, "Save As", vec![inner(1)])]),
+            win(0xD1, "Save As", vec![inner(2)]),
+            inner(3),
+        ]);
+        assert_eq!((roots.len(), saves(&roots)), (3, vec![3]));
+    }
+
+    #[test]
+    fn the_remaining_save_button_keeps_its_dialog_context() {
+        let message = UiaElement {
+            control_type: control::TEXT,
+            name: "Replace the existing file?".into(),
+            process_id: ME.pid,
+            ..Default::default()
+        };
+        let dialog = |handle| UiaElement {
+            is_dialog: true,
+            ..win(0xD1, "Save As", vec![message.clone(), save(handle)])
+        };
+        let roots = deduped(vec![win(0xA0, "Notes", vec![dialog(11)]), dialog(21)]);
+        let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &|_| Some(ME.start_time))).collect();
+        let (table, _) = element_table(&nodes, ME, [400, 300]);
+        let mut buttons = table.iter().filter(|e| e.title.as_deref() == Some("Save"));
+        assert_eq!(
+            buttons.next().unwrap().dialog.as_deref(),
+            Some("Save As Replace the existing file?")
+        );
+        assert!(buttons.next().is_none());
+    }
+
+    #[test]
+    fn separate_windows_and_unknown_handles_are_never_merged() {
+        let unchanged = |roots: Vec<UiaElement>| {
+            let before = format!("{roots:?}");
+            assert_eq!(format!("{:?}", deduped(roots)), before);
+        };
+        // One ordinary window, and a dialog read as its own root only.
+        unchanged(vec![win(0xA0, "Notes", vec![save(1)])]);
+        unchanged(vec![win(0xA0, "Notes", vec![]), win(0xD1, "Save As", vec![save(1)])]);
+        // Two windows alike in title, role and frame are still two: twins, refused.
+        let two = vec![win(0xA0, "Notes", vec![save(1)]), win(0xB0, "Notes", vec![save(2)])];
+        assert_eq!(listed(&two), (2, None));
+        unchanged(two);
+        // The same text and frame under another handle is another window.
+        unchanged(vec![
+            win(0xA0, "Notes", vec![win(0xD2, "Save As", vec![save(1)])]),
+            win(0xD1, "Save As", vec![save(2)]),
+        ]);
+        // Unknown handles (0) say nothing: on both roots, on the root, on the copy.
+        for (root, copy) in [(0, 0), (0, 0xD1), (0xD1, 0)] {
+            unchanged(vec![
+                win(0, "Notes", vec![win(copy, "Save As", vec![save(1)])]),
+                win(root, "Save As", vec![save(2)]),
+            ]);
+        }
+        // A part of a window that reports its own window's handle stays.
+        unchanged(vec![win(0xA0, "Notes", vec![win(0xA0, "Pane", vec![save(1)])])]);
+    }
+
+    #[test]
+    fn a_partial_dialog_read_cannot_erase_the_message_on_a_button() {
+        let message = UiaElement {
+            control_type: control::TEXT,
+            name: "Replace the existing file?".into(),
+            process_id: ME.pid,
+            ..Default::default()
+        };
+        let dialog = |handle| UiaElement {
+            is_dialog: true,
+            ..win(0xD1, "Save As", vec![message.clone(), save(handle)])
+        };
+        let owner = win(0xA0, "Notes", vec![dialog(11)]);
+        let mut modal = dialog(21);
+        modal.is_dialog = false;
+        modal.is_modal = true;
+        let mut unmarked = modal.clone();
+        unmarked.is_modal = false;
+        let mut untitled = dialog(21);
+        untitled.name.clear();
+        let mut silent = dialog(21);
+        silent.children[0].name.clear();
+        for owner_first in [true, false] {
+            let pair = |root| {
+                if owner_first {
+                    deduped(vec![owner.clone(), root])
+                } else {
+                    deduped(vec![root, owner.clone()])
+                }
+            };
+            // A different UIA property can still identify the same dialog.
+            assert_eq!(listed(&pair(modal.clone())), (1, Some(21)));
+            for root in [&unmarked, &untitled, &silent] {
+                let roots = pair(root.clone());
+                let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &|_| Some(ME.start_time))).collect();
+                let (table, _) = element_table(&nodes, ME, [400, 300]);
+                assert!(table.iter().any(|e| e.title.as_deref() == Some("Save")
+                    && e.dialog.as_deref() == Some("Save As Replace the existing file?")));
+                assert_eq!(listed(&roots), (2, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_window_can_inherit_its_owners_dialog_text() {
+        let panel = |handle| win(0xD1, "Options", vec![save(handle)]);
+        let owner = UiaElement {
+            class_name: DIALOG_CLASS.into(),
+            ..win(0xA0, "Save As", vec![win(0, "Pane", vec![panel(11)])])
+        };
+        let roots = deduped(vec![owner, panel(21)]);
+        let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &|_| Some(ME.start_time))).collect();
+        let (table, _) = element_table(&nodes, ME, [400, 300]);
+        assert!(
+            table
+                .iter()
+                .any(|e| e.title.as_deref() == Some("Save") && e.dialog.as_deref() == Some("Save As"))
+        );
+        assert_eq!(listed(&roots), (2, None));
+    }
+
+    #[test]
+    fn a_standalone_read_must_preserve_the_controls_identity() {
+        let button = |handle| UiaElement {
+            help_text: "Save the file".into(),
+            automation_id: "save".into(),
+            ..save(handle)
+        };
+        let dialog = |button| win(0xD1, "Save As", vec![button]);
+        let owner = win(0xA0, "Notes", vec![dialog(button(11))]);
+        let start = |_: u32| Some(ME.start_time);
+        let nodes = [to_ax(&owner, &start)];
+        let (table, _) = element_table(&nodes, ME, [400, 300]);
+        let original = &table[0];
+
+        for owner_first in [true, false] {
+            let pair = |button| {
+                let root = dialog(button);
+                if owner_first {
+                    deduped(vec![owner.clone(), root])
+                } else {
+                    deduped(vec![root, owner.clone()])
+                }
+            };
+            let found = |roots: &[UiaElement]| locate(roots, original, &start, ME).map(|e| e.handle);
+            let mut close = button(21);
+            close.rect[0] += 1;
+            assert_eq!(found(&pair(close)), Some(21));
+
+            let changes: [fn(&mut UiaElement); 6] = [
+                |e| e.name.clear(),
+                |e| e.help_text.clear(),
+                |e| e.automation_id.clear(),
+                |e| e.name = "Discard".into(),
+                |e| e.rect[0] += 2,
+                |e| e.rect[2] -= 2,
+            ];
+            for change in changes {
+                let mut other = button(21);
+                change(&mut other);
+                let roots = pair(other);
+                assert_eq!(found(&roots), Some(11));
+                let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &start)).collect();
+                let (table, _) = element_table(&nodes, ME, [400, 300]);
+                assert!(table.iter().any(|row| row.title == original.title
+                    && row.label == original.label
+                    && row.id == original.id
+                    && row.x == original.x
+                    && row.w == original.w));
+            }
+            // An enabled-state disagreement cannot pick a winner by itself.
+            let mut disabled = button(21);
+            disabled.is_enabled = false;
+            assert_eq!(listed(&pair(disabled)), (2, None));
+        }
+    }
+
+    #[test]
+    fn a_one_pixel_shift_cannot_remove_the_only_button_inside_the_frame() {
+        let dialog = |handle, x| {
+            let mut button = save(handle);
+            button.rect[0] = x;
+            win(0xD1, "Save As", vec![button])
+        };
+        // The 80-pixel button's centre moves from 399 to 400 in a 400-wide frame.
+        let owner = win(0xA0, "Notes", vec![dialog(11, 359)]);
+        let roots = vec![owner, dialog(21, 360)];
+        assert_eq!(listed(&roots), (1, None));
+        assert_eq!(listed(&deduped(roots)), (1, None));
+    }
+
+    #[test]
+    fn filtered_dialog_reads_do_not_replace_readable_controls() {
+        let dialog = |handle| win(0xD1, "Save As", vec![save(handle)]);
+        let owner = win(0xA0, "Notes", vec![dialog(11)]);
+        for owner_first in [true, false] {
+            let pair = |root| {
+                if owner_first {
+                    vec![owner.clone(), root]
+                } else {
+                    vec![root, owner.clone()]
+                }
+            };
+            assert_eq!(listed(&deduped(pair(dialog(21)))), (1, Some(21)));
+
+            let mut protected = dialog(21);
+            protected.is_password = true;
+            assert_eq!(listed(&deduped(pair(protected))), (1, Some(11)));
+
+            // A missing cached password flag hides the whole subtree. A
+            // missing or foreign process id also keeps it out of the table.
+            for at_root in [true, false] {
+                for (secure, pid) in [(true, ME.pid), (false, 0), (false, ME.pid + 1)] {
+                    let mut root = dialog(21);
+                    let node = if at_root { &mut root } else { &mut root.children[0] };
+                    node.is_password = secure;
+                    node.process_id = pid;
+                    // An unrelated extra control cannot make up for the filtered one.
+                    root.children.push(win(0, "Folders", vec![]));
+                    let roots = pair(root);
+                    assert_eq!(listed(&roots), (1, Some(11)));
+                    assert_eq!(listed(&deduped(roots)), (1, Some(11)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_only_readable_copy_is_never_taken_out() {
+        let full = |handle| win(0xD1, "Save As", vec![save(handle), win(0, "Folders", vec![])]);
+        let cut = || win(0xD1, "Save As", vec![]);
+        // The dialog's own root is missing: what the owner lists is all there is.
+        let roots = deduped(vec![win(0xA0, "Notes", vec![full(11)])]);
+        assert_eq!(saves(&roots), [11]);
+        // Its root was cut short: the fuller copy under the owner stays, and so does the root.
+        for owner_first in [true, false] {
+            let owner = win(0xA0, "Notes", vec![full(11)]);
+            let roots = deduped(if owner_first {
+                vec![owner, cut()]
+            } else {
+                vec![cut(), owner]
+            });
+            assert_eq!((roots.len(), saves(&roots)), (2, vec![11]));
+            assert_eq!(listed(&roots), (1, Some(11)));
+        }
+        // The copy under the owner was the one cut short: the full root stays.
+        let roots = deduped(vec![win(0xA0, "Notes", vec![cut()]), full(21)]);
+        assert_eq!((roots.len(), saves(&roots)), (2, vec![21]));
+        assert!(roots[0].children.is_empty());
     }
 }

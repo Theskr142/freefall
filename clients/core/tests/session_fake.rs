@@ -319,6 +319,285 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
 }
 
+/// Element lines when two controls share a role, names and frame: the row
+/// cannot say which one it means, so nothing is acted on.
+mod twin_elements {
+    use super::*;
+    use freefall_client_core::backend::Accessibility;
+    use std::{cell::RefCell, rc::Rc};
+
+    const TWINS: &str = "off_target_element: more than one element matches";
+
+    type Tree = Rc<RefCell<Vec<AxNode>>>;
+    type Acted = Rc<RefCell<Vec<AxElement>>>;
+
+    /// A scripted tree that keeps the whole element each action was given,
+    /// so a test can tell which of two same-named controls was reached.
+    struct Ax(Tree, Acted);
+
+    impl Accessibility for Ax {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(self.0.borrow().clone())
+        }
+        fn act(&mut self, _: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+            self.1.borrow_mut().push(element.clone());
+            Ok(match action {
+                AxAction::Press => "ax-press",
+                AxAction::Focus => "ax-focus",
+                AxAction::Insert(_) => "ax-insert",
+            })
+        }
+    }
+
+    struct Outcome {
+        result: Value,
+        error: String,
+        acted: Vec<AxElement>,
+        posted: usize,
+        hints: usize,
+    }
+
+    /// Sends the table for `before`, swaps in `after`, then runs one element
+    /// line against row `n` of the table the brain was sent.
+    fn run(mode: Mode, before: Vec<AxNode>, after: Option<Vec<AxNode>>, line: &str, n: u32) -> Outcome {
+        let tree: Tree = Rc::new(RefCell::new(before));
+        let acted = Acted::default();
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, h) = fakes::backends(Some(APP));
+        backends.ax = Box::new(Ax(tree.clone(), acted.clone()));
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = mode;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        c.start(T).unwrap();
+        brain.expect("session.create");
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        if let Some(after) = after {
+            *tree.borrow_mut() = after;
+        }
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{
+                "cmd_id": "c1",
+                "line": line,
+                "frame_seq": 1,
+                "mode": mode.as_str(),
+                "element": {"table": table["table"], "n": n},
+            }]),
+        );
+        assert_eq!(r.len(), 1, "the line gets one result: {r:?}");
+        Outcome {
+            error: r[0]["error"].as_str().unwrap_or_default().to_string(),
+            result: r[0].clone(),
+            acted: acted.borrow().clone(),
+            posted: h.posted.borrow().len(),
+            hints: c.refusal_hints().count(),
+        }
+    }
+
+    fn node(role: &str, x: i64) -> AxNode {
+        AxNode {
+            role: role.into(),
+            title: Some("Search".into()),
+            enabled: true,
+            owner: Some(APP),
+            rect: [x, 300, 80, 30],
+            ..Default::default()
+        }
+    }
+
+    fn edit(mut n: AxNode, change: impl FnOnce(&mut AxNode)) -> AxNode {
+        change(&mut n);
+        n
+    }
+
+    fn window(child: AxNode) -> AxNode {
+        AxNode {
+            role: "window".into(),
+            title: Some("Notes".into()),
+            enabled: true,
+            owner: Some(APP),
+            rect: [0, 0, 800, 500],
+            children: vec![child],
+            ..Default::default()
+        }
+    }
+
+    fn refused(o: &Outcome, error: &str, what: &str) {
+        assert_eq!(o.result["ok"], json!(false), "{what}: {}", o.result);
+        assert_eq!(o.error, error, "{what}");
+        assert!(o.result.get("observed").is_none(), "{what}: {}", o.result);
+        assert!(o.acted.is_empty(), "{what}: acted on {:?}", o.acted);
+        assert_eq!((o.posted, o.hints), (0, 0), "{what}");
+    }
+
+    #[test]
+    fn a_row_with_a_twin_is_refused_and_nothing_is_acted_on() {
+        for (role, verb) in [("button", "press"), ("field", "type"), ("button", "focus")] {
+            let one = || node(role, 600);
+            let layouts = [
+                ("the same frame", vec![one(), one()]),
+                ("one pixel apart", vec![one(), node(role, 601)]),
+                // Two windows alike in every way are still two controls.
+                ("in two windows", vec![window(one()), window(one())]),
+                (
+                    "the second one disabled",
+                    vec![one(), edit(one(), |n| n.enabled = false)],
+                ),
+                (
+                    "the first one disabled",
+                    vec![edit(one(), |n| n.enabled = false), one()],
+                ),
+            ];
+            for (layout, tree) in layouts {
+                for n in [1, 2] {
+                    let line = match verb {
+                        "type" => format!("type #{n} \"X\""),
+                        _ => format!("{verb} #{n}"),
+                    };
+                    let o = run(Mode::Background, tree.clone(), None, &line, n);
+                    refused(&o, TWINS, &format!("{role} twins, {layout}: {line}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_twin_that_came_or_went_since_the_table_is_refused() {
+        let one = || node("button", 600);
+        let inside = edit(one(), |n| n.children.push(one()));
+        let cases = [
+            ("a twin appeared", vec![one()], vec![one(), one()], 1, TWINS),
+            (
+                "a twin appeared inside the control",
+                vec![one()],
+                vec![inside],
+                1,
+                TWINS,
+            ),
+            // The control that is left may be either of the two rows.
+            ("the second row's twin left", vec![one(), one()], vec![one()], 2, TWINS),
+            ("the first row's twin left", vec![one(), one()], vec![one()], 1, TWINS),
+            ("both left", vec![one(), one()], vec![], 2, "stale_target"),
+            (
+                "both moved away",
+                vec![one(), one()],
+                vec![node("button", 640), node("button", 640)],
+                1,
+                "stale_target",
+            ),
+        ];
+        for (what, before, after, n, error) in cases {
+            let o = run(Mode::Background, before, Some(after), &format!("press #{n}"), n);
+            refused(&o, error, what);
+        }
+    }
+
+    #[test]
+    fn dry_run_refuses_a_twin_and_still_plans_a_lone_control() {
+        let one = || node("button", 600);
+        let o = run(Mode::DryRun, vec![one(), one()], None, "press #2", 2);
+        refused(&o, TWINS, "dry-run on a twin");
+        let o = run(Mode::DryRun, vec![one()], None, "press #1", 1);
+        assert_eq!(o.result["observed"]["via"], json!("dry-run"), "{}", o.result);
+        assert_eq!(o.result["observed"]["planned"], json!(["ax press #1"]));
+        assert!(o.acted.is_empty() && o.posted == 0);
+    }
+
+    #[test]
+    fn controls_that_can_be_told_apart_still_act_on_the_right_one() {
+        let one = || node("button", 600);
+        let other_app = TargetBinding {
+            pid: APP.pid + 1,
+            start_time: 1,
+        };
+        // (what tells them apart, the second control, the row to press)
+        let cases: [(&str, AxNode, u32); 9] = [
+            ("two pixels apart", node("button", 602), 2),
+            ("two pixels apart, asking for the first", node("button", 602), 1),
+            ("another id", edit(one(), |n| n.id = Some("go".into())), 2),
+            ("another title", edit(one(), |n| n.title = Some("Filter".into())), 2),
+            ("another label", edit(one(), |n| n.label = Some("Find".into())), 2),
+            (
+                "another placeholder",
+                edit(one(), |n| n.placeholder = Some("Words".into())),
+                2,
+            ),
+            ("another role", node("checkbox", 600), 2),
+            // Neither of these is listed, so the table has the one row.
+            ("in another app", edit(one(), |n| n.owner = Some(other_app)), 1),
+            ("a secure field", edit(one(), |n| n.secure = true), 1),
+        ];
+        for (what, second, n) in cases {
+            let want = if n == 2 { second.clone() } else { one() };
+            let o = run(Mode::Background, vec![one(), second], None, &format!("press #{n}"), n);
+            assert_eq!(o.result["observed"]["via"], json!("ax-press"), "{what}: {}", o.result);
+            assert_eq!(o.acted.len(), 1, "{what}");
+            let got = &o.acted[0];
+            assert_eq!(
+                (&got.role, &got.title, &got.label, &got.placeholder, &got.id, got.x),
+                (
+                    &want.role,
+                    &want.title,
+                    &want.label,
+                    &want.placeholder,
+                    &want.id,
+                    want.rect[0]
+                ),
+                "{what}"
+            );
+            assert_eq!(got.n, Some(n), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_lone_control_keeps_its_one_pixel_tolerance_and_its_other_refusals() {
+        let one = || node("button", 600);
+        let filter = |x| edit(node("button", x), |n| n.title = Some("Filter".into()));
+        // A neighbour with another name does not make the target a twin.
+        let o = run(
+            Mode::Background,
+            vec![one(), filter(600)],
+            Some(vec![node("button", 601), filter(601)]),
+            "press #1",
+            1,
+        );
+        assert_eq!(o.result["observed"]["via"], json!("ax-press"), "{}", o.result);
+        assert_eq!(
+            (o.acted.len(), o.acted[0].title.as_deref(), o.acted[0].x),
+            (1, Some("Search"), 601)
+        );
+        let o = run(
+            Mode::Background,
+            vec![one()],
+            Some(vec![node("button", 602)]),
+            "press #1",
+            1,
+        );
+        refused(&o, "stale_target", "moved two pixels");
+        let disabled = edit(node("button", 602), |n| n.enabled = false);
+        let o = run(Mode::Background, vec![one(), disabled], None, "press #2", 2);
+        refused(
+            &o,
+            "element_disabled",
+            "a disabled control two pixels from an enabled one",
+        );
+        let o = run(Mode::Background, vec![node("field", 600)], None, "focus #1", 1);
+        assert!(o.error.starts_with("background_focus: "), "{}", o.error);
+        assert!(o.acted.is_empty());
+    }
+}
+
 #[test]
 fn private_capture_stops_for_good_when_the_pid_is_reused() {
     let (mut c, mut brain, h) = session(Mode::DryRun, true);
