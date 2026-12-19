@@ -452,6 +452,20 @@ def test_the_install_never_turns_start_at_sign_in_on_and_uninstall_takes_it_away
         assert needle in CHECK, needle
 
 
+def test_the_install_check_follows_the_trays_start_menu_entry():
+    # The WiX "Freefall (tray)" shortcut (see test_a_start_menu_entry_runs_the_launcher):
+    # the install check finds it, follows it to the installed tray and sees it go.
+    assert 'Start Menu\\Programs\\Freefall (tray).lnk"' in CHECK
+    for needle in (
+        '"bin\\freefall-tray.exe"',
+        '$TrayExe = Join-Path $BinDir "freefall-tray.exe"',
+        "if ($TrayLink.TargetPath -ne $TrayExe)",
+        "the tray's Start menu entry is still there after uninstall",
+    ):
+        assert needle in CHECK, needle
+    assert CHECK.index("$TrayExe = Join-Path") < CHECK.index("$TrayLink") < CHECK.index("New-ItemProperty")
+
+
 def test_ci_and_release_install_check_and_remove_the_msi():
     for name, text in WORKFLOWS.items():
         job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)

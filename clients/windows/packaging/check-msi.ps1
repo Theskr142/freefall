@@ -7,7 +7,8 @@
   installs the MSI silently and checks:
   - Apps and features lists Freefall (an uninstall entry named Freefall, with
     its version and the uninstall command);
-  - the Start menu entry "Freefall" points at freefall.cmd in the install folder;
+  - the Start menu entry "Freefall" points at freefall.cmd in the install folder,
+    and "Freefall (tray)" at bin\freefall-tray.exe, which is there;
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
   - the exact installed client and bundled brain complete a loopback --fake
@@ -16,7 +17,7 @@
     found by name there are the installed ones;
   - the install writes no "Start when I sign in" entry (the tray's value in the
     user's Run key);
-  - removing it takes away the entry, the Start menu entry, the folder, the
+  - removing it takes away the entry, both Start menu entries, the folder, the
     PATH entry and a sign-in entry the tray's menu item would have written.
   Both msiexec logs are written next to the MSI.
 
@@ -41,6 +42,7 @@ $Logs = Split-Path -Parent $Msi
 $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..\..")).Path
 $InstallDir = Join-Path $env:ProgramFiles "Freefall"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall.lnk"
+$TrayShortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall (tray).lnk"
 # "Start when I sign in": the tray's value in the user's Run key.
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValue = "Freefall tray"
@@ -72,6 +74,7 @@ function Get-MachinePathEntries {
 }
 $BinDir = Join-Path $InstallDir "bin"
 if ((Get-AppsEntry) -or (Test-Path -LiteralPath $InstallDir) -or (Test-Path -LiteralPath $Shortcut) -or
+    (Test-Path -LiteralPath $TrayShortcut) -or
     ((Get-MachinePathEntries) -contains $BinDir) -or ($null -ne (Get-SignInEntry))) {
   throw "this check needs a clean machine without a Freefall install, shortcut, PATH entry or sign-in entry"
 }
@@ -93,7 +96,7 @@ try {
   if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
   Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "bin\freefall-tray.exe", "brain\python\python.exe", "LICENSE.txt")) {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
   }
 
@@ -133,11 +136,15 @@ try {
   $Want = Join-Path $InstallDir "freefall.cmd"
   if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
   Write-Host "Start menu: Freefall -> $($Link.TargetPath)"
+  $TrayExe = Join-Path $BinDir "freefall-tray.exe"
+  if (-not (Test-Path -LiteralPath $TrayShortcut)) { throw "no Start menu entry at $TrayShortcut" }
+  $TrayLink = (New-Object -ComObject WScript.Shell).CreateShortcut($TrayShortcut)
+  if ($TrayLink.TargetPath -ne $TrayExe) { throw "the tray's Start menu entry points at '$($TrayLink.TargetPath)', expected '$TrayExe'" }
+  Write-Host "Start menu: Freefall (tray) -> $($TrayLink.TargetPath)"
 
   # The install never turns "Start when I sign in" on. Then the entry is
   # written as the tray's menu item writes it, for the uninstall to take away.
   if ($null -ne (Get-SignInEntry)) { throw "the install wrote a sign-in entry: $(Get-SignInEntry)" }
-  $TrayExe = Join-Path $BinDir "freefall-tray.exe"
   New-ItemProperty -LiteralPath $RunKey -Name $RunValue -Value "`"$TrayExe`" --at-sign-in" -PropertyType String -Force | Out-Null
   Write-Host "sign-in entry, as the tray writes it: $(Get-SignInEntry)"
 
@@ -155,6 +162,7 @@ try {
     Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"") -AllowAbsent:(-not $Installed)
     if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninstall" }
     if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
+    if (Test-Path -LiteralPath $TrayShortcut) { throw "the tray's Start menu entry is still there after uninstall" }
     if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
     if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
     if ($null -ne (Get-SignInEntry)) { throw "the sign-in entry is still there after uninstall: $(Get-SignInEntry)" }
