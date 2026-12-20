@@ -39,14 +39,17 @@ def _arg(value: Any) -> str:
     return quote(str(value))
 
 
-def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = ()) -> str:
+def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = (), *, strict: bool = False) -> str:
     """One command line for a function call: the verb, then its arguments in
-    the order the tool declares them (numbers bare, text quoted)."""
+    the order the tool declares them (numbers bare, text quoted). Streaming
+    uses strict mode so a broken argument fragment cannot become a bare verb."""
     name = name.strip()
     try:
         args = json.loads(arguments) if arguments.strip() else {}
     except json.JSONDecodeError:
-        args = {}
+        args = None
+    if strict and (not name or not isinstance(args, dict)):
+        raise ProviderError("invalid Vercel tool call")
     if not isinstance(args, dict):
         args = {}
     for key in _LINE_ARGS:
@@ -98,6 +101,7 @@ class VercelProvider(OpenAICompatibleProvider):
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
+        finish_reason = None
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -111,7 +115,12 @@ class VercelProvider(OpenAICompatibleProvider):
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
+                # We request one choice. Another choice cannot complete its calls.
+                if choice.get("index", 0) != 0:
+                    continue
                 delta = choice.get("delta") or {}
+                if delta.get("tool_calls") or choice.get("finish_reason") is not None:
+                    finish_reason = choice.get("finish_reason")
                 text = delta.get("content")
                 if text:
                     self.timing.mark_token()
@@ -127,10 +136,16 @@ class VercelProvider(OpenAICompatibleProvider):
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
-        for _, call in sorted(calls.items()):
-            if call["name"]:
-                self.timing.mark_token()
-                yield "\n" + tool_call_line(call["name"], call["arguments"], tools) + "\n"
+        if calls and finish_reason not in ("tool_calls", "stop"):
+            raise ProviderError("incomplete Vercel tool calls")
+        # The brain can act on the first line immediately. Validate the whole
+        # batch before yielding any of it.
+        lines = [
+            tool_call_line(call["name"], call["arguments"], tools, strict=True) for _, call in sorted(calls.items())
+        ]
+        for line in lines:
+            self.timing.mark_token()
+            yield "\n" + line + "\n"
         self.timing.mark_done()
 
 
