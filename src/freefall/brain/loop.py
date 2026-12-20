@@ -34,6 +34,7 @@ from ..commands import (
     Command,
     LineParser,
     Rejected,
+    VERB_ALIASES,
     coordinate_space,
     element_name,
     element_describe,
@@ -171,6 +172,13 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+def _types_text(acts: list[str]) -> bool:
+    """True when one of a turn's action lines, as written, types text: `type`,
+    its alias `write`, or `type #N` on an element."""
+    verbs = (a.split(maxsplit=1)[0].lower() for a in acts if a.strip())
+    return any(VERB_ALIASES.get(v, v) in ("type", "el_type") for v in verbs)
 
 
 @dataclass
@@ -2134,7 +2142,8 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
+        # Retyping the same text changes the screen each time (a field that appends): no progress.
+        if acts == self._prev_actions and (not moved or _types_text(acts)):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
