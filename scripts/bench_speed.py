@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import array
 import asyncio
+import copy
 import json
 import os
 import platform
@@ -175,8 +176,22 @@ class BenchFixture:
         self.scrolled = 0
         self.busy = False  # --busy-screen
         self.tick = 0
+        self.redraw()
 
     def render(self) -> bytes:
+        """What a frame shows: the state the app last drew, under the live
+        banner. A command changes the app's state at once; a frame captured
+        before the app repaints (redraw) still shows the old picture."""
+        drawn = self.drawn
+        drawn.busy, drawn.tick = self.busy, self.tick
+        return drawn.paint()
+
+    def redraw(self) -> None:
+        """The app repaints: frames show its current state from now on."""
+        self.drawn = None  # one picture, not a chain of older ones
+        self.drawn = copy.copy(self)
+
+    def paint(self) -> bytes:
         im = Image.new("RGB", (W, H), (236, 236, 236))
         d = ImageDraw.Draw(im)
         d.text((40, 60), "Fixture", fill=(0, 0, 0))
@@ -191,6 +206,13 @@ class BenchFixture:
             d.rectangle(BANNER, fill=(30, 30, 40))
             d.rectangle((0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), fill=(255, 170, 0))
             d.text((24, BANNER[1] + 40), f"LIVE {self.tick}", fill=(255, 255, 255))
+        if self.find_open:  # in the top half, the area the frame after a command reports as changed
+            bar = (W - 296, 16, W - 40, 52)
+            d.rectangle(bar, fill=(255, 255, 255), outline=(120, 120, 120), width=2)
+            d.text((bar[0] + 8, bar[1] + 12), "Find", fill=(150, 150, 150))
+        if self.scrolled:  # the scroll thumb, a step down the right edge per scroll
+            top = 8 + 12 * (self.scrolled % 16)
+            d.rectangle((W - 12, top, W - 4, top + 48), fill=(150, 150, 150))
         buf = BytesIO()
         im.save(buf, "JPEG", quality=70)
         return buf.getvalue()
@@ -474,6 +496,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
 
         async def later_frame():
             await asyncio.sleep(args.render_ms / 1000)
+            fx.redraw()
             await frame([0, 0, W, H // 2])
 
         async def speak():
