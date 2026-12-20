@@ -252,7 +252,10 @@ def test_serve_starts_before_the_speech_runtime_is_ready(monkeypatch, speech_pac
             if not works:
                 raise OSError("private library path")
 
-    async def serve(host, port, cfg):
+    async def serve(host, port, cfg, *, on_ready=None):
+        # Fork-only, with #563: a real serve announces the port once it listens.
+        if on_ready is not None:
+            on_ready(port)
         started.set()
 
     local_speech.importlib.import_module = load
