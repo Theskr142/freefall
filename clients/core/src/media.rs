@@ -25,13 +25,32 @@ impl MediaKind {
     }
 }
 
+fn header(kind: MediaKind, ts: f64, seq: u32) -> [u8; HEADER_BYTES] {
+    let mut bytes = [0; HEADER_BYTES];
+    bytes[0] = kind as u8;
+    bytes[1..9].copy_from_slice(&ts.to_be_bytes());
+    bytes[9..].copy_from_slice(&seq.to_be_bytes());
+    bytes
+}
+
 pub fn encode(kind: MediaKind, ts: f64, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
-    out.push(kind as u8);
-    out.extend_from_slice(&ts.to_be_bytes());
-    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&header(kind, ts, seq));
     out.extend_from_slice(payload);
     out
+}
+
+/// Reuse a buffer sized for the packet. Growing a full buffer could copy it
+/// twice, and sending an oversized one would keep the excess while queued.
+pub(crate) fn encode_owned(kind: MediaKind, ts: f64, seq: u32, mut payload: Vec<u8>) -> Vec<u8> {
+    let len = payload.len();
+    if payload.capacity() - len != HEADER_BYTES {
+        return encode(kind, ts, seq, &payload);
+    }
+    payload.resize(len + HEADER_BYTES, 0);
+    payload.copy_within(..len, HEADER_BYTES);
+    payload[..HEADER_BYTES].copy_from_slice(&header(kind, ts, seq));
+    payload
 }
 
 pub fn decode(frame: &[u8]) -> Result<(MediaKind, f64, u32, &[u8]), String> {
@@ -50,6 +69,25 @@ pub fn decode(frame: &[u8]) -> Result<(MediaKind, f64, u32, &[u8]), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_frames_reuse_packet_sized_buffers_and_queue_only_the_frame() {
+        for len in [0, 1, HEADER_BYTES - 1, HEADER_BYTES, HEADER_BYTES + 1, 65_537] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let expected = encode(MediaKind::ScreenFrame, 0.5, u32::MAX, &data);
+            for spare in [0, HEADER_BYTES - 1, HEADER_BYTES, HEADER_BYTES + 1, 8192] {
+                let mut payload = Vec::with_capacity(len + spare);
+                payload.extend_from_slice(&data);
+                let ptr = payload.as_ptr();
+                let frame = encode_owned(MediaKind::ScreenFrame, 0.5, u32::MAX, payload);
+                assert_eq!(frame, expected);
+                assert_eq!(frame.capacity(), expected.capacity());
+                if spare == HEADER_BYTES {
+                    assert_eq!(frame.as_ptr(), ptr);
+                }
+            }
+        }
+    }
 
     #[test]
     fn round_trip_matches_python_struct_layout() {
