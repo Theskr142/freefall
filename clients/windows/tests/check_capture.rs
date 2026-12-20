@@ -13,7 +13,7 @@ fn capture_check_is_a_standalone_command() {
     for args in [
         &["--fake", "--check-capture"][..],
         &["--check-capture", "--text", "hello"],
-        &["--text", "--check-capture", "--help"],
+        &["--text", "hello", "--check-capture"],
         &["--check-capture", "--yes"],
     ] {
         let out = client(args);
