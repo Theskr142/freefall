@@ -232,8 +232,10 @@ def test_a_redirected_windows_stdin_that_never_writes_expires():
         reader.join(timeout=5)
     try:
         assert finished, "the prompt never returned: a pipe that never wrote blocked the read"
-        assert read["out"].startswith("expired "), (read["out"], read["err"])
-        took = float(read["out"].split()[1])
+        # ask_line prints the prompt first, so the line reads "Approve? expired 0.50".
+        out = read["out"]
+        assert "expired " in out, (out, read["err"])
+        took = float(out.split("expired ", 1)[1].split()[0])
         assert took < 5.0, f"the prompt took {took:.2f} s with a 0.5 s deadline"
     finally:
         proc.stdin.close()
