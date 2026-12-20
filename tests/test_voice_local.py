@@ -244,8 +244,7 @@ def test_cleartext_override_never_lets_local_stt_leave_the_mac(monkeypatch):
 def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEFALL_WHISPER_LOCAL_BASE_URL", "http://203.0.113.7:8178/v1")
     _fake_capture(monkeypatch)
-    conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    conf = _cli_config(tmp_path)
     wav = tmp_path / "x.wav"
     write_wav(wav, b"\0\0" * 1600, 16000)
     with pytest.raises(SystemExit, match="must listen on 127.0.0.1"):
@@ -503,6 +502,15 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
 
 
 # ------------------------------------------------- the done checks, offline
+def _cli_config(tmp_path: Path) -> Path:
+    # The config reader expects UTF-8 even when Windows defaults to a legacy code page.
+    data = json.dumps(tmp_path.as_posix(), ensure_ascii=False)
+    runs = json.dumps((tmp_path / "runs").as_posix(), ensure_ascii=False)
+    conf = tmp_path / "c.toml"
+    conf.write_text(f"data_dir = {data}\nruns_dir = {runs}\n", encoding="utf-8")
+    return conf
+
+
 def _fake_capture(monkeypatch):
     from PIL import Image
 
@@ -528,8 +536,7 @@ def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, 
     script = tmp_path / "script.txt"
     script.write_text('press cmd+t\ndone "opened a new tab"\n')
     monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(script))
-    conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    conf = _cli_config(tmp_path)
     _fake_capture(monkeypatch)
     code = main(
         [
