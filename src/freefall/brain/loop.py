@@ -1925,7 +1925,7 @@ class Brain:
         guard = StreamGuard()
 
         async def read_stream() -> None:
-            nonlocal stopped
+            nonlocal stopped, cut
             line_start: float | None = None
             async for raw_chunk in stream:
                 now = self.clock.now()
