@@ -401,7 +401,7 @@ impl<T: Transport> Client<T> {
         let seq = self.seq;
         let size = [frame.width, frame.height];
         self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+            .send_binary(media::encode_owned(MediaKind::ScreenFrame, self.now(), seq, frame.jpeg))?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,

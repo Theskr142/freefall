@@ -13,6 +13,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFL
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
 use windows::core::{GUID, PWSTR, w};
 
+use freefall_client_core::media::HEADER_BYTES;
+
 use crate::frame::{Bgra, to_bgr24};
 
 /// Same quality as the macOS client's frames.
@@ -83,7 +85,9 @@ impl Jpeg {
             stream.Stat(&mut stat, STATFLAG_NONAME).map_err(err("stat"))?;
             let len = usize::try_from(stat.cbSize).map_err(|_| "jpeg: too large")?;
             stream.Seek(0, STREAM_SEEK_SET, None).map_err(err("seek"))?;
-            let mut out = vec![0u8; len];
+            // Read only the JPEG. Leave space for the session to prepend the media header.
+            let packet_len = len.checked_add(HEADER_BYTES).ok_or("jpeg: too large")?;
+            let mut out = vec![0u8; packet_len];
             let mut read = 0u32;
             stream
                 .Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read))
