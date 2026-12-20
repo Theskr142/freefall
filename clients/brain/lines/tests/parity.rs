@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use freefall_lines::commands::{Elements, LineParser, Parsed, parse_line};
-use freefall_lines::draw::{asks_for_secret, strip_links};
+use freefall_lines::draw::{ELEMENT_SHAPES, asks_for_secret, strip_links};
 use freefall_lines::keys::{normalize_key, parse_combo};
 use freefall_pycompat::text::repr;
 use serde_json::{Value, json};
@@ -130,6 +130,32 @@ fn every_line_parses_like_python() {
         diffs[..diffs.len().min(40)].join("\n")
     );
     assert!(lines.len() > 5_000);
+}
+
+#[test]
+fn element_drawings_match_python() {
+    let shapes: Value = serde_json::from_str(include_str!("fixtures/element_shapes.json")).unwrap();
+    let e = elements(&shapes["elements"]);
+    let cases = shapes["cases"].as_object().unwrap();
+    assert_eq!(cases.len(), ELEMENT_SHAPES.len());
+    for shape in ELEMENT_SHAPES {
+        let verb = format!("el_{shape}");
+        let case = &cases[&verb];
+        let line = case["raw"].as_str().unwrap();
+        let mut args = case["args"].clone();
+        args["element"] = json!("<el>");
+        args["table"] = json!("<table>");
+        let parsed = parse_line(line, None, None, 0, Some(&e), false);
+        assert_eq!(
+            project(parsed, Some(&e)),
+            json!({"verb": verb, "raw": line, "args": args, "index": 0, "source": null}),
+            "{line}"
+        );
+        assert!(
+            matches!(parse_line(line, None, None, 0, None, false), Some(Parsed::Rejected(_))),
+            "{line}"
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,20 @@
+{
+  "elements": {
+    "table": "toolbar",
+    "items": {
+      "1": {"role": "AXButton", "title": "Save"},
+      "2": {"role": "AXButton", "title": "Send", "enabled": false}
+    }
+  },
+  "cases": {
+    "el_box":       {"raw": "box #1",                 "args": {"el": 1}},
+    "el_highlight": {"raw": "highlight #2",           "args": {"el": 2}},
+    "el_circle":    {"raw": "circle #1 \"Here\"",     "args": {"el": 1, "label": "Here"}},
+    "el_ellipse":   {"raw": "ellipse #2",             "args": {"el": 2}},
+    "el_arrow":     {"raw": "arrow #1 \"Save\"",      "args": {"el": 1, "label": "Save"}},
+    "el_step":      {"raw": "step 3 #2 \"Send\"",     "args": {"el": 2, "n": 3, "label": "Send"}},
+    "el_label":     {"raw": "label #1 \"Save\"",      "args": {"el": 1, "text": "Save"}},
+    "el_card":      {"raw": "card #2 \"Not ready\"",  "args": {"el": 2, "text": "Not ready"}},
+    "el_answer":    {"raw": "answer #1 \"This one\"", "args": {"el": 1, "text": "This one"}}
+  }
+}

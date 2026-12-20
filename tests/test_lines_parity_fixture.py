@@ -80,6 +80,19 @@ def test_every_line_parses_the_same(monkeypatch):
     assert len(fixture()["lines"]) > 5_000
 
 
+def test_element_drawing_coverage():
+    # Keep one canonical example per shape independent of the generated corpus.
+    shapes = json.loads(FIXTURE.with_name("element_shapes.json").read_text(encoding="utf-8"))
+    assert shapes["cases"].keys() == draw.ELEMENT_DRAW_VERBS
+    e = shapes["elements"]
+    for verb, case in shapes["cases"].items():
+        line = case["raw"]
+        args = {**case["args"], "element": "<el>", "table": "<table>"}
+        parsed = c.parse_line(line, elements=elements_of(e))
+        assert out(parsed, e) == {"verb": verb, "raw": line, "args": args, "index": 0, "source": None}
+        assert isinstance(c.parse_line(line, elements=None), c.Rejected), line
+
+
 def test_every_session_streams_the_same(monkeypatch):
     bad = []
     for s in fixture()["sessions"]:
