@@ -315,6 +315,7 @@ fn the_runner_fails_when_the_input_monitor_is_lost() {
                 vec![]
             }
         }),
+        ..freefall_client_core::runner::RunHooks::fake()
     };
     // Stopped everything, and failed: the binaries exit 1 with this on stderr.
     let mut out = Vec::new();
