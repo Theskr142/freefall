@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall import cli
+from freefall import cli, datadir
 from freefall.capture import displays
 from freefall.config import Config
 from freefall.types import DisplayGeometry
@@ -20,6 +20,8 @@ def doctor(monkeypatch):
         return [("ollama", "not running"), ("lmstudio", "reachable (1 models)")]
 
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
+    monkeypatch.setenv("COLUMNS", "100")
+    monkeypatch.setattr(datadir, "report", lambda _: ["\nData folder: demo", "  nothing stored yet"])
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(displays, "list_displays", lambda: [DisplayGeometry(1, 0, 0, 1280, 720, 1)])
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
@@ -87,3 +89,14 @@ def test_doctor_reports_display_errors_even_when_stdout_has_no_encoding(doctor, 
             assert cli.main(["doctor"]) == 0
         assert rb"Displays: error \u5c4f\u5e55" in buf.getvalue()
         assert b"ChatGPT plan: not used" in buf.getvalue()
+
+
+def test_redirected_doctor_preserves_wrapped_data_folder_lines(doctor, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "40")
+    monkeypatch.setattr(
+        datadir, "report", lambda _: ["\nData folder: café", "  saved model list for the local server 模型"]
+    )
+    original = report("utf-8")
+    lines = original.splitlines()
+    assert lines[lines.index("  saved model list for the local server") + 1] == "    模型"
+    assert report("cp1252") == original.encode("cp1252", errors="backslashreplace").decode("cp1252")
