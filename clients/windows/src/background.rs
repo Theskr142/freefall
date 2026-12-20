@@ -72,7 +72,16 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     let mut buttons = 0usize;
     for e in events {
         match e {
-            PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
+            PlannedEvent::MouseMove { x, y } => {
+                // A posted button down and up land in whichever windows are
+                // under their points: a drag could leave the down unmatched
+                // in one child window. The whole plan is refused before
+                // anything is posted.
+                if buttons != 0 {
+                    return Err("bad_command: dragging with a button held needs drive mode on Windows".into());
+                }
+                at = Some((*x, *y));
+            }
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
                 let (x, y) = at.ok_or("bad_command: no point for the click")?;
                 let (down, up, mk) = button_msgs(*button);
@@ -228,6 +237,62 @@ mod tests {
             PlannedEvent::KeyDown { key: "s".into() },
         ];
         assert!(messages(&ev).unwrap_err().contains("drive mode"));
+    }
+
+    #[test]
+    fn a_drag_is_refused_before_anything_is_posted() {
+        // `drag x1 y1 x2 y2` plans move, down, move, up. Posted, the down
+        // and up would land in the windows under two different points.
+        for button in [Button::Left, Button::Right, Button::Middle] {
+            let drag = [
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button },
+                PlannedEvent::MouseMove { x: 300.0, y: 200.0 },
+                PlannedEvent::MouseUp { button },
+            ];
+            assert_eq!(
+                messages(&drag).unwrap_err(),
+                "bad_command: dragging with a button held needs drive mode on Windows"
+            );
+            // A move while held is refused even without the release.
+            assert!(messages(&drag[..3]).unwrap_err().contains("drive mode"));
+            // Drive mode still sends the drag.
+            assert!(keys::records(&drag, [0, 0, 1920, 1080]).is_ok());
+        }
+    }
+
+    #[test]
+    fn moves_with_no_button_held_still_work() {
+        let at = |x: f64| PlannedEvent::MouseMove { x, y: 5.0 };
+        let click = |button| (PlannedEvent::MouseDown { button }, PlannedEvent::MouseUp { button });
+        let (ld, lu) = click(Button::Left);
+        let (rd, ru) = click(Button::Right);
+        // A standalone move posts nothing.
+        assert_eq!(messages(&[at(1.0)]).unwrap(), vec![]);
+        // Moves before a click: the click is at the last point.
+        let m = messages(&[at(1.0), at(2.0), ld.clone(), lu.clone()]).unwrap();
+        assert_eq!(m.len(), 2);
+        assert!(m.iter().all(|m| matches!(m, Msg::Mouse { x, .. } if *x == 2.0)));
+        // A double click, a right click, then a move after the buttons are up.
+        let m = messages(&[at(3.0), ld.clone(), lu.clone(), ld, lu, at(4.0), rd, ru, at(5.0)]).unwrap();
+        let kinds: Vec<u32> = m
+            .iter()
+            .map(|m| match m {
+                Msg::Mouse { msg, .. } => *msg,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_RBUTTONDOWN,
+                WM_RBUTTONUP
+            ]
+        );
     }
 
     #[test]
