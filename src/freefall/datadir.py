@@ -16,7 +16,6 @@ import re
 import sqlite3
 import stat
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,8 +66,10 @@ def _privacy(folder: Path) -> tuple[str, str]:
     """("private" | "shared" | "missing", one line of why)."""
     try:
         info = folder.stat()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return "missing", "not created yet"
+    except OSError as exc:  # not necessarily missing: access refused, a drive not ready
+        return "unknown", f"cannot be read ({exc.strerror or type(exc).__name__})"
     if sys.platform == "win32":
         return "private", "your user profile's access rules apply"
     if info.st_uid != os.getuid():
@@ -80,16 +81,36 @@ def _privacy(folder: Path) -> tuple[str, str]:
 
 def _writable(folder: Path) -> str:
     """Say whether a file can actually be created, not whether the mode bits
-    look right: a read-only disk or a full one looks writable otherwise."""
-    if not folder.is_dir():
-        return "missing"
+    look right: a read-only disk or a full one looks writable otherwise.
+
+    Our own create, not tempfile.mkstemp: on Windows, mkstemp retries a
+    refused create while the folder exists, up to os.TMP_MAX (2**31 - 1)
+    times before Python 3.13.13 and 3.14.4, so a folder that refuses new
+    files kept doctor from ever reporting. Only a name already taken is
+    tried again; the name is as long as mkstemp's, so a long folder path
+    reads the same. A folder that cannot be looked at is not called
+    missing: Path.is_dir raises then on Python 3.11 and 3.12."""
     try:
-        fd, name = tempfile.mkstemp(dir=folder, prefix=".doctor-", suffix=".tmp")
-    except OSError as exc:
-        return f"not writable ({exc.strerror or type(exc).__name__})"
+        if not stat.S_ISDIR(folder.stat().st_mode):
+            return "missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "not checked"
+    for _ in range(10):
+        name = folder / f".doctor-{os.urandom(4).hex()}.tmp"
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            return f"not writable ({exc.strerror or type(exc).__name__})"
+        break
+    else:
+        return "not writable (no free file name)"
     os.close(fd)
     try:
-        Path(name).unlink()
+        name.unlink()
     except OSError:
         pass
     return "writable"

@@ -91,10 +91,14 @@ def test_a_folder_that_cannot_be_written_is_reported(tmp_path):
 def test_a_folder_where_no_file_can_be_created_is_reported(tmp_path, monkeypatch):
     # The check creates a file, so it holds wherever the refusal comes from:
     # access rules on Windows, a read-only or full disk anywhere.
-    def refuse(*args, **kwargs):
-        raise PermissionError(13, "Access is denied")
+    real_open = os.open
 
-    monkeypatch.setattr(datadir.tempfile, "mkstemp", refuse)
+    def refuse(path, *args, **kwargs):
+        if os.path.dirname(path) == str(tmp_path):
+            raise PermissionError(13, "Access is denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", refuse)
     text = joined(datadir.report(tmp_path))
     assert "not writable (Access is denied)" in text
 
