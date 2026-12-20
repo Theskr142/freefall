@@ -350,6 +350,35 @@ def test_listening_line_discloses_cloud_speech_before_microphone_opens(monkeypat
     run.assert_not_awaited()
 
 
+@pytest.mark.parametrize("policy", [False, True], ids=["explicit", "kept-local"])
+@pytest.mark.parametrize("entry", ["cli", "session"])
+def test_continuous_speech_off_refuses_before_capture(monkeypatch, capsys, policy, entry):
+    from freefall.safety.egress import keep_unnamed_local
+
+    cfg = Config(provider="ollama:demo", decider="local", stt="off")
+    if policy:
+        cfg.stt = "openai:example"
+        keep_unnamed_local(cfg, "local planner")
+        assert cfg.stt == "off"
+    monkeypatch.setattr(session, "platform", "win32")
+    monkeypatch.setattr(session, "desktop_unlocked", lambda: True)
+    monkeypatch.setattr(audio, "mic_chunks", lambda: pytest.fail("opened microphone"))
+    command = ["run", "--voice", "--continuous", "--no-tap"]
+    if entry == "cli":
+        monkeypatch.setattr(cli, "_config_from_args", lambda _: cfg)
+        monkeypatch.setattr(cli, "_run_async", lambda *_: pytest.fail("started capture"))
+        assert cli.main(command) == 2
+        message = capsys.readouterr().err
+    else:
+        args = cli.build_parser().parse_args(command)
+        run, log = AsyncMock(), []
+        assert asyncio.run(session.run_continuous(args, cfg, LocalDecider(), KillSwitch(), run, log.append)) == 2
+        run.assert_not_awaited()
+        message = "\n".join(log)
+    assert "speech-to-text is off" in message and "--stt" in message
+    assert "LISTENING" not in message and "cloud" not in message
+
+
 def test_missing_speech_key_never_opens_continuous_input(monkeypatch):
     monkeypatch.setattr(session, "platform", "win32")
     monkeypatch.setattr(session, "desktop_unlocked", lambda: True)

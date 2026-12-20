@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .act.keys import parse_combo
@@ -71,7 +72,7 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
-_CLICK = re.compile(r"^(?:(double|right)[\s-]?)?click(?:\s+(?:here|there|it|that))?$", re.I)
+_CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
 # longer ("find Jev on this page", "go back to the inbox") goes to the model.
 # Each is one key chord, so nothing is typed and no text field is involved.
@@ -110,6 +111,8 @@ _BROWSER_NAMES = frozenset(
         "zen browser",
         "duckduckgo",
         "librewolf",
+        "tor browser",
+        "mullvad browser",
         "waterfox",
         "floorp",
         "vivaldi",
@@ -212,19 +215,45 @@ def match(
         rest = match_open[1]
         quoted = _quoted(rest)
         if quoted is not None or not any(c.isspace() for c in rest):
-            if link := instant_link(quoted or rest):
+            link = instant_link(quoted or rest)
+            # A dictated sentence ends in a full stop: "Open Amazon.com."
+            # Retry an unquoted bare name without one trailing period, and
+            # keep the result only when it is an https link to a host with a
+            # real TLD. Quoted addresses and anything with a path, query or
+            # fragment keep the period, which may belong to the address.
+            # App names win: "Notes." and "Safari.app." are no host, so they
+            # stay app names below. The retry runs before accepting a
+            # scheme-like reading ("example.org:8443." reads as a scheme).
+            if (
+                quoted is None
+                and rest.endswith(".")
+                and not any(c in rest for c in "/#?")
+                and (link is None or not link.startswith("https://"))
+            ):
+                retry = instant_link(rest[:-1])
+                if retry is not None and retry.startswith("https://"):
+                    link = retry
+            if link:
                 return Intent("open", text=link)
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
     low = s.lower()
-    verb, _, rest = s.partition(" ")
-    verb = verb.lower()
-    rest = rest.strip()
+    # Split the verb on any whitespace run, not just a literal space: pasted
+    # or dictated text may carry a tab or nonbreaking space after the verb
+    # ("press\tcmd+t"), which must not send the command to the model (#422).
+    verb_match = re.match(r"^(\S+)(?:\s+(.*))?$", s, re.S)
+    if verb_match is None:
+        return None
+    verb = verb_match.group(1).lower()
+    rest = (verb_match.group(2) or "").strip()
 
     # Quoted words are text to act on, never a shortcut ("search 'undo'").
     if not any(q in s for q in "\"'“”‘«»"):
-        m = _SHORTCUT.match(low.lstrip("¡¿").strip())
+        # Dictation and some keyboards send decomposed accents ("atra" plus a
+        # combining acute), which the phrases below never match. Normalise
+        # only this copy: the text that gets typed must stay as it was sent.
+        m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
         if m and m.lastgroup:
             if m.lastgroup in BROWSER_ONLY and not is_browser(app):
                 # Not here, and not as anything else either: "open the find

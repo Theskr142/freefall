@@ -120,11 +120,12 @@ def test_continuous_requests_while_planning(monkeypatch, tmp_path, outcome, fast
 
 
 def test_takeover_follows_the_active_request(monkeypatch, tmp_path):
-    from freefall.act import backend, interrupt
+    from freefall.act import backend, focus, interrupt
     from freefall.audio import session
 
     monitors = []
     requests = []
+    front_app = object()
 
     def fake_start(monitor):
         monitors.append(monitor)
@@ -137,6 +138,7 @@ def test_takeover_follows_the_active_request(monkeypatch, tmp_path):
 
     async def run(brain, text):
         requests.append(brain)
+        assert brain.front_app is front_app
         assert brain.cfg.max_turns == cfg.turns_for("drive")
         if text == "second":
             monitors[0].handle("mouse_down", None, tagged=False)
@@ -150,6 +152,7 @@ def test_takeover_follows_the_active_request(monkeypatch, tmp_path):
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fixture"))
     monkeypatch.setattr(Capturer, "start", lambda c: c)
     monkeypatch.setattr(backend, "make_input_backend", lambda live: backend.DryRunBackend())
+    monkeypatch.setattr(focus, "make_front_app", lambda: front_app)
     monkeypatch.setattr(interrupt.UserInputMonitor, "start", fake_start)
     monkeypatch.setattr(interrupt.UserInputMonitor, "stop", lambda _: None)
     monkeypatch.setattr(session, "run_continuous", queue)

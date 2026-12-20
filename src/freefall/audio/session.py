@@ -10,7 +10,7 @@ from sys import platform
 
 import httpx
 
-from ..config import Config, _is_loopback
+from ..config import Config, _is_loopback, split_spec
 from ..decide import Decider
 from ..safety import KillSwitch
 from .desktop import desktop_unlocked
@@ -25,7 +25,7 @@ _DECISION_FAILURE = "voice decision failed. Freefall could not tell if you were 
 _STOP = re.compile(r"(?:free[ -]?fall[\s,.:;!?–—]+)?stop(?: listening)?[.!?]*", re.IGNORECASE)
 
 
-def continuous_source_error(args) -> str | None:
+def continuous_source_error(args, cfg: Config) -> str | None:
     """Check before the live prompt and capture, and for direct session callers."""
     if args.voice_file is not None:
         if args.live:
@@ -34,6 +34,8 @@ def continuous_source_error(args) -> str | None:
             return "--voice-file needs a WAV file path"
     elif platform.startswith("linux"):
         return "Continuous microphone input is not supported on Linux yet."
+    if split_spec(cfg.stt)[0] == "off":
+        return "Continuous speech-to-text is off. Choose a speech model with --stt before starting voice input."
     return None
 
 
@@ -61,7 +63,7 @@ async def run_continuous(
 ) -> int:
     from . import VoicePipeline, make_stt, mic_chunks, wav_chunks
 
-    if error := continuous_source_error(args):
+    if error := continuous_source_error(args, cfg):
         out(error)
         return 2
 
