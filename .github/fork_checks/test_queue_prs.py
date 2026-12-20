@@ -60,22 +60,26 @@ class Selection(unittest.TestCase):
         current = subprocess.CompletedProcess([], 0, "a" * 40)
         other = pull(19)
         other["base"]["ref"] = "release/1"
-        with (patch.object(queue.subprocess, "run", return_value=current),
-              patch.object(queue.subprocess, "check_output", return_value="f" * 40) as git):
+        with (
+            patch.object(queue.subprocess, "run", return_value=current),
+            patch.object(queue.subprocess, "check_output", return_value="f" * 40) as git,
+        ):
             rows, _ = queue.plan([pull(), pull(18), other])
             queue.plan([pull()])
         self.assertEqual(tip.call_args_list, [call("main"), call("release/1"), call("main")])
-        self.assertEqual(git.call_args_list, [
-            call(["git", "merge-base", target * 40, "a" * 40], text=True) for target in "ccde"
-        ])
+        self.assertEqual(
+            git.call_args_list, [call(["git", "merge-base", target * 40, "a" * 40], text=True) for target in "ccde"]
+        )
         self.assertEqual([row["base"] for row in rows], ["f" * 40] * 3)
 
     @patch.object(queue, "upstream_tip")
     def test_no_target_fetch_for_checked_or_moved_heads(self, tip):
         with patch.object(queue, "checked", return_value=True):
             self.assertEqual(queue.plan([pull()])[0], [])
-        with (patch.object(queue, "checked", return_value=False),
-              patch.object(queue.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "d" * 40))):
+        with (
+            patch.object(queue, "checked", return_value=False),
+            patch.object(queue.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "d" * 40)),
+        ):
             self.assertEqual(queue.plan([pull()])[0], [])
         tip.assert_not_called()
 
@@ -83,8 +87,10 @@ class Selection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid target"):
             queue.upstream_tip("../invalid")
         ok = subprocess.CompletedProcess([], 0)
-        with (patch.object(queue.subprocess, "run", side_effect=[ok, subprocess.CalledProcessError(1, "git")]),
-              patch.object(queue.subprocess, "check_output") as resolve):
+        with (
+            patch.object(queue.subprocess, "run", side_effect=[ok, subprocess.CalledProcessError(1, "git")]),
+            patch.object(queue.subprocess, "check_output") as resolve,
+        ):
             with self.assertRaises(subprocess.CalledProcessError):
                 queue.upstream_tip("main")
             resolve.assert_not_called()
@@ -150,8 +156,11 @@ class Selection(unittest.TestCase):
     @patch.object(queue, "merge_base")
     def test_existing_checks_recover_pending_missing_or_stale_panels_only(self, merge_base, _):
         recover: list[dict] = []
-        manifest = {"17": {"head": "a" * 40, "run": 42}, "18": {"head": "b" * 40, "run": 42},
-                    "19": {"head": "a" * 40, "run": None}}
+        manifest = {
+            "17": {"head": "a" * 40, "run": 42},
+            "18": {"head": "b" * 40, "run": 42},
+            "19": {"head": "a" * 40, "run": None},
+        }
         rows, count = queue.plan([pull(n) for n in (17, 18, 19, 20)], recover=recover, reports=manifest)
         self.assertEqual((rows, count), ([], 4))
         self.assertEqual([item["number"] for item in recover], [18, 19, 20])
@@ -166,8 +175,10 @@ class Publishing(unittest.TestCase):
     @patch.object(queue, "api")
     def test_status_stays_on_the_fork(self, api, _):
         for result in ("success", "failure"):
-            jobs = [{"name": "PR 17 / Linux", "conclusion": "success"},
-                    {"name": "PR 17 / Windows", "conclusion": result}]
+            jobs = [
+                {"name": "PR 17 / Linux", "conclusion": "success"},
+                {"name": "PR 17 / Windows", "conclusion": result},
+            ]
             queue.publish([self.row], jobs, "run", {"17": "passed"})
             path, body = api.call_args.args
             self.assertEqual(path, f"repos/{queue.FORK}/statuses/{self.row['head']}")
@@ -177,8 +188,7 @@ class Publishing(unittest.TestCase):
     @patch.object(queue, "api")
     def test_interrupted_run_never_marked_complete(self, api, _):
         with self.assertRaises(RuntimeError):
-            queue.publish([self.row], [{"name": "PR 17 / Linux", "conclusion": "success"}], "run",
-                          {"17": "passed"})
+            queue.publish([self.row], [{"name": "PR 17 / Linux", "conclusion": "success"}], "run", {"17": "passed"})
         api.assert_not_called()
 
     @patch.object(queue, "append")
@@ -197,8 +207,9 @@ class Publishing(unittest.TestCase):
     @patch.object(queue, "api")
     def test_unverified_skips_fail_the_run_without_affecting_other_prs(self, api, summary):
         rows = [self.row, dict(self.row, number=18, head="c" * 40)]
-        jobs = [{"name": f"PR {n} / {platform}", "conclusion": "success"}
-                for n in (17, 18) for platform in queue.PLATFORMS]
+        jobs = [
+            {"name": f"PR {n} / {platform}", "conclusion": "success"} for n in (17, 18) for platform in queue.PLATFORMS
+        ]
         with self.assertRaisesRegex(RuntimeError, r"review for PRs \[17\]"):
             queue.publish(rows, jobs, "run", {"17": "review", "18": "passed"})
         self.assertEqual([item.args[1]["state"] for item in api.call_args_list], ["failure", "success"])

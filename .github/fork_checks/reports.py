@@ -25,15 +25,21 @@ PASSED = "No new test failures"
 
 
 def open_heads():
-    return {int(pr["number"]): sha(pr["head"]["sha"])
-            for pr in pages(f"repos/{UPSTREAM}/pulls?state=open&sort=created&direction=desc") if ours(pr)}
+    return {
+        int(pr["number"]): sha(pr["head"]["sha"])
+        for pr in pages(f"repos/{UPSTREAM}/pulls?state=open&sort=created&direction=desc")
+        if ours(pr)
+    }
 
 
 def previous_run(number, head):
     """Use only matching commit statuses from the fork's own Actions bot."""
     for item in pages(f"{REPO}/commits/{head}/statuses"):
-        if (item["context"] != context(number) or item["state"] not in ("success", "failure")
-                or (item.get("creator") or {}).get("login") != "github-actions[bot]"):
+        if (
+            item["context"] != context(number)
+            or item["state"] not in ("success", "failure")
+            or (item.get("creator") or {}).get("login") != "github-actions[bot]"
+        ):
             continue
         match = re.fullmatch(re.escape(WEB) + r"/actions/runs/([0-9]+)", item.get("target_url") or "")
         if match:
@@ -68,13 +74,16 @@ def paired_evidence(data, platform, added, conditional):
     operating_system = one(r"## Tests on (\w+)", data)
     if operating_system != {"Windows": "win32", "Linux": "linux"}[platform]:
         raise ValueError("Unexpected runner platform")
-    entries = re.findall(
-        r"(?m)^(?:[0-9T:.\-]+Z )?FFPAIR1 (passed|conditional) ([0-9a-f]{64})\r?$", data
-    )
+    entries = re.findall(r"(?m)^(?:[0-9T:.\-]+Z )?FFPAIR1 (passed|conditional) ([0-9a-f]{64})\r?$", data)
     passed = {key for state, key in entries if state == "passed"}
     pending = {key for state, key in entries if state == "conditional"}
-    if (len(entries) != data.count("FFPAIR1 ") or len(entries) != added + conditional
-            or len(passed) != added or len(pending) != conditional or passed & pending):
+    if (
+        len(entries) != data.count("FFPAIR1 ")
+        or len(entries) != added + conditional
+        or len(passed) != added
+        or len(pending) != conditional
+        or passed & pending
+    ):
         raise ValueError("Incomplete or ambiguous test identities")
     return Evidence(passed, pending)
 
@@ -83,10 +92,13 @@ def comparison(data, platform):
     before = one(r"\| Base \| (\d+) \| (\d+) \| (\d+) \|", data)
     after = one(r"\| Candidate \| (\d+) \| (\d+) \| (\d+) \|", data)
     new, shared, fixed, added = one(
-        r"New failures: (\d+)\*\* . (\d+) failing on both . (\d+) now passing . Added passes: (\d+)", data)
+        r"New failures: (\d+)\*\* . (\d+) failing on both . (\d+) now passing . Added passes: (\d+)", data
+    )
     missing, skips, conditional, excluded = one(
         r"(\d+) missing IDs . (\d+) (?:new skips|blocking skips . (\d+) conditional additions) . "
-        r"(\d+) desktop exclusions", data)
+        r"(\d+) desktop exclusions",
+        data,
+    )
     evidence = None
     if conditional != "":
         if int(added) > int(after[0]) or int(skips) + int(conditional) > int(after[2]):
@@ -102,22 +114,30 @@ def comparison(data, platform):
     if int(new):
         short = f"{after[0]} passed · {new} new failures · {shared} existing"
     added_label = "new test" if added == "1" else "new tests"
-    details = (f"{before[0]} passed on the base. {added} {added_label} passed. "
-               f"{after[2]} skipped or expected failures. {excluded} desktop checks excluded.")
+    details = (
+        f"{before[0]} passed on the base. {added} {added_label} passed. "
+        f"{after[2]} skipped or expected failures. {excluded} desktop checks excluded."
+    )
     if int(fixed):
         details += f" {fixed} previously failing tests passed."
     if int(missing) or int(skips):
         label = "blocking skips" if evidence is not None else "new skips"
         short = f"{new} new failures · {missing} missing IDs · {skips} {label}"
-        details += f" {after[0]} passed. {shared} failures were already present. Check for renamed or platform-specific tests."
+        details += (
+            f" {after[0]} passed. {shared} failures were already present. Check for renamed or platform-specific tests."
+        )
     return short, details, any(map(int, (new, missing, skips))), evidence
 
 
 @lru_cache(maxsize=128)
 def jobs_for(run_id):
     run = api(f"{REPO}/actions/runs/{run_id}")
-    if (run["head_repository"]["full_name"] != FORK or run["head_branch"] != "main"
-            or run["workflow_id"] != 455408456 or run["event"] not in ("schedule", "workflow_dispatch")):
+    if (
+        run["head_repository"]["full_name"] != FORK
+        or run["head_branch"] != "main"
+        or run["workflow_id"] != 455408456
+        or run["event"] not in ("schedule", "workflow_dispatch")
+    ):
         raise ValueError("Expected the fork's main-branch PR comparison workflow")
     return list(pages(f"{REPO}/actions/runs/{run_id}/jobs?filter=latest", "jobs"))
 
@@ -206,13 +226,16 @@ def render(number, head, verdict, base, rows, run_id=None):
         markdown += ["| Job log | Result | Details |", "| --- | --- | --- |"]
     for name, result, details, link in rows:
         markdown.append(f"| [{name}]({link}) | {result} | {details} |")
-    markdown += ["", "These Python checks run on the contributor fork and cover only the revision shown.",
-                 "Existing failures have the same test IDs on both revisions."]
+    markdown += [
+        "",
+        "These Python checks run on the contributor fork and cover only the revision shown.",
+        "Existing failures have the same test IDs on both revisions.",
+    ]
     height = 76 + 34 * len(rows)
     accent = {PASSED: "#146c48", REVIEW: "#a63726", PENDING: "#835604"}[verdict]
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="680" height="{height}" viewBox="0 0 680 {height}" role="img">',
-        f'<title>{subtitle} · {verdict}</title>',
+        f"<title>{subtitle} · {verdict}</title>",
         f'<rect width="680" height="{height}" rx="10" fill="#f3f6f9"/>',
         '<g font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f3145">',
         f'<circle cx="21" cy="24" r="5" fill="{accent}"/>',
@@ -223,8 +246,8 @@ def render(number, head, verdict, base, rows, run_id=None):
         y = 68 + i * 34
         svg += [
             f'<path d="M18 {y}h644" stroke="#d4dde7"/>',
-            f'<text x="18" y="{y+23}" font-weight="bold">{html.escape(name)}</text>',
-            f'<text x="218" y="{y+23}">{html.escape(result)}</text>',
+            f'<text x="18" y="{y + 23}" font-weight="bold">{html.escape(name)}</text>',
+            f'<text x="218" y="{y + 23}">{html.escape(result)}</text>',
         ]
     return {"README.md": "\n".join(markdown) + "\n", "checks.svg": "\n".join(svg + ["</g></svg>"]) + "\n"}
 
@@ -244,6 +267,7 @@ def snapshot():
 
 def only_new_panels(previous_tree, current_tree, files):
     """A PR can gain a placeholder while the Actions job is collecting results."""
+
     def roots(tree):
         listing = api(f"{REPO}/git/trees/{sha(tree)}")
         if listing["truncated"]:
@@ -262,23 +286,35 @@ def only_new_panels(previous_tree, current_tree, files):
 
 def publish(files, previous, base_tree, *, retries=2):
     # Preserve every unmodified report, including historical links from closed PRs.
-    payload = {"tree": [
-        {"path": name, "mode": "100644", "type": "blob", "content": content}
-        for name, content in sorted(files.items())
-    ]}
+    payload = {
+        "tree": [
+            {"path": name, "mode": "100644", "type": "blob", "content": content}
+            for name, content in sorted(files.items())
+        ]
+    }
     if base_tree:
         payload["base_tree"] = base_tree
     tree = sha(api(f"{REPO}/git/trees", payload)["sha"])
     if tree == base_tree:
         print("Reports already up to date")
         return
-    commit = sha(api(f"{REPO}/git/commits", {
-        "message": MESSAGE, "tree": tree, "parents": [previous] if previous else [],
-    })["sha"])
+    commit = sha(
+        api(
+            f"{REPO}/git/commits",
+            {
+                "message": MESSAGE,
+                "tree": tree,
+                "parents": [previous] if previous else [],
+            },
+        )["sha"]
+    )
     if previous:
         try:
-            subprocess.run(["gh", "api", "--method", "PATCH", f"{REPO}/git/refs/heads/{REPORT}", "--input", "-"],
-                           input=json.dumps({"sha": commit, "force": False}).encode(), check=True)
+            subprocess.run(
+                ["gh", "api", "--method", "PATCH", f"{REPO}/git/refs/heads/{REPORT}", "--input", "-"],
+                input=json.dumps({"sha": commit, "force": False}).encode(),
+                check=True,
+            )
         except subprocess.CalledProcessError:
             if not retries:
                 raise
@@ -297,13 +333,21 @@ def publish(files, previous, base_tree, *, retries=2):
 
 
 def index(heads, manifest):
-    lines = ["# Freefall fork checks", "", "Each report covers the commit shown and links to its job logs.", "",
-             "| Pull request | Commit | Python comparison |", "|---|---|---|"]
+    lines = [
+        "# Freefall fork checks",
+        "",
+        "Each report covers the commit shown and links to its job logs.",
+        "",
+        "| Pull request | Commit | Python comparison |",
+        "|---|---|---|",
+    ]
     for number in sorted(heads, reverse=True):
         row = manifest.get(str(number))
         if row and row["head"] == heads[number]:
-            lines.append(f"| [#{number}](https://github.com/{UPSTREAM}/pull/{number}) "
-                         f"| {row['head'][:8]} | [{row['verdict']}](./{number}/README.md) |")
+            lines.append(
+                f"| [#{number}](https://github.com/{UPSTREAM}/pull/{number}) "
+                f"| {row['head'][:8]} | [{row['verdict']}](./{number}/README.md) |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -318,8 +362,9 @@ def refresh(source, selected):
         head = heads[number]
         run = None
         expected_base = None
-        if source == "sync" or (source == "pending" and batch[number].get("restore")
-                               and sha(batch[number]["head"]) == head):
+        if source == "sync" or (
+            source == "pending" and batch[number].get("restore") and sha(batch[number]["head"]) == head
+        ):
             run = previous_run(number, head)
         elif source != "pending" and sha(batch[number]["head"]) == head:
             run = int(source)

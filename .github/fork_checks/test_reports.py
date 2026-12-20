@@ -12,8 +12,12 @@ import reports as report
 
 HEAD = "a" * 40
 BASE = "b" * 40
-RUN = {"head_branch": "main", "head_repository": {"full_name": report.FORK},
-       "workflow_id": 455408456, "event": "schedule"}
+RUN = {
+    "head_branch": "main",
+    "head_repository": {"full_name": report.FORK},
+    "workflow_id": 455408456,
+    "event": "schedule",
+}
 LOG = f"""
   HEAD_SHA: {HEAD}
   BASE: {BASE}
@@ -30,12 +34,16 @@ Advisory only. **0 new findings**
 
 def collect(log=LOG, head=HEAD, conclusion="success", run=RUN):
     report.jobs_for.cache_clear()
-    jobs = [{"name": "PR 350 / " + platform, "id": index, "status": "completed", "conclusion": conclusion}
-            for index, platform in enumerate(report.PLATFORMS)]
+    jobs = [
+        {"name": "PR 350 / " + platform, "id": index, "status": "completed", "conclusion": conclusion}
+        for index, platform in enumerate(report.PLATFORMS)
+    ]
     jobs.append({"name": "PR 351 / Linux", "id": 3, "status": "completed", "conclusion": "failure"})
-    with (patch.object(report, "api", return_value=run),
-          patch.object(report, "pages", return_value=jobs),
-          patch.object(report, "job_logs", return_value=log)):
+    with (
+        patch.object(report, "api", return_value=run),
+        patch.object(report, "pages", return_value=jobs),
+        patch.object(report, "job_logs", return_value=log),
+    ):
         return report.collect(350, 1, head)
 
 
@@ -45,16 +53,21 @@ def paired_log(os_name, passed=(), conditional=(), blocking=0):
     )
     skipped = 1 + len(conditional) + blocking
     log = log.replace("| Candidate | 17 | 2 | 1 |", f"| Candidate | {15 + len(passed)} | 2 | {skipped} |")
-    proof = [f"FFPAIR1 {kind} {value}" for kind, ids in (("passed", passed), ("conditional", conditional))
-             for value in ids]
+    proof = [
+        f"FFPAIR1 {kind} {value}" for kind, ids in (("passed", passed), ("conditional", conditional)) for value in ids
+    ]
     return "\n".join([*proof, f"## Tests on {os_name}", log])
 
 
 def pair(windows, linux, require_paired=True):
-    jobs = [{"name": "PR 373 / " + platform, "id": i, "status": "completed", "conclusion": "success"}
-            for i, platform in enumerate(report.PLATFORMS)]
-    with (patch.object(report, "jobs_for", return_value=jobs),
-          patch.object(report, "job_logs", side_effect=[windows, linux])):
+    jobs = [
+        {"name": "PR 373 / " + platform, "id": i, "status": "completed", "conclusion": "success"}
+        for i, platform in enumerate(report.PLATFORMS)
+    ]
+    with (
+        patch.object(report, "jobs_for", return_value=jobs),
+        patch.object(report, "job_logs", side_effect=[windows, linux]),
+    ):
         return report.collect(373, 1, HEAD, BASE, require_paired=require_paired)
 
 
@@ -70,8 +83,9 @@ class PublicationTests(TestCase):
         self.entries[self.new_tree] = dict(self.entries[self.old_tree], **{"449": "6" * 40})
         self.failed = subprocess.CalledProcessError(1, ["update-ref"])
         self.update = self.enterContext(patch.object(report.subprocess, "run", side_effect=[self.failed, None]))
-        self.snapshot = self.enterContext(patch.object(report, "snapshot",
-                                                      return_value=(self.current, self.new_tree, {})))
+        self.snapshot = self.enterContext(
+            patch.object(report, "snapshot", return_value=(self.current, self.new_tree, {}))
+        )
         self.enterContext(patch.object(report, "api", side_effect=self.api))
 
     def api(self, path, data=None):
@@ -79,10 +93,18 @@ class PublicationTests(TestCase):
             self.created.append((path, data))
             return {"sha": f"{100 + len(self.created):040x}"}
         entries = self.entries[path.rsplit("/", 1)[1]]
-        return {"truncated": False,
-                "tree": [{"path": name, "type": "tree" if name.isdecimal() else "blob",
-                          "mode": "040000" if name.isdecimal() else "100644", "sha": value}
-                         for name, value in entries.items()]}
+        return {
+            "truncated": False,
+            "tree": [
+                {
+                    "path": name,
+                    "type": "tree" if name.isdecimal() else "blob",
+                    "mode": "040000" if name.isdecimal() else "100644",
+                    "sha": value,
+                }
+                for name, value in entries.items()
+            ],
+        }
 
     def test_race_with_an_unrelated_placeholder_reuses_latest_tree_and_parent(self):
         report.publish(self.files, self.previous, self.old_tree)
@@ -139,8 +161,10 @@ class PublicationTests(TestCase):
                 obj["truncated"] = True
             return obj
 
-        with (patch.object(report, "api", side_effect=incomplete),
-              self.assertRaisesRegex(ValueError, "Incomplete report tree")):
+        with (
+            patch.object(report, "api", side_effect=incomplete),
+            self.assertRaisesRegex(ValueError, "Incomplete report tree"),
+        ):
             report.publish(self.files, self.previous, self.old_tree)
         self.update.assert_called_once()
 
@@ -172,16 +196,21 @@ class PairedTests(TestCase):
         prefix = "2026-12-15T17:59:20.9859937Z "
         win = paired_log("win32", [self.a, self.b])
         linux = paired_log("linux", conditional=[self.b, self.a])
+
         def hosted(data):
             return "\r\n".join(prefix + line for line in data.splitlines())
+
         result = pair(hosted(win), hosted(linux))
         self.assertEqual(result[0], report.PASSED)
         self.assertIn("2", result[2][1][2])
 
     def test_review_if_missing_on_peer_skipped_on_both_or_wrong_parameter(self):
         linux = paired_log("linux", conditional=[self.a])
-        for win in (paired_log("win32"), paired_log("win32", conditional=[self.a]),
-                    paired_log("win32", passed=[self.b])):
+        for win in (
+            paired_log("win32"),
+            paired_log("win32", conditional=[self.a]),
+            paired_log("win32", passed=[self.b]),
+        ):
             verdict, _, rows = pair(win, linux)
             self.assertEqual(verdict, report.REVIEW)
             self.assertIn("unverified", rows[1][1])
@@ -194,12 +223,17 @@ class PairedTests(TestCase):
     def test_never_accept_ambiguous_missing_or_duplicate_proof(self):
         win = paired_log("win32", [self.a])
         linux = paired_log("linux", conditional=[self.a])
-        for broken in (win.replace(self.a, ""), win.replace(self.a, "x" * 64),
-                       win + f"\nFFPAIR1 passed {self.a}",
-                       paired_log("win32", [self.a, self.a]),
-                       paired_log("win32", [self.a], [self.a]),
-                       win.replace("on win32", "on linux"), win.replace("Added passes: 1", "Added passes: 0"),
-                       win.replace("0 blocking skips", "1 new skips"), LOG):
+        for broken in (
+            win.replace(self.a, ""),
+            win.replace(self.a, "x" * 64),
+            win + f"\nFFPAIR1 passed {self.a}",
+            paired_log("win32", [self.a, self.a]),
+            paired_log("win32", [self.a], [self.a]),
+            win.replace("on win32", "on linux"),
+            win.replace("Added passes: 1", "Added passes: 0"),
+            win.replace("0 blocking skips", "1 new skips"),
+            LOG,
+        ):
             with self.subTest(case=broken[:80]), self.assertRaises(ValueError):
                 pair(broken, linux)
 
@@ -257,8 +291,12 @@ class ReportTests(TestCase):
             self.assertEqual(api.call_args.args[1]["base_tree"], BASE)
 
     def test_status_matches_repository_bot_and_pr(self):
-        status = {"context": report.context(27), "state": "failure", "creator": {"login": "github-actions[bot]"},
-                  "target_url": f"{report.WEB}/actions/runs/41"}
+        status = {
+            "context": report.context(27),
+            "state": "failure",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": f"{report.WEB}/actions/runs/41",
+        }
         with patch.object(report, "pages", return_value=[status]):
             self.assertEqual(report.previous_run(27, HEAD), 41)
             self.assertIsNone(report.previous_run(28, HEAD))
@@ -267,8 +305,11 @@ class ReportTests(TestCase):
 
     def test_different_baseline_is_rejected(self):
         jobs = [{"name": "PR 78 / Windows", "id": 1, "status": "completed", "conclusion": "success"}]
-        with (patch.object(report, "jobs_for", return_value=jobs), patch.object(report, "job_logs", return_value=LOG),
-              self.assertRaisesRegex(ValueError, "Mixed baselines")):
+        with (
+            patch.object(report, "jobs_for", return_value=jobs),
+            patch.object(report, "job_logs", return_value=LOG),
+            self.assertRaisesRegex(ValueError, "Mixed baselines"),
+        ):
             report.collect(78, 1, HEAD, expected_base="d" * 40)
 
 
@@ -332,26 +373,43 @@ class BatchTests(TestCase):
             3: paired_log("win32", passed=["2" * 64]),
             4: paired_log("linux", conditional=["1" * 64]),
         }
-        jobs = [{"name": f"PR {row['number']} / {platform}", "status": "completed", "conclusion": "success",
-                 "id": 2 * i + j} for i, row in enumerate(rows) for j, platform in enumerate(report.PLATFORMS, 1)]
-        with (patch.object(report, "jobs_for", return_value=jobs),
-              patch.object(report, "job_logs", side_effect=logs.__getitem__)):
+        jobs = [
+            {
+                "name": f"PR {row['number']} / {platform}",
+                "status": "completed",
+                "conclusion": "success",
+                "id": 2 * i + j,
+            }
+            for i, row in enumerate(rows)
+            for j, platform in enumerate(report.PLATFORMS, 1)
+        ]
+        with (
+            patch.object(report, "jobs_for", return_value=jobs),
+            patch.object(report, "job_logs", side_effect=logs.__getitem__),
+        ):
             decisions = report.refresh("42", rows)
         files = self.publish.call_args.args[0]
         self.assertIn("passed on Windows", files["17/README.md"])
         self.assertIn("unverified", files["19/checks.svg"])
-        with (patch.object(queue, "api") as post, patch.object(queue, "append"),
-              self.assertRaisesRegex(RuntimeError, r"review for PRs \[19\]")):
+        with (
+            patch.object(queue, "api") as post,
+            patch.object(queue, "append"),
+            self.assertRaisesRegex(RuntimeError, r"review for PRs \[19\]"),
+        ):
             queue.publish(rows, jobs, "run", json.loads(json.dumps(decisions)))
-        self.assertEqual([(c.args[1]["context"], c.args[1]["state"]) for c in post.call_args_list],
-                         [(queue.context(17), "success"), (queue.context(19), "failure")])
+        self.assertEqual(
+            [(c.args[1]["context"], c.args[1]["state"]) for c in post.call_args_list],
+            [(queue.context(17), "success"), (queue.context(19), "failure")],
+        )
 
     def test_repair_uses_saved_jobs_without_marking_new_work_green(self):
         self.selection[0]["restore"] = True
         self.selection[2]["restore"] = True
         self.before[19] = self.after[19] = "d" * 40
-        with (patch.object(report, "collect", return_value=collect()) as get,
-              patch.object(report, "previous_run", return_value=57) as status):
+        with (
+            patch.object(report, "collect", return_value=collect()) as get,
+            patch.object(report, "previous_run", return_value=57) as status,
+        ):
             report.refresh("pending", self.selection)
         status.assert_called_once_with(17, HEAD)
         get.assert_called_once_with(17, 57, HEAD, None)
@@ -368,9 +426,11 @@ class BatchTests(TestCase):
                 raise ValueError("Incomplete")
             return good
 
-        with (patch.object(report, "collect", side_effect=evidence),
-              patch.object(report, "previous_run", side_effect=lambda n, h: n if n != 17 else None),
-              self.assertRaisesRegex(RuntimeError, "18")):
+        with (
+            patch.object(report, "collect", side_effect=evidence),
+            patch.object(report, "previous_run", side_effect=lambda n, h: n if n != 17 else None),
+            self.assertRaisesRegex(RuntimeError, "18"),
+        ):
             report.refresh("sync", [])
         files = self.publish.call_args.args[0]
         self.assertIn(report.PENDING, files["17/checks.svg"])

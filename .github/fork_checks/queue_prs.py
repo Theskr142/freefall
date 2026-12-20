@@ -55,8 +55,7 @@ def context(number):
 
 def checked(number, head):
     statuses = pages(f"repos/{FORK}/commits/{head}/statuses")
-    return any(item["context"] == context(number) and item["state"] in ("success", "failure")
-               for item in statuses)
+    return any(item["context"] == context(number) and item["state"] in ("success", "failure") for item in statuses)
 
 
 def needs_platform_recheck(number, head, saved):
@@ -67,7 +66,9 @@ def needs_platform_recheck(number, head, saved):
     # or "unverified", so this can only select the old comparison format.
     report = subprocess.run(
         ["git", "show", f"refs/remotes/origin/pr-results:{number}/README.md"],
-        capture_output=True, encoding="utf-8", check=False,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
     )
     if report.returncode or f"/commit/{head})" not in report.stdout:
         return False
@@ -84,8 +85,9 @@ def upstream_tip(branch):
     ref = "refs/heads/" + branch
     if subprocess.run(["git", "check-ref-format", ref], check=False).returncode:
         raise ValueError("Invalid target branch")
-    subprocess.run(["git", "fetch", "--no-tags", "--no-recurse-submodules",
-                    f"https://github.com/{UPSTREAM}.git", ref], check=True)
+    subprocess.run(
+        ["git", "fetch", "--no-tags", "--no-recurse-submodules", f"https://github.com/{UPSTREAM}.git", ref], check=True
+    )
     return sha(subprocess.check_output(["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], text=True).strip())
 
 
@@ -95,7 +97,9 @@ def merge_base(pr, targets):
     head = sha(pr["head"]["sha"])
     if subprocess.run(["git", "check-ref-format", ref], check=False).returncode:
         raise ValueError("Invalid branch")
-    current = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True, check=False)
+    current = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True, check=False
+    )
     if current.returncode or current.stdout.strip() != head:
         return None  # Branch moved since checkout. Pick it up on the next scan.
     branch = pr["base"]["ref"]
@@ -166,8 +170,11 @@ def discover():
     rows, scanned = plan(pulls, requested, recover=recover, reports=reports)
     append("GITHUB_OUTPUT", "rows=" + json.dumps(rows, separators=(",", ":")))
     append("GITHUB_OUTPUT", "panels=" + json.dumps(rows + recover, separators=(",", ":")))
-    append("GITHUB_STEP_SUMMARY", f"## Fork checks\n\nScanned {scanned} open PRs from {OWNER}. "
-           f"Selected {len(rows)} revisions.\n\n" + " · ".join(map(link, rows)))
+    append(
+        "GITHUB_STEP_SUMMARY",
+        f"## Fork checks\n\nScanned {scanned} open PRs from {OWNER}. "
+        f"Selected {len(rows)} revisions.\n\n" + " · ".join(map(link, rows)),
+    )
     print(f"Scanned {scanned} matching PRs. Selected {len(rows)}. Recovering {len(recover)} reports.")
 
 
@@ -195,15 +202,21 @@ def publish(rows, jobs, run, decisions):
         ok = jobs_passed and decision == "passed"
         if jobs_passed and not ok:
             review.append(number)
-        api(f"repos/{FORK}/statuses/{head}", {
-            "state": "success" if ok else "failure",
-            "context": context(number),
-            "description": "Regression, platform and safety checks passed. Lint and types advisory." if ok
-                           else "Review the fork's test and platform comparisons in the run summary.",
-            "target_url": run,
-        })
-        lines.append(f"| {link(row)} | {base[:8]} | [{head[:8]}](https://github.com/{FORK}/commit/{head}) "
-                     f"| {results[0]} | {results[1]} | {'Passed' if ok else 'Review needed'} |")
+        api(
+            f"repos/{FORK}/statuses/{head}",
+            {
+                "state": "success" if ok else "failure",
+                "context": context(number),
+                "description": "Regression, platform and safety checks passed. Lint and types advisory."
+                if ok
+                else "Review the fork's test and platform comparisons in the run summary.",
+                "target_url": run,
+            },
+        )
+        lines.append(
+            f"| {link(row)} | {base[:8]} | [{head[:8]}](https://github.com/{FORK}/commit/{head}) "
+            f"| {results[0]} | {results[1]} | {'Passed' if ok else 'Review needed'} |"
+        )
     append("GITHUB_STEP_SUMMARY", "\n".join(lines))
     if incomplete:
         raise RuntimeError(f"Missing jobs or comparison evidence for PRs {incomplete}. The next scan will retry.")
