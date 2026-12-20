@@ -606,6 +606,9 @@ def _read_config(
         raise ConfigError("data_dir cannot be blank (check FREEFALL_DATA_DIR or the config file)")
     if not cfg.runs_dir.strip():
         raise ConfigError("runs_dir cannot be blank (check --runs-dir, FREEFALL_RUNS_DIR or the config file)")
+    # NaN and infinity can reduce the capture loop's wait to zero.
+    if not math.isfinite(cfg.fps):
+        raise ConfigError("fps must be finite (check --fps, FREEFALL_FPS or the config file)")
     # A zero-length deque silently drops every frame. A turn needs at least one.
     if not 1 <= cfg.ring_size <= sys.maxsize:
         raise ConfigError(

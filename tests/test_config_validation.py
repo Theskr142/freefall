@@ -64,6 +64,45 @@ def test_integer_is_accepted_for_a_float_field(tmp_path):
     assert cfg.fps == 4.0 and isinstance(cfg.fps, float)
 
 
+@pytest.mark.parametrize(
+    "source, value", [("toml", "nan"), ("env", "inf"), ("cli", "nan"), ("cli", "-inf"), ("cli", "1e309")]
+)
+def test_nonfinite_fps_is_rejected_before_run_starts(tmp_path, monkeypatch, capsys, source, value):
+    from freefall import cli
+
+    async def unexpected_run(*args):
+        pytest.fail("invalid fps reached run setup")
+
+    monkeypatch.setattr(cli, "_run_async", unexpected_run)
+    monkeypatch.delenv("FREEFALL_FPS", raising=False)
+    path = write(tmp_path, f"fps = {value}\n" if source == "toml" else "")
+    args = ["run", "--config", str(path), "--dry-run", "--text", "test"]
+    if source == "env":
+        monkeypatch.setenv("FREEFALL_FPS", value)
+    if source == "cli":
+        args.append(f"--fps={value}")
+
+    assert cli.main(args) == 2
+    err = capsys.readouterr().err
+    setting = "FREEFALL_FPS" if source == "env" else "fps"
+    assert setting in err and "finite" in err and "Traceback" not in err
+
+
+def test_fps_validation_respects_override_order(tmp_path, monkeypatch):
+    path = write(tmp_path, "fps = inf\n")
+    monkeypatch.setenv("FREEFALL_FPS", "3.5")
+    assert load_config(path).fps == 3.5
+    assert load_config(path, overrides={"fps": 2}).fps == 2.0
+    monkeypatch.delenv("FREEFALL_FPS")
+    assert load_config(path, overrides={"fps": 2}).fps == 2.0
+
+
+def test_invalid_fps_environment_is_rejected_even_with_an_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEFALL_FPS", "nan")
+    with pytest.raises(ConfigError, match="FREEFALL_FPS must be a finite number"):
+        load_config(write(tmp_path, ""), overrides={"fps": 2})
+
+
 def test_env_list_ignores_spaces_around_commas(tmp_path, monkeypatch):
     """A space after a comma is how people write lists. The second id was
     stored as " com.two", which never matches the real bundle id, so that
