@@ -4,6 +4,7 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
+| [#2540](https://github.com/walidboulanouar/freefall/pull/2540) | 0d1b73dd | [Awaiting checks](./2540/README.md) |
 | [#2533](https://github.com/walidboulanouar/freefall/pull/2533) | eafba2e0 | [Review needed](./2533/README.md) |
 | [#2486](https://github.com/walidboulanouar/freefall/pull/2486) | 57fca20e | [Review needed](./2486/README.md) |
 | [#2485](https://github.com/walidboulanouar/freefall/pull/2485) | 0eaaa55a | [Review needed](./2485/README.md) |
