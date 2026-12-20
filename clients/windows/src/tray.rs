@@ -626,7 +626,7 @@ mod tests {
     fn only_this_trays_entry_is_taken_away() {
         let tray = Path::new(TRAY);
         // Another copy of the tray (an older build in another folder) keeps its entry.
-        let other = "\"C:\\Users\\me\\AppData\\Local\\Programs\\Freefall\\freefall-tray.exe\"";
+        let other = "\"C:\\Other Build\\Freefall\\freefall-tray.exe\"";
         let mut e = FakeEntry {
             run: Some(other.into()),
             approved: Some(vec![3]),
