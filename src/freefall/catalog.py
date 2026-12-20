@@ -71,8 +71,27 @@ class Catalog:
 
 
 # ------------------------------------------------------------------ parsing
+def _object(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("expected a catalog object")
+    return value
+
+
+def _context(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("expected a context length")
+    size = int(value)
+    if size < 0:
+        raise ValueError("negative context length")
+    return size
+
+
 def _openrouter(entry: dict[str, Any]) -> Model | None:
-    arch = entry.get("architecture") or {}
+    arch = _object(entry.get("architecture"))
     inputs = arch.get("input_modalities") or []
     outputs = arch.get("output_modalities") or ["text"]
     if "text" not in outputs:
@@ -83,7 +102,7 @@ def _openrouter(entry: dict[str, Any]) -> Model | None:
         name=str(entry.get("name") or entry["id"]),
         vision="image" in inputs,
         tools="tools" in params,
-        context=int(entry.get("context_length") or 0),
+        context=_context(entry.get("context_length")),
     )
 
 
@@ -91,7 +110,7 @@ def _vercel(entry: dict[str, Any]) -> Model | None:
     if entry.get("type", "language") != "language":
         return None
     tags = entry.get("tags") or []
-    mods = entry.get("modalities") or {}
+    mods = _object(entry.get("modalities"))
     if "text" not in (mods.get("output") or ["text"]):
         return None
     return Model(
@@ -99,7 +118,7 @@ def _vercel(entry: dict[str, Any]) -> Model | None:
         name=str(entry.get("name") or entry["id"]),
         vision="vision" in tags or "image" in (mods.get("input") or []),
         tools="tool-use" in tags or "tools" in (entry.get("supported_parameters") or []),
-        context=int(entry.get("context_window") or 0),
+        context=_context(entry.get("context_window")),
     )
 
 
@@ -111,15 +130,20 @@ def parse(vendor: str, body: Any) -> list[Model]:
     if not isinstance(data, list):
         raise CatalogError(f"{vendor} catalog: no model list in the answer")
     out = []
+    parsed = False
     for entry in data:
-        if not isinstance(entry, dict) or not entry.get("id"):
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
             continue
         try:
             model = PARSERS[vendor](entry)
         except (TypeError, ValueError):
             continue
+        # A well-formed but unsupported model returns None. That is still a valid response.
+        parsed = True
         if model:
             out.append(model)
+    if data and not parsed:
+        raise CatalogError(f"{vendor} catalog: all model entries are malformed")
     return sorted(out, key=lambda m: m.id)
 
 
@@ -233,8 +257,12 @@ def load(
     transport: httpx.BaseTransport | None = None,
     tested_path: Path | None = None,
 ) -> Catalog:
-    """The catalog for `vendor`: from the cache when under 24 h old (unless
-    `refresh`), else from the network, else the stale cache with its date."""
+    """Use a cached catalog under 24 hours old unless `refresh` is set.
+
+    A nonempty list of entirely malformed rows counts as a failed refresh.
+    On failure, return the saved catalog with its original date or raise
+    `CatalogError` if there is no cached copy.
+    """
     url = catalog_url(vendor, cfg)
     path = cache_path(cfg, vendor, url=url)
     cached = _read_cache(path)
@@ -250,7 +278,7 @@ def load(
                 raise CatalogError(
                     f"could not fetch the {vendor} catalog ({reason}) and there is no cached copy"
                 ) from None
-            cat = Catalog(vendor, cached[1], cached[0], f"stale cache (network failed: {reason})")
+            cat = Catalog(vendor, cached[1], cached[0], f"stale cache (refresh failed: {reason})")
         else:
             cat = Catalog(vendor, models, t, "network")
             try:
