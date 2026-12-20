@@ -6,13 +6,14 @@
 //! Also: a full-screen frame, and the hooks seeing Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
-//! FREEFALL_WINDOWS_E2E=1 (CI sets it). The fixture test uses FREEFALL_PYTHON
-//! or the python on PATH. That interpreter must have the brain installed.
+//! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once. With
+//! it set, the Private-mode test needs FREEFALL_PYTHON pointing at a Python
+//! with the brain installed, and fails without it rather than skipping.
 #![cfg(windows)]
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
@@ -64,13 +65,16 @@ fn lines(child: &mut Child) -> Receiver<String> {
 }
 
 /// The real brain with the scripted fake model, reading its replies from `script`.
-fn brain(script: &Path) -> (Proc, String) {
-    // setup-python puts the interpreter on PATH across CI steps. A shell export lasts one step.
-    let python = std::env::var_os("FREEFALL_PYTHON").unwrap_or_else(|| "python".into());
+/// Only called once `enabled()`: with FREEFALL_WINDOWS_E2E=1 a missing
+/// FREEFALL_PYTHON fails the test, so a CI step without it cannot pass by
+/// skipping.
+fn brain(script: &PathBuf) -> (Proc, String) {
+    let python = std::env::var("FREEFALL_PYTHON")
+        .expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON: a Python with the brain installed");
     let root = repo();
     let data = root.join(".scratch").join("fake-brain-windows");
     std::fs::create_dir_all(&data).unwrap();
-    let child = Command::new(python)
+    let mut child = Command::new(python)
         .arg(root.join("clients").join("scripts").join("fake_brain.py"))
         .args(["--provider", "fake:scripted", "--data-dir"])
         .arg(&data)
@@ -84,18 +88,17 @@ fn brain(script: &Path) -> (Proc, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("start the fake brain with FREEFALL_PYTHON or python on PATH");
-    let mut brain = Proc(child);
-    let rx = lines(&mut brain.0);
+        .expect("start the fake brain");
+    let rx = lines(&mut child);
     let line = rx
         .recv_timeout(Duration::from_secs(30))
-        .expect("fake brain printed no port; set FREEFALL_PYTHON to a Python with the brain installed");
+        .expect("fake brain printed no port");
     let port = line
         .trim()
         .strip_prefix("PORT ")
         .unwrap_or_else(|| panic!("fake brain said {line:?}"))
         .to_string();
-    (brain, format!("ws://127.0.0.1:{port}/v1/session"))
+    (Proc(child), format!("ws://127.0.0.1:{port}/v1/session"))
 }
 
 struct Fixture {
@@ -215,7 +218,9 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     };
     assert_eq!(target.pid, fx.pid);
 
-    let mut b = win::backends(Some(target)).unwrap();
+    // A Background session: focus-stealing UIA actions are refused (#747);
+    // typing (SetValue) and pressing (Invoke) still run.
+    let mut b = win::backends(Some(target), true).unwrap();
     let trees = Rc::new(RefCell::new(Vec::new()));
     let reads = Rc::new(RefCell::new(Vec::new()));
     let frames = Rc::new(RefCell::new(Vec::new()));
@@ -328,11 +333,15 @@ fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
         return;
     }
+    // Each step is logged first, so a crash in native code names its call.
+    eprintln!("capture e2e: backends");
     win::init().unwrap();
-    let mut b = win::backends(None).unwrap();
+    let mut b = win::backends(None, false).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
+    eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
     let f = b.capture.grab(1, &plan).unwrap();
+    eprintln!("capture e2e: frame {}x{}", f.width, f.height);
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
@@ -401,7 +410,7 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
         }
     };
     assert_eq!(target.pid, fx.pid);
-    let mut b = win::backends(Some(target)).unwrap();
+    let mut b = win::backends(Some(target), false).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
 
