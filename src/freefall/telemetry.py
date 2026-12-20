@@ -7,8 +7,10 @@ sizes and timestamps. Typed text is stored, so treat runs/ as private.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sys
 import time
 import uuid
 from codecs import BOM_UTF8
@@ -39,13 +41,35 @@ class Telemetry:
         if not self._fh:
             return
         rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}
-        self._fh.write(json.dumps(rec, default=str) + "\n")
-        self._fh.flush()
+        line = json.dumps(rec, default=str) + "\n"
+        try:
+            self._fh.write(line)
+            self._fh.flush()
+        except OSError as exc:
+            # The run log only records the session: a full disk or a lost
+            # folder must not end the task it describes. Stop writing for good,
+            # so the file keeps every whole record before this one and at most
+            # an unterminated last line, and say so once (the path, no record).
+            fh, self._fh = self._fh, None
+            with contextlib.suppress(OSError):
+                fh.close()
+            self._warn("stopped: cannot write", exc)
 
     def close(self) -> None:
-        if self._fh:
-            self._fh.close()
-            self._fh = None
+        fh, self._fh = self._fh, None
+        if not fh:
+            return
+        try:
+            fh.close()
+        except OSError as exc:
+            # Every record was already flushed, but some systems (a network
+            # drive, a disk removed at the end) report a delayed write error
+            # only here. The session's outcome stands: say so once.
+            self._warn("may be incomplete: cannot close", exc)
+
+    def _warn(self, what: str, exc: OSError) -> None:
+        with contextlib.suppress(OSError):  # a stderr that is gone too
+            print(f"run log {what} {self.path}: {exc.strerror or exc}", file=sys.stderr, flush=True)
 
 
 class RunRecordError(ValueError):
