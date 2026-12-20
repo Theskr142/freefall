@@ -105,6 +105,8 @@ def _config_from_args(args) -> Config:
     try:
         cfg.stt_language = normalize_language(cfg.stt_language)
     except ValueError as exc:
+        if getattr(args, "stt_language", None) is None:
+            raise ConfigError(f"stt_language (check FREEFALL_STT_LANGUAGE or the config file): {exc}") from None
         raise SystemExit(str(exc)) from None
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
