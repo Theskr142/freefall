@@ -52,6 +52,29 @@ def jpeg(w=1280, h=831):
     return b.getvalue()
 
 
+@pytest.mark.parametrize(
+    "target, other, label",
+    [
+        ("保存 button", "取消", "保存"),
+        ("СОХРАНИТЬ", "Отмена", "Сохранить"),
+        ("Cafe\u0301", "Cafe", "Café"),
+        ("दीन", "दिन", "दीन"),  # The vowel signs distinguish the two labels.
+        ("Plan保存", "Plan取消", "Plan保存"),
+    ],
+)
+def test_match_ax_preserves_unicode_labels(target, other, label):
+    first = dict(role="AXButton", title=other, x=20, y=10, w=60, h=20)
+    second = dict(first, title=label, y=40)
+    match = match_ax(target, [first, second])
+    assert match and match[0] is second
+    assert match_ax(target, [first]) is None
+
+
+def test_match_ax_ignores_a_shared_emoji_variation_selector():
+    warning = dict(role="AXButton", title="⚠\ufe0f", x=20, y=10, w=60, h=20)
+    assert match_ax("❤\ufe0f", [warning]) is None
+
+
 def test_match_ax_targets_and_ordinals():
     get = lambda t: (match_ax(t, FIXTURE) or ({},))[0].get("id")  # noqa: E731
     assert get("search field") == "search-field"

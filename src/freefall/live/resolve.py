@@ -13,8 +13,8 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -103,9 +103,17 @@ INTERACTIVE = (
 
 
 def words(text: str) -> list[str]:
+    text = unicodedata.normalize("NFC", text.casefold())
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    start = 0
+    for i, c in enumerate(text + " "):  # Flush the last word at the trailing space.
+        # A mark (e.g. a Hindi vowel sign) can continue a word but cannot start one.
+        if c.isalnum() or (not c.isascii() and i > start and unicodedata.category(c).startswith("M")):
+            continue
+        if i > start:
+            w = text[start:i]
+            out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+        start = i + 1
     return out
 
 
