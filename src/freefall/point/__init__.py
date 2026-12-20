@@ -63,7 +63,7 @@ def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
     return lambda jpeg: check(jpeg, (x0, y0, x1, y1))
 
 
-def get_pointer(spec: str, cfg: Config) -> Pointer | None:
+def get_pointer(spec: str, cfg: Config, *, platform: str = "macos") -> Pointer | None:
     if not spec or spec.strip().lower() in ("off", "none"):
         return None
     from .. import __version__
@@ -75,4 +75,5 @@ def get_pointer(spec: str, cfg: Config) -> Pointer | None:
         max_presses=cfg.pointer_max_presses,
         guard=guard_for(cfg),
         package_version=f"freefall-{__version__}",
+        platform=platform,
     )

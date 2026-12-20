@@ -5,6 +5,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 import msgpack
 import pytest
@@ -227,6 +228,7 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     assert result.steps == 3 and len(result.step_ms) == 3 and result.inference_ms == [12.5] * 3
     kinds = [k for k, _ in fake.seen]
     assert kinds[:5] == ["config", "view", "warmup", "session_begin", "instruction"]
+    assert fake.seen[0][1]["platform"] == "macos"  # standalone pointer, no client session
     assert kinds[-1] == "session_end"
     view = dict(fake.seen)["view"]
     assert view["display"] == {"x": 0, "y": 0, "w": W, "h": H}
@@ -457,6 +459,44 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
 
 
 # ------------------------------------------------------ config and session
+@pytest.mark.parametrize(
+    ("client", "host", "expected"),
+    [
+        ("windows", "macos", "windows"),
+        ("linux", "macos", "linux"),
+        ("macos", "windows", "macos"),
+        (None, "windows", "windows"),
+    ],
+)
+def test_dexter_config_names_the_client_platform(monkeypatch, client, host, expected):
+    as_brain_host(monkeypatch, host)
+    cfg = Config(provider="fake", decider="fake", stt="fake", pointer="dexter:ws://127.0.0.1:8770/ws")
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: None)
+    ws = AsyncMock()
+    ws.recv.side_effect = OSError("stop after config")
+    monkeypatch.setattr(DexterPointer, "_open", AsyncMock(return_value=ws))
+
+    async def run():
+        session = Session(cfg, ws=AsyncMock())
+        try:
+            data = {"mode": "dry-run", "target_app": "FixtureApp"}
+            if client is not None:
+                data["platform"] = client
+            await session.create(data)
+            dispatch = AsyncMock()
+            await session.pointer().point("Move", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+            dispatch.assert_not_awaited()
+        finally:
+            session.tasks.close()
+
+    asyncio.run(run())
+    ws.send.assert_awaited_once()
+    ws.close.assert_awaited_once()
+    packet = msgpack.unpackb(ws.send.await_args.args[0], raw=False)
+    assert packet["type"] == "config" and packet["protocol_version"] == 106
+    assert packet["platform"] == expected
+
+
 def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
     cfg = Config(pointer="dexter:ws://127.0.0.1:8770/ws")
     local = Session(cfg)
