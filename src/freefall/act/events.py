@@ -87,6 +87,11 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
     if v in {"move", "click", "double", "scroll", "drag"} and mapping is None:
         raise ValueError("pointer command without a frame mapping")
 
+    # The executor tracks one button. A second down/up pair would forget
+    # the original hold, leaving no button to release when the task stops.
+    if held.button and v in {"click", "double", "drag"}:
+        raise ValueError(f"release mouse before {v}, or use move to drag the held button")
+
     if v == "move":
         x, y = mapping.to_global(a["x"], a["y"])
         if held.button:  # moving with a held button is a drag
@@ -159,9 +164,12 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return evs
 
     if v == "hold" and a["key"] == "mouse":
+        button = a.get("button", "left")
+        if held.button and held.button != button:
+            raise ValueError("release mouse before holding a different button")
         if held.button:
             return []
-        held.button = a.get("button", "left")
+        held.button = button
         return [OSEvent("mouse_down", button=held.button, flags=f)]
 
     if v == "release" and a["key"] == "mouse":
