@@ -23,6 +23,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -216,6 +217,12 @@ def failure_message(result) -> str:
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
+    elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
+        # No model text in it: the reason only counts turns (public #1226).
+        text = (
+            "Stopped: every planned line was refused for several turns, so nothing ran "
+            "(for example a system shortcut, which Background and Private mode never send)"
+        )
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
         # text the model typed: never echoed to the overlay, History or log.
@@ -598,6 +605,11 @@ class Session:
             ),
             seq=seq,
         )
+
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -1324,6 +1336,11 @@ class Session:
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
+    # An instant scroll the app accepted, but the screen did not show it.
+    SCROLL_NOT_SEEN = {
+        "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
+    }
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -1339,11 +1356,17 @@ class Session:
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         return self.describe(t)
 
-    def pointer_px(self, frame, p):
+    async def pointer_px(self, frame, p):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
-        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+        if not p:
+            return None
+        # Keep this request's point across the wait. The full display gives
+        # the wrong pixel while the app window's crop is still in flight.
+        if self.private_capture and not await self.wait_for_frame_meta(frame):
+            raise instant.InstantError("No window position yet. Please try again.")
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
@@ -1360,14 +1383,28 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                # Only this request's pointer applies, even if another arrived
-                # while we waited for transcription or a fresh frame.
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame, pointer))
+                point = await self.pointer_px(frame, pointer) if intent.kind in ("click", "scroll", "repeat") else None
+                lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
-                await b.raw(lines)
-            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                # A newer frame can arrive during the update. Keep the frame
+                # whose coordinates instant.plan used so stale() can compare it.
+                await b.raw(lines, frame=frame)
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                ran = not failed and len(b.timings) >= len(lines)
+                # A scroll the client accepted can still move nothing (the
+                # point is over a part that does not scroll, or the app
+                # ignores the event): it is done only when the screen shows it.
+                moved = True
+                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
+                    moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
+            if ran and moved is not True:
+                self.stopped.add(t.id)
+                status = "no_change" if moved is False else "unchecked"
+                why = self.SCROLL_NOT_SEEN[status]
+                self.tasks.note(why, t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+            elif not ran:
                 self.stopped.add(t.id)
                 why = (
                     failed[0].extra.get("error")
