@@ -27,6 +27,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
 use windows::core::BSTR;
 
 use super::probe;
@@ -227,6 +228,11 @@ impl Accessibility for WinAx {
                 Err(_) => continue, // closed between the list and the read
             };
             let mut e = self.read(&root, false, 0)?;
+            // For uia::layer: a popup menu is a top-level window of its own,
+            // and a dialog of another window has that window as its owner.
+            e.top_level = true;
+            // SAFETY: a window handle of the target; GetWindow only reads it.
+            e.owned = unsafe { GetWindow(probe::hwnd(hwnd), GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
