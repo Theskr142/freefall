@@ -6,8 +6,8 @@ gate, so on its own it would keep the utterance open until it stops or
 `max_utterance_s`. Noise escape: once the sound after the speech has stayed
 at least `noise_escape_db` under its loudest part and within
 `noise_steady_db` of one level for `noise_escape_ms`, the utterance ends
-anyway. Speech rises and falls by more than that from syllable to syllable,
-so it is never taken for that noise.
+anyway. Dips between syllables can fall below the speech gate. A deep dip
+lasting at least 40 ms breaks the steady run even below that gate.
 A shorter hangover was measured and dropped: below 500 ms it cut off words
 said after a short pause (docs/benchmarks.md, end-of-speech replay).
 """
@@ -64,6 +64,7 @@ class EnergyVAD:
     _steady_samples: int = 0  # how long the sound has been steady and quiet
     _steady_lo: float = 0.0  # the range of levels in that run
     _steady_hi: float = 0.0
+    _dip_samples: int = field(default=0, init=False)
     _peak_db: float = -120.0  # loudest chunk of this utterance
     _active: bool = False
     _buf: bytearray = field(default_factory=bytearray)
@@ -127,8 +128,17 @@ class EnergyVAD:
         return bytes(self._buf) if self._active else b""
 
     def _steady(self, db: float, voiced: bool, samples: int) -> None:
-        """Track the run of quiet, steady sound (see the module doc). Silence
-        neither extends nor breaks it: the hangover handles silence."""
+        """Track quiet, steady sound without counting silence toward its duration."""
+        if not voiced and self._steady_samples:
+            # A hum can drift across the gate. Only a sustained dip well below
+            # its level should separate the similar peaks of quiet syllables.
+            level = (self._steady_lo + self._steady_hi) / 2
+            if level - db > self.noise_steady_db:
+                self._dip_samples += samples
+                if self._dip_samples * 1000 >= 40 * self.rate:
+                    self._steady_samples = 0
+                return
+        self._dip_samples = 0
         if not voiced:
             return
         if db > self._peak_db - self.noise_escape_db:

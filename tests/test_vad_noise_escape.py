@@ -85,6 +85,34 @@ def test_softer_speech_is_not_taken_for_noise():
     assert events[1][1] >= 0.3 + 0.5 + 1.5 + 0.48
 
 
+def test_quiet_syllables_dipping_below_the_gate_stay_in_one_request():
+    # Only the tops of these syllables clear the gate. Counting just those
+    # peaks as a steady sound used to end the request halfway through.
+    pcm = silence(0.3) + tone(0.5) + syllables(3.0, amp=400) + silence(1.0)
+    for chunk_ms in (10, 20, 30, 40):
+        events = boundaries(pcm, chunk_ms=chunk_ms)
+        assert [k for k, _ in events] == ["start", "end"], events
+        assert 4.2 <= events[1][1] <= 4.36, events  # hangover after the last peak
+
+
+def test_a_small_dip_below_the_gate_preserves_the_steady_noise_timer():
+    # A hum near -44 dBFS dips just below -45 dBFS for 90 ms. The dip
+    # neither counts toward the 750 ms of noise nor erases the first 300 ms.
+    pcm = tone(0.3) + tone(0.3, amp=300) + tone(0.09, amp=230) + tone(1.0, amp=300)
+    assert boundaries(pcm, chunk_ms=30) == [("start", 0.09), ("end", 1.14)]
+
+
+def test_only_a_sustained_deep_dip_restarts_the_noise_timer():
+    before = tone(0.3) + tone(0.3, amp=300)
+    after = tone(1.0, amp=300)
+    # Two 30 ms dropouts separated by a return near the hum level do not
+    # add up, even if the whole gap stays below the speech gate.
+    brief = silence(0.03) + tone(0.01, amp=230) + silence(0.03)
+    assert boundaries(before + brief + after, chunk_ms=10) == [("start", 0.09), ("end", 1.12)]
+    # After a continuous 40 ms dip, count a fresh 750 ms of hum.
+    assert boundaries(before + silence(0.04) + after, chunk_ms=10) == [("start", 0.09), ("end", 1.39)]
+
+
 def test_speech_loud_sound_never_escapes():
     # Steady but as loud as the speech (a held vowel): only silence ends it.
     pcm = silence(0.3) + tone(2.0) + silence(1.0)
