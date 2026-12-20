@@ -59,6 +59,8 @@ class MissingModel(ConfigError):
 
     def __init__(self, spec: str, vendor: str):
         self.vendor = vendor
+        # Only the registered vendor is safe to send back to clients.
+        self.hint = f"Set the provider to {vendor}:<model> and restart the brain."
         super().__init__(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
 
 

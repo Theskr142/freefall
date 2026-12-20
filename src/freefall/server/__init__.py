@@ -158,12 +158,7 @@ class Hub:
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingModel as exc:
-                    # Only the registered vendor is safe to send back, not the raw spec.
-                    await s.emit(
-                        "error",
-                        code="missing_model",
-                        message=f"Set the provider to {exc.vendor}:<model> and restart the brain.",
-                    )
+                    await s.emit("error", code="missing_model", message=exc.hint)
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
                 except (
