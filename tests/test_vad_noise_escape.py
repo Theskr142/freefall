@@ -53,8 +53,9 @@ def test_a_fan_after_speech_ends_the_utterance():
     events = boundaries(pcm + tone(1.0) + fan(2.0, seed=4))
     assert [k for k, _ in events] == ["start", "end", "start", "end"], events
 
-    # Without the escape it never ends while the fan runs: the old behaviour.
-    held = boundaries(pcm, EnergyVAD(rate=RATE, noise_escape_ms=0))
+    # Without the escape (or the loud-room floor) it never ends while the fan
+    # runs: the old behaviour.
+    held = boundaries(pcm, EnergyVAD(rate=RATE, noise_escape_ms=0, floor_window_ms=0))
     assert [k for k, _ in held] == ["start"]
 
 
