@@ -23,7 +23,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import REFUSED_STUCK, merge_feedback
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -927,8 +927,8 @@ class Session:
             raise ValueError("invalid draw ids")
         if self.planning is not None:
             self.planning.draw_event(kind, ids, by)
-        elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
-            self.draw_notes = (self.draw_notes + [line])[-4:]
+        else:
+            self.draw_notes = merge_feedback(self.draw_notes, [draw.feedback_line(kind, ids, by)])[-4:]
 
     def describe(self, t):
         if t is None:
