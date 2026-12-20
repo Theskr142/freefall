@@ -8,7 +8,10 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event, current_thread
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -141,6 +144,159 @@ def test_speech_model_command(files, monkeypatch, capsys):
     if sys.platform == "win32":
         assert "virtual environment" in status.err
         assert "delete" not in status.err and "make app" not in status.err
+
+
+@pytest.fixture
+def speech_packages(monkeypatch):
+    """Simulate complete package metadata independently of native loading."""
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "installed", lambda spec: spec == SPEC)
+    package = SimpleNamespace(read_text=lambda name: "pip")
+    metadata = SimpleNamespace(distribution=lambda name: package)
+    calls = []
+    monkeypatch.setattr(local_speech, "importlib", SimpleNamespace(metadata=metadata, import_module=calls.append))
+    local_speech._runtime_imports.cache_clear()
+    yield package, calls
+    local_speech._runtime_imports.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("module", "error"),
+    [("numpy", ImportError), ("onnx_asr", RuntimeError), ("onnxruntime", OSError)],
+)
+def test_unloadable_runtime_is_neither_ready_nor_a_fallback(speech_packages, module, error, capsys):
+    _, calls = speech_packages
+
+    def load(name):
+        calls.append(name)
+        if name == module:
+            raise error("private native library path")
+
+    local_speech.importlib.import_module = load
+    assert main(["speech-model", "status"]) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("needs-runtime\n") and f"{SPEC} missing\n" in out
+    assert "private native library path" not in out + err
+    assert local_speech.installed(SPEC)
+    assert local_speech.problem(SPEC) == local_speech.NO_RUNTIME
+    assert local_speech.downloaded() is None
+    assert calls.count(module) == 1
+
+
+def test_runtime_imports_only_after_installation_and_only_once(speech_packages, capsys):
+    package, calls = speech_packages
+    package.read_text = lambda name: None
+    assert not local_speech.runtime_available()
+    assert calls == []
+    package.read_text = lambda name: "pip"
+    assert main(["speech-model", "status"]) == 0
+    assert f"{SPEC} ready\n" in capsys.readouterr().out
+    assert local_speech.downloaded() == SPEC
+    assert local_speech.problem(SPEC) is None
+    assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_fallback_keeps_the_loop_free_during_cold_imports(monkeypatch, speech_packages, present):
+    from freefall.server import session
+
+    _, calls = speech_packages
+    monkeypatch.setattr(local_speech, "installed", lambda spec: present and spec == SPEC)
+
+    async def fallback():
+        loop = asyncio.get_running_loop()
+        resumed = Event()
+
+        def load(name):
+            calls.append(name)
+            if name == "numpy":
+                loop.call_soon_threadsafe(resumed.set)
+                assert resumed.wait(2), "the event loop is waiting on the import"
+
+        local_speech.importlib.import_module = load
+        return await session.Session.transcribe(SimpleNamespace(cfg=Config(stt="off")), b"")
+
+    async def transcribe(pcm, rate):
+        return "local transcript"
+
+    def make(spec, cfg):
+        if spec == "off":
+            raise RuntimeError("configured speech failed")
+        assert spec == SPEC
+        return SimpleNamespace(transcribe=transcribe)
+
+    monkeypatch.setattr(session, "make_stt", make)
+    if present:
+        assert asyncio.run(fallback()) == "local transcript"
+        assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+    else:
+        with pytest.raises(RuntimeError, match="configured speech failed"):
+            asyncio.run(fallback())
+        assert calls == []
+
+
+@pytest.mark.parametrize("works", [False, True])
+def test_serve_starts_before_the_speech_runtime_is_ready(monkeypatch, speech_packages, capsys, works):
+    from freefall import cli, server
+
+    started = Event()
+    importing = Event()
+    workers = []
+    loaded = []
+
+    def load(name):
+        if name == "numpy":
+            workers.append(current_thread())
+            importing.set()
+            assert started.wait(2), "speech import blocked server startup"
+            if not works:
+                raise OSError("private library path")
+
+    async def serve(host, port, cfg):
+        started.set()
+
+    local_speech.importlib.import_module = load
+    monkeypatch.setattr(local_speech, "_run", lambda spec, pcm: loaded.append(spec))
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(stt=SPEC, provider="fake:demo"))
+    monkeypatch.setattr(cli, "serve_notes", lambda cfg: [])
+    monkeypatch.setattr(server, "serve", serve)
+    cli.cmd_serve(SimpleNamespace(host="localhost", port=0))
+    assert importing.wait(2) and workers[0] is not current_thread()
+    workers[0].join(2)
+    assert not workers[0].is_alive()
+    out = capsys.readouterr().out
+    note = f"note: push to talk will not work yet. {local_speech.NO_RUNTIME}"
+    assert out.count(note) == (0 if works else 1)
+    assert "private library path" not in out
+    assert loaded == ([SPEC] if works else [])
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_overlapping_runtime_checks_share_the_first_result(speech_packages, works):
+    package, calls = speech_packages
+    ready = Barrier(2)
+    duplicate = Event()
+
+    def distribution(name):
+        if name == "numpy":  # Both callers have reached the last metadata check.
+            ready.wait(timeout=5)
+        return package
+
+    def load(name):
+        calls.append(name)
+        if name == "numpy":
+            if len(calls) > 1:
+                duplicate.set()
+            duplicate.wait(timeout=0.25)  # Keep the first import in flight during the other check.
+            if not works:
+                raise ImportError("broken runtime")
+
+    local_speech.importlib.metadata.distribution = distribution
+    local_speech.importlib.import_module = load
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(local_speech.runtime_available) for _ in range(2)]
+        assert [check.result(timeout=5) for check in checks] == [works, works]
+    assert calls == (["numpy", "onnx_asr", "onnxruntime"] if works else ["numpy"])
 
 
 @pytest.fixture
