@@ -97,6 +97,7 @@ class EarlyTranscriber:
     _valid: bool = False  # only quiet audio arrived after the snapshot
     _task: asyncio.Task | None = None
     _rest: bytes = b""  # an incomplete window carried to the next chunk
+    _covered_rest: int = 0  # prefix of _rest already in the early snapshot
 
     @property
     def _window_bytes(self) -> int:
@@ -123,9 +124,12 @@ class EarlyTranscriber:
         whole = len(data) - len(data) % step
         self._rest = data[whole:]
         for i in range(0, whole, step):
-            level = self._level(data[i : i + step])
+            covered = self._covered_rest if i == 0 else 0
+            window = data[i + covered : i + step]
+            self._covered_rest = 0
+            level = self._level(window)
             if level == "quiet" or (level == "sound" and not self._heard):
-                self._silent += step // 2
+                self._silent += len(window) // 2
                 continue
             if level == "voice":
                 self._heard = True
@@ -152,6 +156,9 @@ class EarlyTranscriber:
         self._valid = True
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        # Keep the analysis grid anchored to the recording. Only the first
+        # overlapping window must ignore bytes already in the snapshot.
+        self._covered_rest = len(self._rest)
 
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.
@@ -167,6 +174,15 @@ class EarlyTranscriber:
             # one lock), so the full transcription simply queues behind it.
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            return None
+        remainder = self._rest[self._covered_rest :]
+        if remainder and self._level(remainder) != "quiet":
+            # The recording ends with an incomplete window feed() never judged.
+            # If it carries speech, the snapshot misses it: the early transcript
+            # is dropped, and the caller transcribes everything, unpadded.
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.stats.discarded += 1
             return None
         t0 = time.perf_counter()
         try:

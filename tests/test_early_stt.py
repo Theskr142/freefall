@@ -335,3 +335,148 @@ def test_a_dropped_recording_never_uses_its_early_transcript(monkeypatch):
             assert not s.tasks.list()
 
     asyncio.run(run())
+
+
+# The recording can end on a fraction of a 30 ms window feed() never judged.
+# take() must judge that rest, or a final short word said after the snapshot is
+# transcribed from a stale result that misses it, while sound that the snapshot
+# already ends on (inside its own partial window) must not count as new speech.
+
+
+def test_a_short_final_word_after_the_pause_rejects_the_stale_early_transcript():
+    """600 ms of speech, a 300 ms pause: the early run starts on exactly those
+    43200 bytes. Then 10 ms of quiet and a 15 ms final word arrive -- 25 ms,
+    never a whole window -- so take() must drop the stale transcript and the
+    whole 44400 bytes are transcribed, unpadded."""
+
+    async def run():
+        started = asyncio.Event()
+
+        class StartedSTT(CountingSTT):
+            async def transcribe(self, pcm, rate):
+                self.calls.append(len(pcm))
+                started.set()
+                await asyncio.sleep(self.delay)
+                return self.text
+
+        stt = StartedSTT(delay=0.05)
+        early = EarlyTranscriber(stt, RATE)
+        audio = bytearray()
+        for chunk in (voiced(600), quiet(300)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert stt.calls == [43200]
+        for chunk in (quiet(10), voiced(15)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        task = early._task
+        assert await early.take() is None  # the final word is not in the snapshot
+        assert task.cancelled()  # the stale run was dropped, not used
+        assert early.stats.used == 0 and early.stats.discarded == 1
+        await stt.transcribe(bytes(audio), RATE)  # the caller retries in full
+        assert stt.calls == [43200, 44400]  # exactly, no padding to a window
+
+    asyncio.run(run())
+
+
+def test_a_below_floor_tail_keeps_the_early_transcript_whole_or_split():
+    """The room's own low blip in the last window must not drop the early
+    transcript, whatever size of pieces it arrives in: the same 30 ms of audio
+    give the same decision as one whole window."""
+    tail = b"\x68\x00\x98\xff" * 120 + quiet(20)  # 10 ms of +/-104 (about -50 dBFS), 20 ms of silence
+
+    async def run(pieces):
+        stt = CountingSTT()
+        early = EarlyTranscriber(stt, RATE)
+        audio = bytearray()
+        for chunk in (voiced(600), quiet(300)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        for chunk in pieces:
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        assert await early.take() == "search for jev"  # below the floor is quiet
+        assert stt.calls == [43200]  # one run, reused
+
+    asyncio.run(run([tail]))
+    asyncio.run(run([tail[:480], tail[480:]]))  # the same tail as 10 ms, then 20 ms
+
+
+def test_a_quiet_residual_after_the_snapshot_reuses_the_early_transcript():
+    """Quiet that arrives after the snapshot, even too little to fill a
+    window, keeps the early transcript: it is reused, not run again."""
+
+    async def run():
+        stt = CountingSTT()
+        early = EarlyTranscriber(stt, RATE)
+        audio = bytearray()
+        for chunk in (voiced(600), quiet(300), quiet(10)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        assert await early.take() == "search for jev"
+        assert stt.calls == [43200]  # the quiet tail cost nothing
+        assert early.stats.used == 1
+
+    asyncio.run(run())
+
+
+def test_sound_in_the_snapshots_own_partial_window_is_not_new_speech():
+    """The pause can end inside a chunk: one feed both starts the run and
+    carries a final 15 ms of speech in the incomplete window. Those bytes are
+    already in the snapshot, so they must not be judged again as new speech."""
+
+    async def run():
+        stt = CountingSTT()
+        early = EarlyTranscriber(stt, RATE)
+        audio = bytearray()
+        for chunk in (voiced(600), quiet(310) + voiced(15)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        chunk = quiet(10)
+        audio.extend(chunk)
+        early.feed(chunk, audio)
+        assert await early.take() == "search for jev"  # nothing was said after the snapshot
+        assert early.stats.discarded == 0
+        assert stt.calls == [44400]  # the early run was the only transcription
+
+    asyncio.run(run())
+
+
+def test_a_blank_early_transcript_falls_back_to_the_whole_recording():
+    """A blank early transcript is not an answer: the whole recording is
+    transcribed instead, exactly, with no padding."""
+
+    async def run():
+        stt = CountingSTT(text="  ")
+        early = EarlyTranscriber(stt, RATE)
+        audio = bytearray()
+        for chunk in (voiced(600), quiet(300), quiet(10)):
+            audio.extend(chunk)
+            early.feed(chunk, audio)
+        assert await early.take() is None
+        await stt.transcribe(bytes(audio), RATE)  # the caller transcribes everything
+        assert stt.calls == [43200, 43680]  # exactly, no padding to a window
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("packet_ms", "snapshot_ms"), [(30, 510), (40, 520)])
+def test_post_snapshot_tone_is_detected_on_the_same_window_grid(packet_ms, snapshot_ms):
+    """A short tone after the snapshot must not disappear at 40 ms packet boundaries."""
+
+    async def run():
+        stt = CountingSTT()
+        early = EarlyTranscriber(stt, RATE)
+        pcm = voiced(240) + quiet(300) + tone(15, -48) + quiet(45)
+        packet_bytes = RATE * packet_ms // 1000 * 2
+        for offset in range(0, len(pcm), packet_bytes):
+            end = offset + packet_bytes
+            early.feed(pcm[offset:end], pcm[:end])
+            await asyncio.sleep(0)
+
+        assert await early.take() is None
+        await stt.transcribe(pcm, RATE)  # the caller retries the whole recording
+        assert stt.calls == [RATE * snapshot_ms // 1000 * 2, len(pcm)]
+
+    asyncio.run(run())
