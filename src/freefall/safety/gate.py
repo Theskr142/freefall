@@ -248,6 +248,15 @@ _WIN_START_WORD = (
     r"""|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?"""
 )
 _WIN_START = rf"(?:{_WIN_START_WORD})?"
+# A console host, Terminal tab or compatibility launcher can put the
+# program one position later. Keep the same command boundary and path
+# rules for both names, and read only the options that select the target.
+_WIN_PROGRAM_PATH = r"""@?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?"""
+_WIN_LAUNCHER = (
+    r"""(?:conhost(?:\.exe)?['"]?"""
+    r"""|wt(?:\.exe)?['"]?(?:\s++(?:-w|--window)\s++[^\s;&|]++)?(?:\s++(?:nt|new-tab))?"""
+    r"""|pcalua(?:\.exe)?['"]?\s++-a)\s++['"]?"""
+)
 # Start-Process or start also counts after cmd's @ (echo off for the line),
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
 # and if ... (for /l %i in (1,1,1) do start shutdown /s, if exist x start
@@ -286,8 +295,8 @@ _MARKS = re.compile(f"[{_INVISIBLE_MARKS}]")
 WINDOWS_DENY_TEXT = re.compile(
     rf"""(?:(?:^|[;&|({{'\r\n"]|{_WIN_SHELL})(?:\s|[{_INVISIBLE_MARKS}])*+{_WIN_START}"""
     rf"""|{_START_AFTER}{_WIN_START_WORD})"""
+    rf"""{_WIN_PROGRAM_PATH}(?:{_WIN_LAUNCHER}{_WIN_PROGRAM_PATH})?"""
     r"""
-        @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
