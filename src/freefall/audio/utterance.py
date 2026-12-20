@@ -28,7 +28,14 @@ _WINDOW_S = 0.03
 
 def heard_speech(pcm: bytes, rate: int) -> bool:
     step = max(2, int(rate * _WINDOW_S) * 2)
-    return any(rms_dbfs(pcm[i : i + step]) > SILENCE_DBFS for i in range(0, len(pcm), step))
+    silence = bytes(min(step, len(pcm)))
+    for i in range(0, len(pcm), step):
+        # Skip digital silence without copying each window. A short tail still gets measured.
+        if pcm.startswith(silence, i):
+            continue
+        if rms_dbfs(pcm[i : i + step]) > SILENCE_DBFS:
+            return True
+    return False
 
 
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
