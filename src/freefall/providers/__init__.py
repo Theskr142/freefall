@@ -6,7 +6,7 @@ import importlib
 import inspect
 from typing import Any
 
-from ..config import Config, split_spec
+from ..config import Config, ConfigError, split_spec
 from .base import Frame, Message, Provider, ProviderError, StreamTiming, ToolSpec
 
 __all__ = [
@@ -77,12 +77,12 @@ def provider_spec_error(spec: str) -> str | None:
 def get_provider(spec: str, config: Config | None = None) -> Provider:
     config = config or Config()
     if error := provider_spec_error(spec):
-        raise ValueError(error)
+        raise ConfigError(error)
     vendor, model = split_spec(spec)
     mod_name = VENDORS[vendor]
     try:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
-        raise ValueError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
+        raise ConfigError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
     return instantiate(module, "Provider", model, config, **extra)
