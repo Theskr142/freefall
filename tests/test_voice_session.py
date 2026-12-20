@@ -16,6 +16,23 @@ SPEECH = b"\x40\x1f" * 1600
 SILENCE = bytes(16000)
 
 
+def answering(results):
+    """Fork-only, with #445: answer exactly the questions asked, as a real decider does.
+
+    Each result is an exception to raise or a list of probabilities, each
+    given to every question (the address check and, for partials, INTENT_COMPLETE).
+    """
+    results = iter(results)
+
+    def decide(questions, **_):
+        result = next(results)
+        if isinstance(result, BaseException):
+            raise result
+        return [SimpleNamespace(name=q.name, kind=q.kind, probability=p) for p in result for q in questions]
+
+    return decide
+
+
 def start(monkeypatch, chunks, words, run, switch, log, *, file=False, release=None):
     # Exercise a supported microphone with a simulated lock state on every CI host.
     monkeypatch.setattr(session, "platform", "darwin")
@@ -224,8 +241,8 @@ def test_file_distinguishes_decision_failure_from_background_speech(monkeypatch,
                 yield SILENCE, 16000
             yield SPEECH, 16000  # The last decision happens at EOF.
 
-    answers = [RuntimeError("private detail") if p is None else [SimpleNamespace(probability=p)] for p in scores]
-    monkeypatch.setattr(LocalDecider, "decide", AsyncMock(side_effect=answers))
+    answers = [RuntimeError("private detail") if p is None else [p] for p in scores]
+    monkeypatch.setattr(LocalDecider, "decide", AsyncMock(side_effect=answering(answers)))
     run, log = AsyncMock(return_value=True), []
     words = ["private transcript", "open notes"][: len(scores)]
     assert asyncio.run(start(monkeypatch, chunks, words, run, KillSwitch(), log, file=True)) == code
@@ -239,7 +256,7 @@ def test_file_distinguishes_decision_failure_from_background_speech(monkeypatch,
 
 def test_mic_reports_a_failed_decision_and_keeps_listening(monkeypatch):
     monkeypatch.setattr(session, "desktop_unlocked", lambda: True)
-    decisions = AsyncMock(side_effect=[[], TimeoutError(), [SimpleNamespace(probability=1.0)]])
+    decisions = AsyncMock(side_effect=answering([[], TimeoutError(), [1.0]]))
     monkeypatch.setattr(LocalDecider, "decide", decisions)
     run, log = AsyncMock(return_value=False), []
 
