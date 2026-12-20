@@ -2633,6 +2633,9 @@ def timing_table(timings: list[ActionTiming]) -> str:
     head = pad("#", 5, ">") + "  " + pad("command", 34) + "".join(pad(s, 7, ">") for s in short)
     rows = [head, "-" * len(head)]
     for t in timings:
+        if isinstance(t.extra, dict) and t.extra.get("repeat_skipped") is True:
+            # The repeat guard timed its refusal. No input went to the client (#2404).
+            t = replace(t, command=f"[skipped repeat] {t.command}", dispatched_t=None, app_response_t=None)
         c = t.clocks()
         cells = "".join(pad("-" if c[k] is None else f"{c[k]:.0f}", 7, ">") for k in cols)
         # By columns, not characters: a CJK command is twice as wide as it is
