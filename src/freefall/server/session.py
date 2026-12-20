@@ -290,6 +290,8 @@ class Session:
         self.acting_owner = None
         self.current = None
         self.stopping = False
+        self._stop_run = None
+        self._stop_waiting = 0
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
@@ -1660,54 +1662,113 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
-        self.stopping = True
+        # The request this stop is for, by its run: the task and the job running
+        # it. Another stop can overlap this one (the app's Esc and an MCP or Live
+        # stop). Overlapping stops share the first one's snapshot, and the first
+        # to finish closes the run and lets the next request start. A stop that
+        # is still waiting after that never closes the next request, even when it
+        # re-activates this task, and never opens that request's own stop.
+        if not self.stopping:
+            # A fresh object each time: two stops of an idle session have the
+            # same task and job.
+            self._stop_run = (self.current, self.job)
+            self._stop_done = asyncio.Event()
+            self._stop_notify = False
+            self._stop_waiting = 0
+            self.stopping = True
+        run = self._stop_run
+        if run is None:
+            # The first finisher is already sending its notice. A socket Stop
+            # can be followed at once by another request: wait for that notice
+            # without sending a second one.
+            if notify:
+                await self._stop_done.wait()
+            return
+        # The frame guard's silent stop can finish first while an explicit stop
+        # still waits for Live: whichever finishes owes the client the notice.
+        self._stop_notify |= notify
+        done = self._stop_done
+        # Stops of this run still waiting: one that fails while another waits
+        # leaves closing the run and the notice to that one.
+        self._stop_waiting += 1
         try:
-            cancelled = []
-            tools = []
-            # The request this stop is for, by its run: the task and the job running
-            # it. Another stop can overlap this one (the app's Esc and an MCP or Live
-            # stop): the first to finish lets the next request start, which this stop
-            # never cancelled and must not close, even when it re-activates this task.
-            run = (self.current, self.job)
-            self.drop_audio()
-            self.audio_overflow = False
-            if self.live is not None:
-                # Live act/draw/delegate tools, not the one calling stop (the
-                # Live `task stop` tool runs this and must finish it).
-                tools = self.live.cancel_tools()
-            self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
-                if job and not job.done() and job != asyncio.current_task():
-                    job.cancel()
-                    cancelled.append(job)
-            # Cancel all before waiting so the planner cannot send another
-            # command while the speech recognizer closes, and a Live batch
-            # has let go of the turn before the next request is accepted.
-            waits = [asyncio.gather(*cancelled, return_exceptions=True)]
-            if tools:
-                # A cancelled Live tool lets go of the turn first, then sends
-                # its "stopped by the user" reply. A stalled provider socket can
-                # hold that send for tens of seconds: stop waits for it only briefly.
-                waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
-            await asyncio.gather(*waits)
+            try:
+                cancelled = []
+                tools = []
+                self.drop_audio()
+                self.audio_overflow = False
+                if self.live is not None:
+                    # Live act/draw/delegate tools, not the one calling stop (the
+                    # Live `task stop` tool runs this and must finish it).
+                    tools = self.live.cancel_tools()
+                self.fresh_after = self.clock.now()
+                for job in (self.transcription, self.job):
+                    if job and not job.done() and job != asyncio.current_task():
+                        job.cancel()
+                        cancelled.append(job)
+                # Cancel all before waiting so the planner cannot send another
+                # command while the speech recognizer closes, and a Live batch
+                # has let go of the turn before the next request is accepted.
+                waits = [asyncio.gather(*cancelled, return_exceptions=True)]
+                if tools:
+                    # A cancelled Live tool lets go of the turn first, then sends
+                    # its "stopped by the user" reply. A stalled provider socket can
+                    # hold that send for tens of seconds: stop waits for it only briefly.
+                    waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
+                await asyncio.gather(*waits)
+            finally:
+                if self._stop_done is done:  # not a newer stop's count
+                    self._stop_waiting -= 1
         except asyncio.CancelledError:
             # This stop was cancelled while it waited (Live cancels the `task
             # stop` call that runs it). The job it cancelled left closing its
             # request to the stop, so the stop still closes it and says so.
-            self._close_stopped(run)
-            self.stopping = False
-            if notify:
-                with suppress(Exception):  # a disconnected client must not mask cancellation
-                    await self._stopped_notice(run)
+            with suppress(Exception):  # a disconnected client must not mask cancellation
+                await self._finish_stop(run, done)
+            raise
+        except BaseException:
+            # Never leave the session busy for good, but while another stop of
+            # this run still waits, that stop closes the run and says so.
+            if self._stop_run is run and not self._stop_waiting:
+                self._stop_run = None
+                self.stopping = False
+                done.set()
             raise
         else:
+            await self._finish_stop(run, done)
+
+    async def _finish_stop(self, run, done):
+        if self._stop_run is not run:
+            # Another stop of this run finished first and owns the notice. The
+            # next socket request may follow this stop at once.
+            await done.wait()
+            return
+        # Claim the cleanup before the first await: a stop still waiting must
+        # neither send the notice again nor let a request start before it is out.
+        self._stop_run = None
+        try:
             self._close_stopped(run)
+            if self._stop_notify:
+                await self._send_stop_notice(run)
         finally:
-            # Never leave the session busy for good, even when the caller is
-            # cancelled while waiting.
             self.stopping = False
-        if notify:
-            await self._stopped_notice(run)
+            done.set()
+
+    async def _send_stop_notice(self, run):
+        # Live can cancel the stop even while it sends. Send the whole notice
+        # before the next request may start, then pass the cancellation on.
+        notice = asyncio.create_task(self._stopped_notice(run))
+        cancelled = None
+        try:
+            while not notice.done():
+                try:
+                    await asyncio.shield(notice)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            notice.result()
+        finally:
+            if cancelled is not None:
+                raise cancelled
 
     def _close_stopped(self, run):
         if self.current and (self.current, self.job) == run:
