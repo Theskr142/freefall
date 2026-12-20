@@ -324,18 +324,25 @@ def remove(spec: str) -> None:
         raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
 
 
-def language(supported: tuple[str, ...]) -> str:
-    """The user's first preferred language the model knows, else its first."""
-    wanted = [os.environ.get("FREEFALL_SPEECH_LANGUAGE", "")]
+def _preferred_languages() -> Iterable[str]:
+    yield os.environ.get("FREEFALL_SPEECH_LANGUAGE", "")
     if sys.platform == "darwin":
         try:
             from Foundation import NSLocale
 
-            wanted += list(NSLocale.preferredLanguages())
+            yield from NSLocale.preferredLanguages()
         except ImportError:
             pass
-    wanted.append(os.environ.get("LANG", ""))
-    for tag in wanted:
+    yield os.environ.get("LANG", "")
+    if sys.platform == "win32":
+        from .._win32 import preferred_ui_languages
+
+        yield from preferred_ui_languages()
+
+
+def language(supported: tuple[str, ...]) -> str:
+    """The user's first preferred language the model knows, else its first."""
+    for tag in _preferred_languages():
         code = tag.replace("_", "-").split("-")[0].lower()
         if code in supported:
             return code
