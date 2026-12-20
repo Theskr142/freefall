@@ -333,6 +333,7 @@ class Bench:
 
         r = RunResult(mode, i, client)
         counter = {"calls": 0, "images": 0}
+        previous_planner = self.cfg.provider
         orig = session_mod.get_decider
         session_mod.get_decider = lambda spec, cfg: CountingDecider(orig(spec, cfg), counter)
         orig_provider = session_mod.get_provider
@@ -344,9 +345,20 @@ class Bench:
 
             session_mod.get_provider = fixture_provider
         self.cfg.provider = planner
-        await self.fixture_up()
-        tag = mode if client == "headless" else f"{mode}-{client}"
-        proc, s, fh = await self.client_up(self.out_dir / f"freefall-{tag}-{i}.log", client)
+
+        def restore_models():
+            session_mod.get_decider = orig
+            session_mod.get_provider = orig_provider
+            self.cfg.provider = previous_planner
+
+        try:
+            await self.fixture_up()
+            tag = mode if client == "headless" else f"{mode}-{client}"
+            proc, s, fh = await self.client_up(self.out_dir / f"freefall-{tag}-{i}.log", client)
+        except BaseException:
+            # Setup can fail or be cancelled before there is a client to clean up.
+            restore_models()
+            raise
         tele = None
         guard = None
         watchdog = None
@@ -446,11 +458,10 @@ class Bench:
             r.guard_tripped = str(exc)
             r.notes.append(f"GuardTripped: {exc}")
         finally:
+            restore_models()
             if watchdog is not None:
                 watchdog.cancel()
                 await asyncio.gather(watchdog, return_exceptions=True)
-            session_mod.get_decider = orig
-            session_mod.get_provider = orig_provider
             if s.live is not None:
                 await s.live_stop()
             if guard is not None:

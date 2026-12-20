@@ -171,6 +171,32 @@ def run(mode="planner", i=1, client="headless", ok=True, **ms):
     return r
 
 
+@pytest.mark.parametrize("stage", ["fixture_up", "client_up"])
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+def test_failed_start_restores_session_models(tmp_path, monkeypatch, stage, error):
+    from freefall.server import session
+
+    bench = make_bench(tmp_path)
+    bench.cfg.provider = "fake:demo"
+    bench.planner_scripts = ['done "fixture"\n']
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock())
+    getattr(bench, stage).side_effect = error("setup stopped")
+
+    provider, decider = session.get_provider, session.get_decider
+    try:
+        with pytest.raises(error, match="setup stopped"):
+            asyncio.run(
+                bench.run_one("planner", 1, b"", 24000, (0, 0), live_provider="", planner="fake:fixture", timeout_s=1)
+            )
+        assert session.get_provider is provider
+        assert session.get_decider is decider
+        assert bench.cfg.provider == "fake:demo"
+    finally:
+        # A regression must not leave a fake provider installed for the rest of the suite.
+        session.get_provider, session.get_decider = provider, decider
+
+
 def test_p95_is_nearest_rank_and_skips_missing_values():
     assert bench_live.p95([]) is None
     assert bench_live.p95([None, 7]) == 7
