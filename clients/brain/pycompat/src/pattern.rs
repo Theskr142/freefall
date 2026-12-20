@@ -1,10 +1,11 @@
 //! Python `re` patterns, read the way Python reads them, for fancy-regex.
 //!
-//! The deny patterns are kept exactly as `freefall/safety/gate.py`
-//! compiles them (`pyclass.rs`, generated). The two engines differ in how
-//! they read characters, so the patterns are translated before they compile:
+//! The brain's patterns are kept exactly as Python compiles them. The two
+//! engines differ in how they read characters, so the patterns are
+//! translated before they compile:
 //!
-//! - `\w` and `\s` become Python's own classes (`pyclass::WORD`, `SPACE`):
+//! - `\w`, `\s` and `\d` become Python's own classes (`pyclass::WORD`,
+//!   `SPACE`, `DIGIT`):
 //!   Rust's `\s` misses U+001C..U+001F, Rust's `\w` adds combining marks.
 //!   They are never case-folded (`(?-i:...)`), as in Python.
 //! - `\b` becomes look-around on Python's `\w`.
@@ -13,14 +14,18 @@
 //!   does not. Both are spelled out. (`ſ` and the Kelvin sign fold the same
 //!   way in both.)
 //! - VERBOSE: whitespace and comments outside a class are dropped here.
+//! - `$` without MULTILINE: Python's also matches before a final line feed
+//!   (`(?=\n?\z)`); Rust's only at the end. `\Z` is Python's end of text (`\z`).
+//! - `\S` outside a class is anything but Python's `\s`; an atomic group
+//!   `(?>...)` reads the same in both.
 //!
-//! Anything else Python-only (backreferences, named groups, `\d`, `\A`, `\Z`)
+//! Anything else Python-only (backreferences, named groups, `\W`, `\D`, `\B`, `\S` in a class)
 //! is refused with a panic at first use, which every test hits: a new
 //! construct in the Python patterns fails the build's tests, never silently.
 //! `tests/parity.rs` compares every letter's case folding and the whole
 //! patterns on every code point of the sweep with Python's verdicts.
 
-use crate::pyclass::{SPACE, WORD};
+use crate::pyclass::{DIGIT, SPACE, WORD};
 
 /// Python's case-insensitive `i`: i, I, İ (U+0130), ı (U+0131).
 const FOLD_I: &str = "(?-i:[iI\u{130}\u{131}])";
@@ -32,6 +37,8 @@ pub struct Flags {
     pub ignore_case: bool,
     pub multiline: bool,
     pub verbose: bool,
+    /// re.S: `.` matches a line feed too.
+    pub dotall: bool,
 }
 
 fn word() -> String {
@@ -40,6 +47,15 @@ fn word() -> String {
 
 fn space() -> String {
     format!("(?-i:[{SPACE}])")
+}
+
+fn digit() -> String {
+    format!("(?-i:[{DIGIT}])")
+}
+
+/// `\S`, `\W`, `\D` outside a class: the complement of Python's class.
+fn not_in(class: &str) -> String {
+    format!("(?-i:[^{class}])")
 }
 
 fn boundary() -> String {
@@ -62,6 +78,9 @@ pub fn translate(src: &str, flags: Flags) -> String {
     }
     if flags.multiline {
         inline.push('m');
+    }
+    if flags.dotall {
+        inline.push('s');
     }
     if !inline.is_empty() {
         out.push_str(&format!("(?{inline})"));
@@ -86,9 +105,13 @@ pub fn translate(src: &str, flags: Flags) -> String {
                     'w' => out.push_str(&word()),
                     's' => out.push_str(&space()),
                     'b' => out.push_str(&boundary()),
-                    'd' | 'D' | 'W' | 'S' | 'B' | 'A' | 'Z' | 'g' | 'N' => {
-                        panic!("pattern.rs does not translate \\{n} yet")
-                    }
+                    'd' => out.push_str(&digit()),
+                    'A' => out.push_str("\\A"),
+                    'Z' => out.push_str("\\z"),
+                    'S' => out.push_str(&not_in(SPACE)),
+                    'W' => out.push_str(&not_in(WORD)),
+                    'D' => out.push_str(&not_in(DIGIT)),
+                    'B' | 'g' | 'N' => panic!("pattern.rs does not translate \\{n} yet"),
                     d if d.is_ascii_digit() => panic!("backreference \\{d}: rewrite it without one"),
                     _ => {
                         out.push('\\');
@@ -106,7 +129,8 @@ pub fn translate(src: &str, flags: Flags) -> String {
                 out.push_str("(?");
                 i += 2;
                 match (chars.get(i), chars.get(i + 1)) {
-                    (Some(':' | '!' | '='), _) => {
+                    // `(?>...)`: an atomic group, the same in fancy-regex.
+                    (Some(':' | '!' | '=' | '>'), _) => {
                         out.push(chars[i]);
                         i += 1;
                     }
@@ -117,6 +141,10 @@ pub fn translate(src: &str, flags: Flags) -> String {
                     }
                     other => panic!("pattern.rs does not translate the group (?{other:?}"),
                 }
+            }
+            '$' if !flags.multiline => {
+                out.push_str("(?=\\n?\\z)");
+                i += 1;
             }
             'i' | 'I' if flags.ignore_case => {
                 out.push_str(FOLD_I);
@@ -158,7 +186,11 @@ fn class(chars: &[char], start: usize, flags: Flags) -> (String, usize) {
                     body.push_str(SPACE);
                     python_classes = true;
                 }
-                'd' | 'D' | 'W' | 'S' | 'b' => panic!("pattern.rs does not translate \\{n} in a class yet"),
+                'd' => {
+                    body.push_str(DIGIT);
+                    python_classes = true;
+                }
+                'D' | 'W' | 'S' | 'b' => panic!("pattern.rs does not translate \\{n} in a class yet"),
                 _ => {
                     body.push('\\');
                     body.push(n);
@@ -208,6 +240,7 @@ mod tests {
             ignore_case: true,
             multiline: true,
             verbose: false,
+            dotall: false,
         };
         let t = translate(r"(?:a|(?<!\|)b)\$", f);
         assert_eq!(t, r"(?im)(?:a|(?<!\|)b)\$");
@@ -220,6 +253,64 @@ mod tests {
             ..Flags::default()
         };
         assert_eq!(translate("a b # c\n d", v), "abd");
+    }
+
+    /// The #206 review finding: the extra letters Python's `[a-z]` folds
+    /// under IGNORECASE go first, so a trailing `-` stays a literal and never
+    /// becomes a range up to İ (which would hold `/`, `.`, digits and `~`).
+    #[test]
+    fn fold_letters_go_first_and_keep_a_trailing_hyphen_literal() {
+        let f = Flags {
+            ignore_case: true,
+            ..Flags::default()
+        };
+        let t = translate("[a-z-]", f);
+        assert_eq!(t, "(?i)[\u{130}\u{131}a-z-]");
+        let whole = |t: &str| fancy_regex::Regex::new(&format!("^(?:{t})$")).unwrap();
+        let re = whole(&t);
+        for yes in ["-", "a", "Z", "\u{130}", "\u{131}", "\u{212a}"] {
+            assert!(re.is_match(yes).unwrap(), "{yes:?}");
+        }
+        for no in ["/", ".", "0", "~", "@", "\u{ad}"] {
+            assert!(!re.is_match(no).unwrap(), "{no:?}");
+        }
+        // Decided on the source: \w's translated ranges hold "a-z" too, but
+        // [\w./-] gets no extra letters (Python's \w already has them).
+        let t = translate(r"[\w./-]", f);
+        assert!(!t.contains("[\u{130}"), "{t}");
+        let re = whole(&t);
+        for yes in ["-", "/", ".", "_", "a", "\u{130}"] {
+            assert!(re.is_match(yes).unwrap(), "{yes:?}");
+        }
+        for no in ["~", "@", "\u{ad}", " "] {
+            assert!(!re.is_match(no).unwrap(), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn complements_follow_pythons_classes() {
+        let m = |p: &str, t: &str| {
+            fancy_regex::Regex::new(&translate(p, Flags::default()))
+                .unwrap()
+                .is_match(t)
+                .unwrap()
+        };
+        // Python's \s has U+001C to U+001F and not U+200B.
+        assert!(m(r"\A\S\z", "a") && m(r"\A\S\z", "\u{200b}"));
+        assert!(!m(r"\A\S\z", " ") && !m(r"\A\S\z", "\u{1c}") && !m(r"\A\S\z", "\u{3000}"));
+        assert!(m(r"\A\W\z", "-") && !m(r"\A\W\z", "_") && !m(r"\A\W\z", "\u{e9}"));
+        assert!(m(r"\A\D\z", "a") && !m(r"\A\D\z", "\u{663}"));
+        // Case-insensitive patterns keep the class exact.
+        let i = Flags {
+            ignore_case: true,
+            ..Flags::default()
+        };
+        assert!(
+            !fancy_regex::Regex::new(&translate(r"\A\S\z", i))
+                .unwrap()
+                .is_match(" ")
+                .unwrap()
+        );
     }
 
     #[test]

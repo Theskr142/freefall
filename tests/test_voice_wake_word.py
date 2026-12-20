@@ -8,6 +8,7 @@ import pytest
 
 from freefall import audio
 from freefall.audio import wav_chunks
+from freefall.audio.early import EarlyTranscriber
 from freefall.cli import _voice_start, build_parser, main
 from freefall.decide.fake import FakeDecider
 from freefall.decide.local import LocalDecider
@@ -45,6 +46,7 @@ def test_wake_word_applies_to_every_utterance(tmp_path, monkeypatch):
         "scroll back up",
         "Free fall type Hello, Jo!",
         "Free-fall: open Notes",
+        "Free-fall: open Freefall",
     ]
     audio.write_wav(path, QUIET + (SPEECH + QUIET) * len(words), RATE)
     stt = SimpleNamespace(transcribe=AsyncMock(side_effect=words))
@@ -60,9 +62,9 @@ def test_wake_word_applies_to_every_utterance(tmp_path, monkeypatch):
     )
     events = asyncio.run(pipe.run(playback(path)))
     assert stt.transcribe.await_count == len(words)
-    assert intents == finals == ["Scroll down.", "type Hello, Jo!", "open Notes"]
+    assert intents == finals == ["Scroll down.", "type Hello, Jo!", "open Notes", "open Freefall"]
     assert [call["text"] for call in decider.calls] == finals
-    assert [event.kind for event in events] == ["ignored"] * 5 + ["final", "ignored", "final", "final"]
+    assert [event.kind for event in events] == ["ignored"] * 5 + ["final", "ignored", "final", "final", "final"]
     assert [event.text for event in events if event.text] == finals
 
 
@@ -70,6 +72,9 @@ def test_wake_word_applies_to_every_utterance(tmp_path, monkeypatch):
     ("decider", "words"),
     [
         (LocalDecider(), "Freefall, see you tomorrow"),
+        (LocalDecider(), "Freefall, I like the new app."),
+        (LocalDecider(), "Freefall, I like Freefall's new look."),
+        (LocalDecider(), "Freefall, I told FREEFALL about Freefall."),
         (LocalDecider(), "Freefall, Freefall!"),
         (LocalDecider(), "Freefall, Freefall, see you tomorrow"),
         (FakeDecider({"addressed_to_agent": 0.1}), "Freefall, open mail"),
@@ -95,6 +100,30 @@ def test_wake_word_alone_cannot_pass_the_address_check(tmp_path, decider, words)
     assert [(e.kind, e.text) for e in events] == [("ignored", "")]
 
 
+@pytest.mark.parametrize(
+    ("wake", "words", "expected"),
+    [
+        (True, "Freefall, Free-fall, open Notes.", "open Notes."),
+        (True, "Freefall, open Freefall.", "open Freefall."),
+        (False, "Freefall, open Notes.", "Freefall, open Notes."),
+    ],
+)
+def test_product_name_in_a_request_survives_the_address_check(tmp_path, wake, words, expected):
+    path = tmp_path / "request.wav"
+    audio.write_wav(path, SPEECH, RATE)
+    intents, finals = [], []
+    pipe = audio.VoicePipeline(
+        SimpleNamespace(transcribe=AsyncMock(return_value=words)),
+        LocalDecider(),
+        require_wake_word=wake,
+        on_intent=intents.append,
+        on_final=finals.append,
+    )
+    events = asyncio.run(pipe.run(playback(path)))
+    assert intents == finals == [expected]
+    assert [(e.kind, e.text) for e in events] == [("final", expected)]
+
+
 def test_silence_never_reaches_transcription(tmp_path):
     path = tmp_path / "silence.wav"
     audio.write_wav(path, QUIET, RATE)
@@ -114,11 +143,21 @@ def test_wake_word_does_not_keep_transcription_error_details(tmp_path):
     assert "private transcript" not in repr(events)
 
 
-def test_cli_waits_for_an_addressed_final(tmp_path, monkeypatch):
+@pytest.mark.parametrize("early", ["on", "off"])
+def test_cli_waits_for_an_addressed_final(tmp_path, monkeypatch, early):
     path = tmp_path / "voice.wav"
-    audio.write_wav(path, QUIET + (SPEECH + QUIET) * 2, RATE)
+    audio.write_wav(path, QUIET + (SPEECH * 3 + QUIET) * 2, RATE)
     args = build_parser().parse_args(["run", "--voice-file", str(path), "--require-wake-word"])
-    cfg = SimpleNamespace(stt="fake:fixture", partial_every_s=0)
+    cfg = SimpleNamespace(stt="fake:fixture", partial_every_s=0, stt_early=early)
+    used = []
+    take = EarlyTranscriber.take
+
+    async def track_early_result(self):
+        text = await take(self)
+        used.append(self.stats.used)
+        return text
+
+    monkeypatch.setattr(EarlyTranscriber, "take", track_early_result)
     stt = SimpleNamespace(name="fake", transcribe=AsyncMock(side_effect=["open mail", "Freefall: open Notes"]))
     monkeypatch.setattr(audio, "make_stt", lambda *_: stt)
     monkeypatch.setattr(audio, "wav_chunks", playback)
@@ -131,6 +170,8 @@ def test_cli_waits_for_an_addressed_final(tmp_path, monkeypatch):
         return task
 
     assert asyncio.run(run()) == "open Notes"
+    assert used == ([1, 1] if early == "on" else [])
+    assert stt.transcribe.await_count == 2
     assert finals == ["open Notes"]
     assert not brain.task_from_partial
     assert "open mail" not in "\n".join(log)
