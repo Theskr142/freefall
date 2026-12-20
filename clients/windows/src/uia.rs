@@ -482,6 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn password_field_keeps_its_identity_but_drops_its_value_and_children() {
+        let (mut window, target) = fixture();
+        let child = window.children[1].clone();
+        let password = &mut window.children[0];
+        // A provider may expose both a value and a plain edit under the password field.
+        password.value = Some("synthetic".into());
+        password.children.push(child);
+
+        let tree = to_ax(&window, &|pid| (pid == target.pid).then_some(target.start_time));
+        let raw = &tree.children[0];
+        assert_eq!(raw.owner, Some(target));
+        assert_eq!(raw.role, "field");
+        assert!(raw.secure);
+        assert!(raw.value.is_none());
+        assert!(raw.children.is_empty());
+
+        let (table, _) = element_table(&[tree], target, [400, 300]);
+        let mut fields = table.iter().filter(|e| e.role == "field");
+        assert_eq!(fields.next().and_then(|e| e.title.as_deref()), Some("Name"));
+        assert!(fields.next().is_none());
+    }
+
+    #[test]
     fn locate_finds_the_table_element_and_never_a_password_field() {
         let (window, me) = fixture();
         let start = |pid: u32| (pid == 10).then_some(99);
