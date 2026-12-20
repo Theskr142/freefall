@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -99,6 +100,14 @@ class Executor:
         return res
 
     async def _post_events(self, res: ExecResult) -> None:
+        if sys.platform == "win32" and res.command.verb in {"press", "hold"} and not self.killswitch.stopped:
+            # Check the whole shortcut first. Pressing and releasing Win alone can open Start.
+            from .windows import virtual_key
+
+            for ev in res.events:
+                if ev.kind == "key_down":
+                    virtual_key(ev.key)
+
         prev: OSEvent | None = None
         count = self.user_event_count if self.live and res.command.verb == "type" else None
         before = count() if count is not None else 0

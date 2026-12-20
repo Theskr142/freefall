@@ -5,11 +5,17 @@ Nothing here calls SendInput: tests stay offline and inject no real input.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import sys
 from types import SimpleNamespace
 
 import pytest
+
+from freefall.act import executor
+from freefall.act.quartz import DryRunBackend
+from freefall.clock import SessionClock
+from freefall.commands import parse_line
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
 
@@ -223,6 +229,48 @@ def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
     assert inp.ki.dwFlags & W.KEYEVENTF_KEYUP and not inp.ki.dwFlags & W.KEYEVENTF_EXTENDEDKEY
     with pytest.raises(ValueError, match="unavailable key"):
         b.post(OSEvent("key_down", keycode=63, key="fn"))
+
+
+@pytest.mark.parametrize("line", ["press win+fn+f2", "press ctrl+shift+fn+a"])
+def test_unmapped_key_rejects_the_whole_windows_shortcut(monkeypatch, backend, line):
+    monkeypatch.setattr(executor, "sys", SimpleNamespace(platform="win32"), raising=False)
+    fake, sent = backend
+    run = executor.Executor(fake, SessionClock(), live=True)
+    with pytest.raises(ValueError, match="unavailable key on Windows: 'fn'"):
+        asyncio.run(run.execute(parse_line(line), None))
+    assert not sent and not run.held.keys
+
+    asyncio.run(run.execute(parse_line("press ctrl+f2"), None))
+    assert [i.ki.wVk for batch in sent for i in batch] == [0xA2, 0x71, 0x71, 0xA2]
+
+
+@pytest.mark.parametrize("line", ["press win+fn+f2", "hold fn"])
+def test_windows_dry_run_rejects_unmapped_keys_and_releases_prior_holds(monkeypatch, line):
+    monkeypatch.setattr(executor, "sys", SimpleNamespace(platform="win32"), raising=False)
+    backend = DryRunBackend()
+    run = executor.Executor(backend, SessionClock())
+    asyncio.run(run.execute(parse_line("hold shift"), None))
+    with pytest.raises(ValueError, match="unavailable key on Windows: 'fn'"):
+        asyncio.run(run.execute(parse_line(line), None))
+    assert [(e.kind, e.key) for e in backend.posted] == [("key_down", "shift"), ("key_up", "shift")]
+    assert not run.held.keys
+
+
+def test_windows_stop_takes_priority_over_unmapped_keys(monkeypatch):
+    monkeypatch.setattr(executor, "sys", SimpleNamespace(platform="win32"), raising=False)
+    backend = DryRunBackend()
+    run = executor.Executor(backend, SessionClock())
+    run.killswitch.trigger("stop")
+    result = asyncio.run(run.execute(parse_line("press win+fn+f2"), None))
+    assert result.error == "stopped by kill switch" and not backend.posted
+
+
+def test_macos_dry_run_still_accepts_fn(monkeypatch):
+    monkeypatch.setattr(executor, "sys", SimpleNamespace(platform="darwin"), raising=False)
+    backend = DryRunBackend()
+    run = executor.Executor(backend, SessionClock())
+    asyncio.run(run.execute(parse_line("press fn+f2"), None))
+    assert [e.key for e in backend.posted] == ["fn", "f2", "f2", "fn"]
 
 
 def test_unicode_types_utf16_code_units_without_layout(backend):
