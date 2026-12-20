@@ -187,7 +187,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
     assert shim.isascii()
     code = [ln.strip() for ln in shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
     # The real launcher, one folder up, with every argument (--port and the like).
-    assert code == ["@echo off", '"%~dp0..\\freefall-brain.cmd" %*']
+    assert code[0] == "@echo off" and '"%HERE%..\\freefall-brain.cmd" %*' in code and 'set "HERE=%~dp0"' in code
     brain = (PKG / "freefall-brain.cmd").read_text(encoding="utf-8")
     assert '"%~dp0brain\\python\\python.exe" -I -B -m' in brain, (
         "resolves from its own folder, wherever it is called from"
