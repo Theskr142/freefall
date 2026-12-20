@@ -109,7 +109,7 @@ def test_deadline_still_applies_when_a_field_needs_a_second_check(monkeypatch, e
     as_brain_host(monkeypatch, "macos")
     brain, _, _, decider = make('type #1 "sample"\ndone "ok"\n', platform="macos", max_seconds=5)
     brain.elements = ElementStore()
-    brain.elements.put(table(FIELD, size=(1280, 831)))
+    brain.elements.put(table(FIELD, seq=brain.ring.newest().seq, size=(1280, 831)))
     decider.answers["risk"] = 4
     attempts = []
 
