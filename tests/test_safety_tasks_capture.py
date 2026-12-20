@@ -846,6 +846,11 @@ def test_an_encoded_command_after_a_switch_with_a_value_never_runs(monkeypatch, 
         "Start-Process powershell -ArgumentList '-NoProfile -Command Remove-Item C:\\x'",
         "Start-Process pwsh -ArgumentList '-ep bypass -c Remove-Item C:\\x'",
         "saps powershell @('-c', 'Remove-Item C:\\x')",
+        # Check the program run by the console host, Terminal or compatibility launcher.
+        "conhost.exe vssadmin delete shadows /all /quiet",
+        "C:\\Windows\\System32\\conhost.exe shutdown /s /t 0",
+        "wt -w 0 nt reg delete HKLM\\SOFTWARE\\X /f",
+        "pcalua -a shutdown.exe -c /s",
         # Turning Microsoft Defender off or excluding paths from it.
         "Set-MpPreference -DisableRealtimeMonitoring $true",
         "Set-MpPreference -DisableIOAVProtection $true -DisableBehaviorMonitoring $true",
@@ -876,6 +881,12 @@ def test_windows_deny_variants_are_denied(text):
         "Start-Process cmd -ArgumentList '/c dir'",
         "start chrome https://example.com",
         "Start-Process pwsh -ArgumentList '-File build.ps1 -e prod'",
+        "conhost.exe notepad.exe",
+        "conhost --headless cmd /c dir",
+        "wt -w 0 nt notepad.exe",
+        'wt -p "Command Prompt" -d C:\\src',
+        "wt powershell -NoProfile",
+        "pcalua -a notepad.exe",
     ],
 )
 def test_windows_deny_variants_leave_ordinary_commands(text):
