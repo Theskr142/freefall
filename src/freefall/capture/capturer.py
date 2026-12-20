@@ -54,28 +54,31 @@ class Capturer:
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
-        keep, changed, score = self.gate.check(img, t)
-        if not keep:
-            # The screen still matches the newest kept frame: record that so the
-            # observation clock measures real staleness, not gate hold time.
-            newest = self.ring.newest()
-            if newest is not None:
-                newest.meta["verified_t"] = t
-            return None
-        jpeg = encode_jpeg(img, self.jpeg_quality)
-        self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+        with self.gate.candidate(img, t) as (keep, changed, score):
+            if not keep:
+                # Only a match against a successfully stored image verifies it.
+                newest = self.ring.newest()
+                if newest is not None:
+                    newest.meta["verified_t"] = t
+                return None
+            jpeg = encode_jpeg(img, self.jpeg_quality)
+            self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+            frame = Frame(
+                jpeg=jpeg,
+                width=img.width,
+                height=img.height,
+                t=t,
+                display=self.display,
+                changed=changed,
+                diff=round(score, 2),
+                meta={
+                    "grab_ms": self.stats["grab_ms"],
+                    "encode_ms": self.stats["encode_ms"],
+                    "backend": self.backend.name,
+                },
+            )
+            self.ring.push(frame)
         self.stats["kept"] += 1
-        frame = Frame(
-            jpeg=jpeg,
-            width=img.width,
-            height=img.height,
-            t=t,
-            display=self.display,
-            changed=changed,
-            diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
-        )
-        self.ring.push(frame)
         if self.on_frame:
             self.on_frame(frame)
         return frame
