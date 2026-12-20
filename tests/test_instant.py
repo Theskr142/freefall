@@ -389,7 +389,9 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
                 await ack(ws, c)
                 report = await until(ws, "clock.report", cmd_id=c["cmd_id"])
                 to_ack.append((time.perf_counter() - t0) * 1000)
-                assert report["inf"] is not None
+                # No model wrote the line: not measured, never a made-up 0 ms.
+                assert report["inf"] is None and report["net"] is None and report["line"] is None
+                assert report["obs"] is not None
                 await until(ws, "computer.label.updated", label="Listening")
                 await asyncio.wait_for(s.job, 1)
 
