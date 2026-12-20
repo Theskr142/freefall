@@ -11,11 +11,12 @@ from typing import Callable
 from ..clock import SessionClock
 from ..commands import ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
-from ..types import Frame
+from ..types import DisplayGeometry, Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+POINTER_EVENTS = {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -56,6 +57,11 @@ class Executor:
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        # Windows live runs: the current monitor list. A frame's points are only
+        # good while its display is still where the frame saw it.
+        self.live_displays: Callable[[], list[DisplayGeometry]] | None = None
+        self._display: DisplayGeometry | None = None
+        self.pressed_on: DisplayGeometry | None = None
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -87,6 +93,16 @@ class Executor:
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)
+            return res
+        self._display = frame.display if frame is not None else None
+        points = any(ev.kind in POINTER_EVENTS and ev.x is not None for ev in res.events)
+        if points and self.display_moved(self._display):
+            res.events = []
+            res.error = (
+                f"display {self._display.display_id} moved, changed size or was disconnected since this frame; "
+                "nothing was sent"
+            )
+            self.release_all()
             return res
         try:
             await self._post_events(res)
@@ -144,9 +160,11 @@ class Executor:
                 self.held.button = ev.button
                 # `hold mouse` goes down where the last move left the pointer.
                 self.pressed_at = (ev.x, ev.y) if ev.x is not None and ev.y is not None else self.pointer
+                self.pressed_on = self._display
             elif ev.kind == "mouse_up":
                 self.held.button = None
                 self.pressed_at = None
+                self.pressed_on = None
             if ev.x is not None and ev.y is not None:
                 self.pointer = (ev.x, ev.y)
             prev = ev
@@ -162,7 +180,10 @@ class Executor:
         lets go. A `release all` line from the planner is planned like any
         line and lets go where the pointer is."""
         back = self.pressed_at if self.held.button else None
+        if back is not None and self.display_moved(self.pressed_on):
+            back = None  # that point is now on another screen or none: let go in place
         self.pressed_at = None
+        self.pressed_on = None
         evs = release_all(self.held)
         if back is not None:
             x, y = back
@@ -176,3 +197,18 @@ class Executor:
             except Exception:
                 pass
         return evs
+
+    def display_moved(self, display: DisplayGeometry | None) -> bool:
+        """True unless the live monitor list still has `display` with the same id,
+        place and size: it was unplugged, moved, made primary, or set to a new
+        resolution or rotation. A list that cannot be read or comes back empty
+        cannot confirm it either, so it counts as moved. Without a list (other
+        platforms, dry-run) nothing is checked."""
+        if self.live_displays is None or display is None:
+            return False
+        try:
+            live = self.live_displays()
+        except Exception:
+            return True
+        rect = (display.x, display.y, display.width_pt, display.height_pt)
+        return not any(d.display_id == display.display_id and (d.x, d.y, d.width_pt, d.height_pt) == rect for d in live)
