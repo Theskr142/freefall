@@ -54,6 +54,60 @@ async def refuse(ws, c, error):
     await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error=error)])
 
 
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [['open "Missing"']],
+        [["click 10 10", 'open "Missing"']],
+        [["click 10 10"], ['open "Missing"']],
+        [['open "Missing"'], ["click 10 10"]],
+        [['open "Missing"'], ["click 10 10", 'done "opened"']],
+    ],
+    ids=["refusal-only", "earlier-click", "click-already-settled", "click-on-retry", "ineffective-retry"],
+)
+def test_recovery_waits_only_for_posted_input(monkeypatch, turns):
+    as_brain_host(monkeypatch, "windows")
+    seen, waits, lines = [], [], []
+    planner(monkeypatch, [*turns, ['say "Which app should I use?"']], seen)
+
+    async def request(key, kind, timeout, *, cmds):
+        lines.append(cmds[0]["line"])
+        if lines[-1] == 'open "Missing"':
+            return {"ok": False, "error": "off_target_app"}
+        return {"ok": True, "at": 42.0}
+
+    async def wait_change_after(t, timeout, *, client_t=None):
+        waits.append((t, client_t))
+        return None  # unchanged screen, without sleeping for the timeout
+
+    async def run():
+        async with client("background", platform="windows") as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            # Distinguish the click and the refusal even on a coarse clock.
+            monkeypatch.setattr(s.clock, "now", lambda: len(lines) / 10)
+            monkeypatch.setattr(s, "request", request)
+            monkeypatch.setattr(s.ring, "wait_change_after", wait_change_after)
+            brain = s.brain(planning=True)
+            brain.cfg.early_done_threshold = None
+            brain.cfg.verify_done = False
+            result = await brain.run("open a different app")
+            assert result.status == "asked"
+            return brain
+
+    brain = asyncio.run(run())
+    assert lines == [line for turn in turns for line in turn] + ['say "Which app should I use?"']
+    assert len(seen) == len(turns) + 1 and any("off_target_app" in context for _, context in seen[1:])
+    # One app-response clock and one wait before replanning for a real
+    # click. Neither should wait for the refused open, even on a later turn.
+    clicks = [t.dispatched_t for t in brain.timings if t.command == "click 10 10"]
+    assert [t for t, _ in waits] == clicks * 2
+    assert [at for _, at in waits if at is not None] == [42.0] * len(clicks)
+    # The stale-plan watcher still needs the last click across turn boundaries.
+    assert brain._last_dispatch_t == (clicks[-1] if clicks else None)
+    if 'done "opened"' in lines:
+        assert "No visible screen change after click 10 10" in seen[-1][1]
+
+
 def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []
