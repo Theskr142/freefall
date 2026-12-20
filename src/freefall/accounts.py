@@ -26,6 +26,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -127,7 +128,8 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
 
 def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = TIMEOUT) -> tuple[int, str] | None:
     """(exit code, output) or None when it could not start or ran past `timeout`.
-    The CLI runs in its own process group, so a child it left behind is stopped too."""
+    If the command exits but a helper keeps the pipe open past the deadline,
+    return the exit code with empty text. The output may be incomplete."""
     try:
         p = subprocess.Popen(
             argv,
@@ -140,23 +142,75 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         )
     except OSError:
         return None
-    try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            # Windows has neither killpg nor SIGKILL: stop the CLI itself.
-            if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+
+    def stop_probe() -> int | None:
+        # Don't poll before killpg: reaping an exited leader can free its
+        # group number while a helper in another group still holds the pipe.
+        if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            try:
                 os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
             else:
-                p.kill()
-        except OSError:
+                # A normal exit code survives group cleanup. A command we
+                # stopped with SIGKILL has no status to report.
+                code = p.wait(timeout=1)
+                return code if code >= 0 else None
+        code = p.poll()
+        if code is None:
             p.kill()
+            p.wait(timeout=1)
+        return code
+
+    def read_ready(fd: int) -> bytes | None:
+        """None means no data yet, b'' means EOF."""
         try:
-            p.communicate(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        return None
-    return p.returncode, out[:LIMIT].decode("utf-8", "replace")
+            if os.name == "nt":
+                # Python 3.11 has no os.set_blocking for Windows pipes.
+                import _winapi
+                import msvcrt
+
+                if not _winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd), 0)[0]:
+                    return None
+            return os.read(fd, 8192)
+        except BlockingIOError:
+            return None
+        except BrokenPipeError:
+            return b""
+
+    # A launcher may exit before its helper finishes the answer.
+    assert p.stdout is not None
+    out = bytearray()
+    deadline = time.monotonic() + timeout
+    with p.stdout:
+        try:
+            fd = p.stdout.fileno()
+            if os.name != "nt":
+                os.set_blocking(fd, False)
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                chunk = read_ready(fd)
+                if chunk == b"":
+                    code = p.wait(timeout=remaining)
+                    break
+                if chunk:
+                    out.extend(chunk[: LIMIT - len(out)])
+                else:
+                    time.sleep(min(0.01, remaining))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            try:
+                code = stop_probe()
+            except subprocess.TimeoutExpired:
+                return None
+            if code is None or isinstance(exc, OSError):
+                return None
+            # A prefix can look like a complete sign-in message. Only the
+            # exit code is final, so text-dependent checks get no answer.
+            return code, ""
+    return code, out.decode("utf-8", "replace")
 
 
 def check(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = None, timeout: float = TIMEOUT) -> str:
