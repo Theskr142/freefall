@@ -10,12 +10,6 @@ freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
-A connection check can succeed before the brain needs a model. If a task
-reports `missing_model`, set `FREEFALL_PROVIDER` in the brain's environment
-to the vendor and model ID together (for example, `gemini:<model-id>` with
-your actual model ID), then restart the brain. `--fake` replaces the client
-backends only. The brain still uses the configured provider.
-
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). Background
@@ -38,6 +32,12 @@ is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
 first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
 `--text`. The Linux client (`freefall-linux`) shares this runner.
+
+A connection check can succeed before the brain needs a model. If a task
+reports `missing_model`, set `FREEFALL_PROVIDER` in the brain's environment
+to the vendor and model ID together (for example, `gemini:<model-id>` with
+your actual model ID), then restart the brain. `--fake` replaces the client
+backends only. The brain still uses the configured provider.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under

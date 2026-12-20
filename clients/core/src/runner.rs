@@ -90,7 +90,9 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
-/// Brain errors that refuse the request before any task starts.
+/// Brain errors that refuse the request itself: the model has no key, or a
+/// scripted demo model was asked to act outside dry-run.
+/// A missing model name also prevents the task from starting.
 const REFUSED_REQUEST: [&str; 3] = ["missing_key", "missing_model", "dry_run_only"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
