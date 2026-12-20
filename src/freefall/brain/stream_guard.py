@@ -71,12 +71,16 @@ class StreamGuard:
             self.repeats += 1
             return ""
         if o > have:
-            if self._pending.get(o, s) != s:
-                return self._stop("the same part of the reply arrived with different text")
-            if o in self._pending:
-                self.repeats += 1
-                return ""
-            if len(self._pending) >= MAX_PENDING:
+            pending = self._pending.get(o)
+            if pending is not None:
+                # A replay can end at a different boundary. Keep the longer
+                # fragment if the two agree on their overlap.
+                if pending.startswith(s):
+                    self.repeats += 1
+                    return ""
+                if not s.startswith(pending):
+                    return self._stop("the same part of the reply arrived with different text")
+            elif len(self._pending) >= MAX_PENDING:
                 return self._stop("too many chunks out of order")
             self._pending[o] = s
             self.reordered += 1
