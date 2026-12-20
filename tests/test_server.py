@@ -644,3 +644,23 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("spec", ["gemini", "Gemini:  "])
+def test_missing_model_refuses_the_request_without_losing_the_session(monkeypatch, spec):
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.provider = spec
+            await send(ws, "input.text.append", text="Describe what is on my screen")
+            error = await until(ws, "error")
+            assert error["code"] == "missing_model"
+            assert error["message"] == "Set the provider to gemini:<model> and restart the brain."
+            assert s.job is None
+
+            s.cfg.provider = "fake"
+            await send(ws, "input.text.append", text="continue")
+            await until(ws, "computer.commands")
+
+    asyncio.run(run())

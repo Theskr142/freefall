@@ -90,9 +90,8 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
-/// Brain errors that refuse the request itself: the model has no key, or a
-/// scripted demo model was asked to act outside dry-run.
-const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
+/// Brain errors that refuse the request before any task starts.
+const REFUSED_REQUEST: [&str; 3] = ["missing_key", "missing_model", "dry_run_only"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -673,6 +672,11 @@ mod tests {
         use serde_json::json;
 
         let cases = [
+            (
+                "freefall-windows/0.2",
+                "missing_model",
+                "Set the provider to gemini:<model> and restart the brain.",
+            ),
             (
                 "freefall-windows/0.2",
                 "missing_key",

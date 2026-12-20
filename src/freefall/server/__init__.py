@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..providers import MissingModel
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -156,6 +157,13 @@ class Hub:
                     await s.receive(msg)
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
+                except MissingModel as exc:
+                    # Only the registered vendor is safe to send back, not the raw spec.
+                    await s.emit(
+                        "error",
+                        code="missing_model",
+                        message=f"Set the provider to {exc.vendor}:<model> and restart the brain.",
+                    )
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
                 except (
