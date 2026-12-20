@@ -68,8 +68,8 @@ jobs:
     if: needs.discover.outputs.rows != '[]'
     name: PR ${{ matrix.pr.number }} / ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'Windows' && 'windows-latest' || 'ubuntu-latest' }}
-    # Two complete Windows suites at 20 minutes each, plus setup. Linux is unchanged.
-    timeout-minutes: ${{ matrix.platform == 'Windows' && 45 || 30 }}
+    # Two complete suites at 20 minutes each on either platform, plus setup.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -80,7 +80,7 @@ jobs:
       - name: Load the pinned comparison tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 11e4b85f7ef9edcd258b8fcb961dc5d07f9d3319
+          ref: 41c1d3f5b548fd37b2066c0c234e5f56310a3ac7
           path: pilot
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
