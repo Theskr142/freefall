@@ -347,11 +347,15 @@ mod close_handshake {
     struct Duplex {
         input: Cursor<Vec<u8>>,
         output: Vec<u8>,
+        fail_deadline: bool,
         fail_next_write: bool,
     }
 
     impl CloseStream for Duplex {
         fn bound_close_write(&self) -> io::Result<()> {
+            if self.fail_deadline {
+                return Err(ErrorKind::Unsupported.into());
+            }
             Ok(()) // In-memory writes never block.
         }
     }
@@ -443,6 +447,18 @@ mod close_handshake {
         assert_eq!(reason.as_deref(), Some("finished"));
         assert!(!ws.get_ref().fail_next_write, "the reply was attempted");
         assert!(ws.get_ref().output.is_empty(), "a broken pipe is not retried");
+    }
+
+    #[test]
+    fn a_failed_write_deadline_skips_the_reply_and_preserves_the_reason() {
+        let mut ws = closing_client(false);
+        ws.get_mut().fail_deadline = true;
+        ws.get_mut().fail_next_write = true;
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(ws.get_ref().fail_next_write, "no unbounded write was attempted");
+        assert!(ws.get_ref().output.is_empty());
     }
 }
 
