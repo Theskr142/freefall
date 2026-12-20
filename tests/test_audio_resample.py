@@ -28,3 +28,14 @@ def test_downsample_pcm16_prefixes(src, dst, expected):
 def test_downsample_rejects_incomplete_pcm16(src):
     with pytest.raises(ValueError):
         resample(b"\x01\x00\x02", src, 16_000)
+
+
+@pytest.mark.parametrize("pcm", [b"\x01", b"\x01\x00\x02"])
+def test_same_rate_rejects_incomplete_pcm16(pcm):
+    with pytest.raises(ValueError):
+        resample(pcm, 16_000, 16_000)
+
+
+@pytest.mark.parametrize("pcm", [b"", b"\x00\x80\xff\x7f"])
+def test_same_rate_preserves_whole_samples(pcm):
+    assert resample(pcm, 16_000, 16_000) == pcm
