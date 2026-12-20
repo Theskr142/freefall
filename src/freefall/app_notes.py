@@ -11,6 +11,7 @@ says so, and the gate, confirmations and modes do not read them at all.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import tempfile
 import time
@@ -161,7 +162,7 @@ class AppNotes:
     def all(self) -> dict[str, list[str]]:
         return self._read()
 
-    def for_app(self, name: str | None) -> tuple[str, list[str]] | None:
+    def for_app(self, name: str | None, *, windows: bool = False) -> tuple[str, list[str]] | None:
         """(stored app name, its notes) for `name`, or None. Never raises: a
         broken file means no notes, not a failed task."""
         if not name or not app_key(name):
@@ -170,10 +171,15 @@ class AppNotes:
             notes = self._read()
         except AppNotesError:
             return None
-        key = app_key(name)
-        for app, lines in notes.items():
-            if app_key(app) == key:
-                return app, lines
+        keys = [app_key(name)]
+        # Windows Private mode also accepts a full executable path. Prefer
+        # notes saved for that path, then try the same name as --private.
+        if windows and name.lower().endswith(".exe") and ntpath.isabs(name):
+            keys.append(app_key(ntpath.basename(name)))
+        for key in keys:
+            for app, lines in notes.items():
+                if app_key(app) == key:
+                    return app, lines
         return None
 
     # ----------------------------------------------------------------- write
