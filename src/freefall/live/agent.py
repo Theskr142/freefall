@@ -335,6 +335,10 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+# Only the last 400 characters reach the client. The trace needs just the last 200.
+TRANSCRIPT_CHARS = 400
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -389,7 +393,7 @@ class LiveAgent:
         # denied one (waiting on act_lock) sees it change and does not run.
         self.denials = 0
         self.last_act_t: float | None = None
-        self.agent_text = ""
+        self._clear_reply()
         self.user_text = ""
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
@@ -570,6 +574,10 @@ class LiveAgent:
                     await self.s.live_stop(disconnected=True)
                 return
 
+    def _clear_reply(self) -> None:
+        self.agent_text = ""
+        self._reply_has_text = False
+
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
@@ -609,16 +617,19 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
+            self.user_text = (ev.text if ev.final else self.user_text + ev.text)[-TRANSCRIPT_CHARS:]
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            await s.emit("live.transcript", role="user", text=self.user_text, final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
-            self.agent_text += ev.text
-            await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
+            self.agent_text = (self.agent_text + ev.text)[-TRANSCRIPT_CHARS:]
+            # The last non-space character can scroll out of the window before turn_complete.
+            if not self._reply_has_text and ev.text and not ev.text.isspace():
+                self._reply_has_text = True
+            await s.emit("live.transcript", role="agent", text=self.agent_text, final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
@@ -635,15 +646,15 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
-            self.agent_text = ""
+            self._clear_reply()
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
-            if self.agent_text.strip():
+            if self._reply_has_text:
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
-            self.agent_text = ""
+                await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)
+            self._clear_reply()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -662,7 +673,7 @@ class LiveAgent:
                 task.cancel()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
             self.playing_until = NOT_PLAYING
-            self.agent_text = ""
+            self._clear_reply()
             self.metrics.interrupts += 1
             self.trace.append({"t": round(s.clock.now(), 3), "barge_in": True})
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
@@ -674,7 +685,7 @@ class LiveAgent:
         s = self.s
         self.heard_stop = True
         self.playing_until = NOT_PLAYING
-        self.agent_text = ""
+        self._clear_reply()
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
