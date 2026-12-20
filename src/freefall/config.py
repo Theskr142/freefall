@@ -469,6 +469,27 @@ class ConfigError(ValueError):
     """A config file could not be opened or parsed."""
 
 
+def explicit_config_path(path: str | Path) -> Path:
+    """The file an explicit --config names, resolved once.
+
+    The text is checked as given: pathlib drops a leading ./ or .\\, so
+    Path(".\\~\\x.toml").expanduser() would read ~\\x.toml in the home
+    folder, and .\\~x.toml a sibling user's folder on Windows. ~ alone, or
+    ~ and then a separator, means the current home, as before. On Windows,
+    ~NAME is a file here: expanduser would guess a folder named NAME next to
+    the home folder without checking that the user exists. On macOS and Linux ~NAME expands only
+    for a real user, as before. Anything else, absolute or relative, is
+    used literally and never expanded later.
+    """
+    text = os.fspath(path)
+    seps = tuple(s for s in (os.sep, os.altsep) if s)
+    if text == "~" or text.startswith(tuple("~" + s for s in seps)):
+        return Path(text).expanduser()
+    if text.startswith("~") and sys.platform != "win32":
+        return Path(text).expanduser()
+    return Path(text)
+
+
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     """Drop keys a working-directory config may not set, and say which."""
     dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
@@ -559,7 +580,7 @@ def _read_config(
 ) -> Config:
     cfg = Config()
     named: set[str] = set()
-    paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
+    paths = [explicit_config_path(path)] if path is not None else CONFIG_PATHS
     for p in paths:
         if not p.is_file():
             if path is None:
