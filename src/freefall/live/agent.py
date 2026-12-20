@@ -392,43 +392,62 @@ class LiveAgent:
         """Change-gated frames at <= the backend's fps (paced by activity);
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
-        last_seq, last_sent, prev = 0, -1e9, None
+        last_seq, last_attempt, prev = 0, -1e9, None
+        accepted_jpeg: bytes | None = None
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
-            if f is None:
-                f = ring.newest()
-                idle = getattr(self.backend, "idle_s", 0.0)
-                # While the client holds frames the newest one may be stale:
-                # never resend it as if it were the screen now.
-                held = getattr(self.s, "frames_held", None) is not None or (f is not None and self.frame_held(f))
-                if f is not None and prev is not None and idle > self.keepalive_s and not held:
-                    await self.backend.send_frame(f)  # keeps the 120 s idle timer away
+            keepalive = f is None
+            if keepalive and (
+                prev is None
+                or getattr(self.backend, "idle_s", 0.0) <= self.keepalive_s
+                or getattr(self.s, "frames_held", None) is not None
+            ):
                 continue
             # Wait out the gap, but wake early when the user starts talking.
-            while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
+            while (wait := self.frame_gap() - (time.monotonic() - last_attempt)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
-            last_seq = f.seq
+            if f is None:
+                continue
+            # While the client holds frames the newest one may be stale:
+            # never send it as if it were the screen now.
             if self.frame_held(f):
+                if not keepalive:
+                    last_seq = f.seq
+                    self.metrics.frames_skipped += 1
+                continue
+            # A capture can repeat a declined change. Compare with the last
+            # accepted full source, even when the backend received a crop.
+            if not keepalive and f.jpeg == accepted_jpeg:
+                last_seq = f.seq
                 self.metrics.frames_skipped += 1
                 continue
             try:
                 with Image.open(BytesIO(f.jpeg)) as im:
                     img = im.convert("RGB")
             except Exception:
+                last_seq = f.seq
                 continue
             frac, box = diff_box(prev, img)
-            if box is None:
+            if box is None and not keepalive:
+                last_seq = f.seq
                 self.metrics.frames_skipped += 1
                 continue
             send, note = f, ""
-            if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
+            if not keepalive and self.backend.prefers_crops and prev is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
-                self.metrics.crops_sent += 1
+            # The backend paces send starts, including keepalives. A refusal
+            # leaves the change pending so the next slot picks the newest frame.
+            if keepalive and getattr(self.s, "frames_held", None) is not None:
+                continue
+            last_attempt = time.monotonic()
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
-                last_sent = time.monotonic()
+                if note:
+                    self.metrics.crops_sent += 1
+                last_seq = f.seq
                 prev = img
+                accepted_jpeg = f.jpeg
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
