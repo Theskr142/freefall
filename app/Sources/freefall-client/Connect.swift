@@ -64,7 +64,7 @@ enum Connect {
                 : "capture: Private mode, only \(args.app ?? "?")'s windows")
         }
         s.events.connected = { c in
-            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?")")
+            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?") stt=\(c.stt ?? "?")")
             if let text = args.options["text"] {
                 // Give capture a moment so the brain has a frame to plan on.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { log("input.text.append \"\(text)\""); s.sendText(text) }
