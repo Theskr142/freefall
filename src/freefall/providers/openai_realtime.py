@@ -35,7 +35,9 @@ class OpenAIRealtime:
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800, audio=None):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         url = self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
         async with connect(
             url,
@@ -104,15 +106,30 @@ class OpenAIRealtime:
                 # as a message arrives.
                 async with asyncio.timeout(60):
                     raw = await ws.recv()
-                event = json.loads(raw)
-                if event["type"] == "response.output_text.delta":
-                    self.timing.mark_token()
-                    yield event["delta"]
-                elif event["type"] == "error":
-                    raise ProviderError(f"Realtime error: {event['error'].get('code')}")
-                elif event["type"] == "response.done":
+                try:
+                    event = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    raise ProviderError("the realtime server sent a frame that is not JSON") from None
+                if not isinstance(event, dict):
+                    raise ProviderError(f"the realtime server sent a {type(event).__name__} instead of an event")
+                kind = event.get("type")
+                if kind == "response.output_text.delta":
+                    delta = event.get("delta")
+                    if isinstance(delta, str):
+                        self.timing.mark_token()
+                        yield delta
+                elif kind == "error":
+                    error = event.get("error")
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if type(code) not in (str, int) or code == "":
+                        code = "unknown"
+                    raise ProviderError(f"Realtime error: {code}")
+                elif kind == "response.done":
                     self.timing.mark_done()
-                    status = event["response"]["status"]
+                    response = event.get("response")
+                    status = response.get("status") if isinstance(response, dict) else None
+                    if not isinstance(status, str) or not status:
+                        raise ProviderError("Realtime response missing status")
                     if status != "completed":
                         raise ProviderError(f"Realtime response: {status}")
                     return
