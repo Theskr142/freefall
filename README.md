@@ -103,7 +103,13 @@ To try the offline demo with a simulated screen, use two terminals. Start with n
 2. Run `freefall client --fake --mode dry-run --text hi` in the second. Look for `ok=true` and a dry-run message. The `--fake` flag simulates the desktop. The first command selects the offline model.
 3. Press Ctrl+C in the first terminal to stop the brain.
 
-**Python CLI.** With the Python CLI installed, run `freefall run --provider fake:demo --decider local --text hi`. If the demo's usual click falls outside the screenshot, it uses the center instead.
+**Windows MSI preview.** The Start menu opens `freefall.cmd` for interactive tasks. It takes no arguments. The MSI adds `freefall-brain.cmd` and `freefall-windows.exe` to PATH. For a demo with a simulated desktop, open two new PowerShell windows and use a free port (8799 below).
+
+1. Run `freefall-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted` in the first window. Wait for `brain listening` on port 8799 with `provider=fake:demo decider=local`. If the command exits or reports an error, stop here.
+2. Run `freefall-windows.exe --brain ws://127.0.0.1:8799/v1/session --fake --mode dry-run --text hi` in the second. Keep `--fake` to simulate the screen. Look for `ok=true` and a dry-run message.
+3. Press Ctrl+C in the first window to stop the demo.
+
+**Python CLI.** The `run` and `doctor` subcommands require the Python CLI. With it installed, run `freefall run --provider fake:demo --decider local --text hi`. If the demo's usual click falls outside the screenshot, it uses the center instead.
 
 Terminal only, no app:
 
