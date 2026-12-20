@@ -1,4 +1,4 @@
-"""Second review of the name floor (code-keeper on #73 at 21d6dbe), each
+"""Second review of the name floor (on #73 at 21d6dbe), each
 replayed with the fake planner and, where it matters, a decider that fails
 so the offline check answers. No real model is called.
 
@@ -26,6 +26,7 @@ from freefall.elements import parse_table
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 
+from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
 
@@ -55,6 +56,7 @@ async def replay(
     focus_late=False,
     decider_fails=False,
     fail_after_refusal=False,
+    platform="macos",
 ):
     """Run `task` with the fake planner writing `script`. Risk questions score
     0.1, or the decider raises (`decider_fails`) so the offline check
@@ -77,7 +79,8 @@ async def replay(
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
     state = dict(held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1))
-    async with client(decider="fake") as (ws, s):
+    as_brain_host(monkeypatch, platform)
+    async with client(decider="fake", platform=platform) as (ws, s):
         if elements:
             await send(ws, "ax.elements", **payload(*elements))
         if focus is not None and not focus_late:
@@ -146,21 +149,28 @@ def test_hold_return_on_the_focused_send_button_asks(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "script",
+    "platform, script",
     [
-        'hold cmd\npress return\nrelease cmd\ndone "sent"\n',
-        'hold cmd\nhold return\nrelease all\ndone "sent"\n',
-        'hold cmd\nhold shift\npress d\nrelease all\ndone "sent"\n',
+        ("macos", 'hold cmd\npress return\nrelease cmd\ndone "sent"\n'),
+        ("macos", 'hold cmd\nhold return\nrelease all\ndone "sent"\n'),
+        ("macos", 'hold cmd\nhold shift\npress d\nrelease all\ndone "sent"\n'),
+        ("windows", 'hold ctrl\npress return\nrelease ctrl\ndone "sent"\n'),
+        ("windows", 'hold ctrl\nhold return\nrelease all\ndone "sent"\n'),
+        ("windows", 'hold alt\npress s\nrelease all\ndone "sent"\n'),
     ],
 )
-def test_held_modifiers_count_for_the_send_shortcuts(monkeypatch, script):
-    ran, asked, _ = run(monkeypatch, [COMPOSE], script, focus=dict(role="AXTextArea", title="Message"))
-    assert len(asked) == 1 and asked[0].split(" (")[0] in ("press return", "hold return", "press d")
-    assert "hold cmd" in ran and not any(x in ran for x in ("press return", "hold return", "press d"))
+def test_held_modifiers_count_for_the_send_shortcuts(monkeypatch, platform, script):
+    ran, asked, _ = run(
+        monkeypatch, [COMPOSE], script, focus=dict(role="AXTextArea", title="Message"), platform=platform
+    )
+    held = script.split("\n")[0]  # the modifier, held first
+    sent = ("press return", "hold return", "press d", "press s")
+    assert len(asked) == 1 and asked[0].split(" (")[0] in sent
+    assert held in ran and not any(x in ran for x in sent)
 
 
 def test_holding_a_modifier_alone_runs():
-    gate = SafetyGate(FakeDecider({"risk": 0}))
+    gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
     assert asyncio.run(gate.check(parse_line("hold cmd"))).action == "allow"
 
 
@@ -261,7 +271,12 @@ DIALOG = "Delete “Report 12”? This cannot be undone."
 )
 def test_back_out_buttons_in_a_delete_dialog_run(name):
     t = parse_table(payload(el(7, "AXButton", name, 2, 2, dialog=DIALOG)))
-    assert asyncio.run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line("press #7", elements=t))).action == "allow"
+    assert (
+        asyncio.run(
+            SafetyGate(FakeDecider({"risk": 0}), platform="macos").check(parse_line("press #7", elements=t))
+        ).action
+        == "allow"
+    )
 
 
 @pytest.mark.parametrize("text", ["注文履歴", "تحويل الملف", "清空搜索", "암호화", "주문 내역", "مسح البحث"])
