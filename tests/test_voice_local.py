@@ -10,6 +10,7 @@ import io
 import json
 import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import wave
@@ -276,6 +277,34 @@ def test_whisper_local_is_the_default_loopback_spec():
     assert voice_stays_local(cfg) and not voice_stays_local(Config())
     for spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
         assert voice_stays_local(Config(stt=spec)), spec
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_local_whisper_loads_certificates_only_for_https(scheme, monkeypatch):
+    base = f"{scheme}://[::1]:8178/v1"
+    original = httpx.AsyncClient
+    verification = []
+
+    def respond(request):
+        return httpx.Response(200, json={"text": "scroll down"})
+
+    def record_client(**kwargs):
+        verification.append(kwargs.get("verify", True))
+        assert kwargs.get("trust_env", True) is False
+        assert not kwargs.get("follow_redirects", False)
+        return original(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", record_client)
+    assert asyncio.run(LocalWhisper("", base).transcribe(b"\0\0" * 480, 16000)) == "scroll down"
+    assert asyncio.run(probe_local(base)) == f"answers at {base}"
+    assert len(verification) == 2
+    for verify in verification:
+        if scheme == "https":
+            assert verify is True  # HTTPX loads its usual trusted roots
+        else:
+            assert isinstance(verify, ssl.SSLContext)
+            assert verify.cert_store_stats()["x509"] == 0
+            assert verify.check_hostname and verify.verify_mode == ssl.CERT_REQUIRED
 
 
 def test_local_transcription_sends_language_and_16k_audio_and_no_key(offline, whisper, tmp_path, monkeypatch):

@@ -23,6 +23,7 @@ import base64
 import io
 import ipaddress
 import math
+import ssl
 import time
 import wave
 from typing import Protocol
@@ -227,6 +228,14 @@ def loopback_url(url: str) -> str:
     return str(u).rstrip("/")
 
 
+def _local_client(base_url: str, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
+    # Both callers use loopback_url and refuse redirects. For plain HTTP,
+    # avoid loading the CA bundle on every utterance. A client context with
+    # no trusted roots still requires certificate and hostname verification.
+    verify = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if base_url.startswith("http://") else True
+    return httpx.AsyncClient(verify=verify, trust_env=False, follow_redirects=False, timeout=timeout)
+
+
 class LocalWhisper(OpenAITranscription):
     """OpenAI-compatible transcription on a Whisper server bound to loopback.
 
@@ -243,9 +252,7 @@ class LocalWhisper(OpenAITranscription):
         return False  # a Whisper server on this Mac takes no key
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=httpx.Timeout(self.timeout_s, connect=2.0)
-        )
+        return _local_client(self.base_url, httpx.Timeout(self.timeout_s, connect=2.0))
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         from .sources import resample
@@ -300,7 +307,7 @@ async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
     except LocalURLError as exc:
         return f"REFUSED: {exc}"
     origin = str(httpx.URL(base).copy_with(path="/", query=None, fragment=None))
-    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout_s) as c:
+    async with _local_client(base, timeout_s) as c:
         for url in (f"{base}/models", origin):
             try:
                 r = await c.get(url)
