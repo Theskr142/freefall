@@ -247,7 +247,7 @@ def downloaded(exclude: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
     push to talk's fallback when the configured speech-to-text cannot work."""
     for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
+        if spec != exclude and installed(spec) and problem(spec) is None:
             return spec
     return None
 
@@ -404,10 +404,17 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
-def preload(spec: str) -> None:
+def preload(spec: str, *, on_problem: Callable[[str], None] | None = None) -> None:
     """Load the model in the background, so the first request does not wait."""
-    if problem(spec) is None:
-        threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
+
+    def load() -> None:
+        if why := problem(spec):
+            if on_problem is not None:
+                on_problem(why)
+            return
+        _run(spec, None)
+
+    threading.Thread(target=load, name="speech-model", daemon=True).start()
 
 
 class LocalTranscription:

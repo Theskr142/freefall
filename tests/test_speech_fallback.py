@@ -137,6 +137,7 @@ def test_silence_never_asks_for_a_fallback(monkeypatch):
 
 def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatch):
     ready = {"canary:180m-flash", "whisper:small"}
+    monkeypatch.setattr(local_speech, "installed", lambda spec: spec in ready)
     monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec in ready else "not downloaded")
     assert local_speech.downloaded() == "canary:180m-flash"
     assert local_speech.downloaded(exclude="canary:180m-flash") == "whisper:small"

@@ -9,7 +9,7 @@ import subprocess
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
 
 import httpx
@@ -160,6 +160,81 @@ def test_runtime_imports_only_after_installation_and_only_once(speech_packages, 
     assert local_speech.downloaded() == SPEC
     assert local_speech.problem(SPEC) is None
     assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_fallback_keeps_the_loop_free_during_cold_imports(monkeypatch, speech_packages, present):
+    from freefall.server import session
+
+    _, calls = speech_packages
+    monkeypatch.setattr(local_speech, "installed", lambda spec: present and spec == SPEC)
+
+    async def fallback():
+        loop = asyncio.get_running_loop()
+        resumed = Event()
+
+        def load(name):
+            calls.append(name)
+            if name == "numpy":
+                loop.call_soon_threadsafe(resumed.set)
+                assert resumed.wait(2), "the event loop is waiting on the import"
+
+        local_speech.importlib.import_module = load
+        return await session.Session.transcribe(SimpleNamespace(cfg=Config(stt="off")), b"")
+
+    async def transcribe(pcm, rate):
+        return "local transcript"
+
+    def make(spec, cfg):
+        if spec == "off":
+            raise RuntimeError("configured speech failed")
+        assert spec == SPEC
+        return SimpleNamespace(transcribe=transcribe)
+
+    monkeypatch.setattr(session, "make_stt", make)
+    if present:
+        assert asyncio.run(fallback()) == "local transcript"
+        assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+    else:
+        with pytest.raises(RuntimeError, match="configured speech failed"):
+            asyncio.run(fallback())
+        assert calls == []
+
+
+@pytest.mark.parametrize("works", [False, True])
+def test_serve_starts_before_the_speech_runtime_is_ready(monkeypatch, speech_packages, capsys, works):
+    from freefall import cli, server
+
+    started = Event()
+    importing = Event()
+    workers = []
+    loaded = []
+
+    def load(name):
+        if name == "numpy":
+            workers.append(current_thread())
+            importing.set()
+            assert started.wait(2), "speech import blocked server startup"
+            if not works:
+                raise OSError("private library path")
+
+    async def serve(host, port, cfg):
+        started.set()
+
+    local_speech.importlib.import_module = load
+    monkeypatch.setattr(local_speech, "_run", lambda spec, pcm: loaded.append(spec))
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(stt=SPEC, provider="fake:demo"))
+    monkeypatch.setattr(cli, "serve_notes", lambda cfg: [])
+    monkeypatch.setattr(server, "serve", serve)
+    cli.cmd_serve(SimpleNamespace(host="localhost", port=0))
+    assert importing.wait(2) and workers[0] is not current_thread()
+    workers[0].join(2)
+    assert not workers[0].is_alive()
+    out = capsys.readouterr().out
+    note = f"note: push to talk will not work yet. {local_speech.NO_RUNTIME}"
+    assert out.count(note) == (0 if works else 1)
+    assert "private library path" not in out
+    assert loaded == ([SPEC] if works else [])
 
 
 @pytest.mark.parametrize("works", [True, False])
