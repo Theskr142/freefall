@@ -69,6 +69,24 @@ def _write(text: str) -> None:
     out.flush()
 
 
+def _wait_readable(fd: int, remaining: float) -> bool:
+    """Whether `fd` has something to read within `remaining` seconds."""
+    if sys.platform == "win32":
+        return _wait_readable_windows(fd, remaining)
+    ready, _, _ = select.select([fd], [], [], remaining)
+    return bool(ready)
+
+
+def _wait_readable_windows(fd: int, remaining: float) -> bool:
+    """A pipe is not a socket, so select() cannot wait on it, but its read
+    handle is signalled when there are bytes or the other end has closed."""
+    import ctypes
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(fd)
+    return ctypes.windll.kernel32.WaitForSingleObject(handle, max(0, int(remaining * 1000))) == 0  # WAIT_OBJECT_0
+
+
 def _read_fd(fd: int, deadline: float, encoding: str) -> str:
     """One line from `fd`, giving up at `deadline`. Reads nothing after it."""
     buf = _pending.get(fd, b"")
@@ -77,8 +95,7 @@ def _read_fd(fd: int, deadline: float, encoding: str) -> str:
         if remaining <= 0:
             _pending.pop(fd, None)
             raise TimeoutError("no answer before the prompt expired")
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
+        if not _wait_readable(fd, remaining):
             continue
         chunk = os.read(fd, 4096)
         if not chunk:  # the terminal or pipe closed: no answer is coming
@@ -126,12 +143,12 @@ def _read_console(deadline: float) -> str:
 
 def _can_wait(stream) -> bool:
     """Whether this stream can be read with a deadline: a Windows console
-    through msvcrt, anything else through select on its descriptor. A
-    Windows stream that is not a console (a pipe) has neither."""
+    through msvcrt, a Windows pipe through its handle, anything else through
+    select on its descriptor."""
     if stream is None:
         return False
     if sys.platform == "win32":
-        return stream.isatty()
+        return stream.isatty() or _fileno(stream) is not None
     return _fileno(stream) is not None
 
 
@@ -139,14 +156,13 @@ def ask_line(prompt: str, timeout: float | None = None) -> str:
     """`input(prompt)` that never reads keys typed before the prompt opened.
     A failed flush raises, never returns an answer. With `timeout`, the
     prompt gives up after that many seconds and raises `TimeoutError`, and no
-    read is left on the terminal. A redirected stdin on Windows has no
-    deadline: it is read as before."""
+    read is left on the terminal or on a pipe."""
     discard_typeahead()
     stream = sys.stdin
     if timeout is None or not _can_wait(stream):
         return input(prompt)
     _write(prompt)
     deadline = time.monotonic() + timeout
-    if sys.platform == "win32":
+    if sys.platform == "win32" and stream.isatty():
         return _read_console(deadline)
     return _read_fd(_fileno(stream), deadline, getattr(stream, "encoding", None) or "utf-8")

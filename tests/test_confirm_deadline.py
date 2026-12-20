@@ -156,6 +156,40 @@ def test_a_pipe_that_never_answers_expires(monkeypatch):
 
 
 @posix_only
+def test_a_redirected_windows_stream_that_never_answers_expires(monkeypatch):
+    """Windows has no select on a pipe, so the wait goes on the handle itself.
+
+    A prompt with a deadline returns when nothing is coming, and nothing is left
+    reading: no thread, no read after the deadline. The simulated stream is what
+    a redirected stdin looks like there: not a console, but it has a handle."""
+    from freefall.safety import terminal
+
+    class NeverAnswering(io.RawIOBase):
+        def fileno(self):
+            return 999
+
+        def isatty(self):
+            return False
+
+        def readable(self):
+            return True
+
+    reads = []
+    monkeypatch.setattr(sys, "stdin", NeverAnswering())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(terminal, "_wait_readable_windows", lambda fd, remaining: False)
+    monkeypatch.setattr(terminal.os, "read", lambda fd, size: reads.append(fd) or b"")
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        terminal.ask_line("Approve? ", timeout=0.2)
+    took = time.monotonic() - started
+
+    assert took < 1.0, f"returned after {took:.2f} s with a 0.2 s deadline"
+    assert reads == [], "nothing was read after the deadline"
+    assert terminal._pending == {}, "nothing is left waiting for a reader"
+
+
 def test_a_pipe_with_an_answer_is_read(monkeypatch):
     read_fd, write_fd = os.pipe()
     os.write(write_fd, b"y\n")
