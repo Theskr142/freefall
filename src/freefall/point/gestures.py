@@ -11,6 +11,11 @@ safety gate, modes and client executor as any planner line.
 A hold is never sent as a raw button press. It is remembered and sent as one
 `drag X1 Y1 X2 Y2` when Dexter lets go (or a `click` when it did not move), so
 a run that stops mid-hold leaves no button down in the target app.
+
+A press can start after a step's first row and last into the next step.
+`classify` is told whether each button was down at the end of the step
+before, so that is still one press: one click, one right click, or one drag
+from the row the button went down at to the row it came up at.
 """
 
 from __future__ import annotations
@@ -30,30 +35,51 @@ class Gesture:
     x: float  # 0..1 of the capture
     y: float
     ticks: int = 0  # scroll: + up, - down (wheel lines)
+    at: tuple[float, float] | None = None  # hold: where the button went down, when that was in this step
+    right_down: bool = False  # the right button is still down at the step's end
+
+
+def _presses(down: list[bool], before: bool) -> int:
+    """Times a button goes down in one step, given its level just before."""
+    return sum(1 for was, now in zip([before, *down[:-1]], down) if now and not was)
 
 
 def classify(
-    rows, held: bool, button_threshold: float = 0.5, scroll_threshold: float = 0.5, scroll_gain: float = 1.0
+    rows,
+    held: bool,
+    button_threshold: float = 0.5,
+    scroll_threshold: float = 0.5,
+    scroll_gain: float = 1.0,
+    right_held: bool = False,
 ) -> Gesture:
-    """The gesture one step's rows perform, given whether left was held before."""
+    """The gesture one step's rows perform, given whether left (`held`) and
+    right (`right_held`) were down at the end of the step before."""
     x, y = rows[-1][0], rows[-1][1]
     left = [r[2] > button_threshold for r in rows]
-    if any(r[3] > button_threshold for r in rows):
-        return Gesture("right", x, y)
+    right = [r[3] > button_threshold for r in rows]
+    right_down = right[-1]
+    # A right button still down from the step before is the same right click.
+    if _presses(right, right_held):
+        return Gesture("right", x, y, right_down=right_down)
     scroll = sum(r[4] for r in rows if abs(r[4]) >= scroll_threshold) * scroll_gain
     if scroll:
         ticks = int(scroll) or (1 if scroll > 0 else -1)
-        return Gesture("scroll", x, y, ticks)
-    presses = sum(1 for before, now in zip([held, *left[:-1]], left) if now and not before)
+        return Gesture("scroll", x, y, ticks, right_down=right_down)
+    presses = _presses(left, held)
     if presses >= 2:
-        return Gesture("double", x, y)
-    if all(left):
-        return Gesture("hold", x, y)
+        return Gesture("double", x, y, right_down=right_down)
     if held:
-        return Gesture("release", x, y)
-    if left[0] or presses:
-        return Gesture("click", x, y)
-    return Gesture("move", x, y)
+        if all(left):
+            return Gesture("hold", x, y, right_down=right_down)
+        up = left.index(False)  # let go here, wherever the step then moves
+        return Gesture("release", rows[up][0], rows[up][1], right_down=right_down)
+    if presses and left[-1]:
+        # Went down in this step and is still down: a hold from that row.
+        down = left.index(True)
+        return Gesture("hold", x, y, at=(rows[down][0], rows[down][1]), right_down=right_down)
+    if presses:
+        return Gesture("click", x, y, right_down=right_down)
+    return Gesture("move", x, y, right_down=right_down)
 
 
 def to_px(x: float, y: float, capture: Rect) -> tuple[int, int]:
@@ -70,6 +96,7 @@ class Lane:
     capture: Rect
     cursor: tuple[int, int] | None = None  # last commanded point, frame px
     hold_from: tuple[int, int] | None = None
+    right_held: bool = False  # the right button was down at the end of the last step
     sent: list[str] = field(default_factory=list)
 
     @property
@@ -79,9 +106,10 @@ class Lane:
     def lines(self, g: Gesture) -> list[str]:
         x, y = to_px(g.x, g.y, self.capture)
         out: list[str] = []
+        self.right_held = g.right_down
         if g.kind == "hold":
             if self.hold_from is None:
-                self.hold_from = (x, y)
+                self.hold_from = to_px(*g.at, self.capture) if g.at else (x, y)
         elif g.kind == "release":
             sx, sy = self.hold_from or (x, y)
             self.hold_from = None
