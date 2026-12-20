@@ -689,6 +689,13 @@ impl<T: Transport> Client<T> {
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }
+        // An insert depends on the text the planner saw, even if the field stayed in place.
+        if matches!(action, AxAction::Insert(_))
+            && let (Some(before), Some(now)) = (&el.value, &current.value)
+            && before != now
+        {
+            return Err("stale_target".into());
+        }
         // Background mode must not steal foreground focus (#747): a Focus
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
