@@ -513,7 +513,13 @@ impl<T: Transport> Client<T> {
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
-                self.run_queue()?;
+                if self.wake.is_some() {
+                    // A stop may already be behind this batch. Even an expired
+                    // wait resumes only when pump finds the inbox empty.
+                    self.poll_user()?;
+                } else {
+                    self.run_queue()?;
+                }
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = !self.stopped

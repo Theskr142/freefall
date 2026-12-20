@@ -317,6 +317,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polling_reads_buffered_frames_and_leaves_the_next_read_blocking() {
+        use std::net::TcpListener;
+        use tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let pipe = Pipe::new(stream).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let mut brain = WebSocket::from_raw_socket(peer, Role::Server, None);
+        // An unmasked text frame ("a") already read ahead by Tungstenite.
+        let ws = WebSocket::from_partially_read(pipe, vec![0x81, 1, b'a'], Role::Client, None);
+        let mut client = WsTransport { ws, close_reason: None };
+        assert_eq!(client.recv(Duration::ZERO).unwrap(), Some(Incoming::Text("a".into())));
+        assert_eq!(client.recv(Duration::ZERO).unwrap(), None);
+        assert_eq!(client.socket_read_timeout(), None);
+
+        let send = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            brain.send(Message::text("b")).unwrap();
+        });
+        let next = client.recv(Duration::from_secs(2)).unwrap();
+        send.join().unwrap();
+        assert_eq!(next, Some(Incoming::Text("b".into())));
+    }
+
+    #[test]
     fn only_loopback_brains() {
         assert!(loopback_addr("ws://127.0.0.1:8765/v1/session").is_ok());
         assert!(loopback_addr("ws://[::1]:8765/v1/session").is_ok());
