@@ -217,7 +217,7 @@ class BenchFixture:
         parts = line.split()
         if not parts:
             return False
-        if parts[0] == "press" and len(parts) > 1 and parts[1] in ("cmd+f", "ctrl+f"):
+        if parts[0] == "press" and len(parts) > 1 and parts[1] in ("cmd+f", "ctrl+f", "control+f"):
             changed = not self.find_open
             self.find_open = True
             return changed
