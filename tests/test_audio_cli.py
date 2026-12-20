@@ -280,6 +280,7 @@ def test_openai_transcription_language(monkeypatch, tmp_path, setting, expected)
 
 
 def test_gemini_stt_mocked(monkeypatch):
+    import base64
     from unittest.mock import patch
 
     import httpx
@@ -288,27 +289,44 @@ def test_gemini_stt_mocked(monkeypatch):
     from freefall.config import Config
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    prompt = 'Transcribe "café".\nKeep __WAV_BASE64__ in the text.'
+    monkeypatch.setattr(stt_mod.GeminiTranscription, "_PROMPT", prompt)
+    pcm = tone(0.1)
+    audio = base64.b64encode(stt_mod.pcm_to_wav(pcm, RATE)).decode("ascii")
+
+    # Catch a second pass over the audio without relying on wall-clock timing.
+    encode = json.JSONEncoder.encode
+
+    def encode_metadata(self, obj):
+        encoded = encode(self, obj)
+        assert audio not in encoded
+        return encoded
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", encode_metadata)
     seen = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen["url"] = str(req.url)
         seen["key"] = req.headers.get("x-goog-api-key")
+        assert req.headers["content-type"] == "application/json"
         body = json.loads(req.content)
-        seen["mime"] = body["contents"][0]["parts"][0]["inline_data"]["mime_type"]
+        assert body["contents"][0]["parts"] == [
+            {"inline_data": {"mime_type": "audio/wav", "data": audio}},
+            {"text": "The speaker uses French. " + prompt},
+        ]
         return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "open settings"}]}}]})
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
         with patch.object(stt_mod, "client", return_value=mock_client):
-            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
-            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config(stt_language="fr"))
+            text = asyncio.run(rec.transcribe(pcm, RATE))
     finally:
         asyncio.run(mock_client.aclose())
 
     assert text == "open settings"
     assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert seen["key"] == "test-key"
-    assert seen["mime"] == "audio/wav"
 
 
 def _stt_capture(monkeypatch, spec, env=None):

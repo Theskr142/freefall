@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import io
 import ipaddress
+import json
 import math
 import time
 import wave
@@ -168,13 +169,14 @@ class GeminiTranscription:
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if self.key_missing:
             raise MissingSTTKey(self.name)
-        audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
+        audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate))
+        marker = "__WAV_BASE64__"
         payload = {
             "contents": [
                 {
                     "role": "user",
                     "parts": [
-                        {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
+                        {"inline_data": {"mime_type": "audio/wav", "data": marker}},
                         {"text": self.prompt},
                     ],
                 }
@@ -182,10 +184,13 @@ class GeminiTranscription:
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
         }
         t0 = time.perf_counter()
+        # Standard base64 needs no JSON escaping. Encode only the metadata,
+        # then fill the audio field once so any marker in the prompt survives.
+        template = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         resp = await client(self.base_url).post(
             f"{self.base_url}/models/{self.model}:generateContent",
             headers={"x-goog-api-key": self._key, "content-type": "application/json"},
-            json=payload,
+            content=template.replace(marker.encode("ascii"), audio_b64, 1),
             timeout=httpx.Timeout(30.0),
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
