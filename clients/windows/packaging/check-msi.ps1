@@ -182,13 +182,35 @@ try {
   # must be given it.
   $TraySttFile = Join-Path $env:APPDATA "Freefall\tray-stt.txt"
   if (Test-Path -LiteralPath $TraySttFile) { throw "a tray speech-to-text setting is already saved at $TraySttFile" }
+  # Only the fork's hosted job may exercise the sharing prompt. Keep the
+  # existing launch and Quit smoke unchanged on every other machine.
+  $Replay = $env:GITHUB_REPOSITORY -eq "Theskr142/freefall" -and $env:GITHUB_WORKFLOW -eq "Windows build"
+  $TrayOptions = @{}
+  if ($Replay) {
+    if ($env:RUNNER_ENVIRONMENT -ne "github-hosted") { throw "tray replay requires a disposable hosted runner" }
+    if (Test-Path -LiteralPath (Join-Path $env:APPDATA "Freefall\tray-provider.txt")) { throw "unexpected saved planner" }
+    . (Join-Path $PSScriptRoot "check-tray-replay.ps1")
+    $ReplayDir = [System.IO.Directory]::CreateTempSubdirectory("freefall-replay-").FullName
+    $Reply = Join-Path $ReplayDir "reply.txt"
+    [IO.File]::WriteAllLines($Reply, [string[]]@('say "fixture reply"', 'done "fixture complete"'))
+    # Only the tray and its children inherit this replay. The delay keeps
+    # Running observable even on a fast machine. No keys or model required.
+    $TrayOptions.Environment = @{
+      FREEFALL_PROVIDER = "fake:tray-replay"
+      FREEFALL_FAKE_SCRIPT_FILE = $Reply
+      FREEFALL_FAKE_TTFT_MS = "1500"
+      FREEFALL_DECIDER = "local"
+      FREEFALL_LOG_SESSIONS = "true"
+      FREEFALL_RUNS_DIR = $ReplayDir
+    }
+  }
   $TrayClosed = $false
   try {
     # Written and started inside the try: the finally removes the setting
     # even if the tray cannot start.
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TraySttFile) | Out-Null
     [System.IO.File]::WriteAllText($TraySttFile, "off")
-    $Tray = Start-Process -FilePath $TrayLink.TargetPath -WorkingDirectory $InstallDir -PassThru
+    $Tray = Start-Process -FilePath $TrayLink.TargetPath -WorkingDirectory $InstallDir -PassThru @TrayOptions
     # Each wait has one deadline on a monotonic clock: every sleep and read
     # gets at most what is left of it, and a tray that exits ends the wait.
     $Watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -234,6 +256,7 @@ try {
     $BrainLine = [string]$Brains[0].CommandLine
     if ($BrainLine -notmatch '\s--stt off(\s|$)') { throw "the tray's brain was not given the saved speech-to-text: $BrainLine" }
     Write-Host "tray brain speech-to-text: off, as saved"
+    if ($Replay) { Invoke-TrayReplay }
     $TrayWindow = [FreefallCheck.User32]::FindWindowExW([IntPtr](-3), [IntPtr]::Zero, "FreefallTray", "Freefall tray")
     if ($TrayWindow -eq [IntPtr]::Zero) { throw "the installed tray has no tray window" }
     if ((Get-WindowPid $TrayWindow) -ne $Tray.Id) { throw "the Freefall tray window is not the started tray's (pid $(Get-WindowPid $TrayWindow), expected $($Tray.Id))" }
@@ -241,6 +264,8 @@ try {
     if (-not $Tray.WaitForExit(30000)) { throw "Quit did not close the installed tray in 30 s" }
     if (-not $Brain.WaitForExit(15000)) { throw "Quit closed the tray, but its brain ($($Brain.Id)) still runs after 15 s" }
     $TrayClosed = $true
+    # Once both processes have exited no further task can be submitted.
+    if ($Replay) { Assert-ReplayTasks $ReplayDir 1 }
     Write-Host "tray: started from its Start menu entry, opened its task window, started its own brain, closed it and the brain on Quit"
   } finally {
     Remove-Item -LiteralPath $TraySttFile -Force -ErrorAction SilentlyContinue
