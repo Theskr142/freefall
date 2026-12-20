@@ -289,8 +289,15 @@ try {
   # The install never turns "Start when I sign in" on. Then the entry is
   # written as the tray's menu item writes it, for the uninstall to take away.
   if ($null -ne (Get-SignInEntry)) { throw "the install wrote a sign-in entry: $(Get-SignInEntry)" }
-  New-ItemProperty -LiteralPath $RunKey -Name $RunValue -Value "`"$TrayExe`" --at-sign-in" -PropertyType String -Force | Out-Null
-  Write-Host "sign-in entry, as the tray writes it: $(Get-SignInEntry)"
+  # A clean runner profile may have no Run key. Create it only when absent.
+  # Never replace an existing key or overwrite a value that appeared meanwhile.
+  if (-not (Test-Path -LiteralPath $RunKey)) {
+    New-Item -Path $RunKey | Out-Null
+  }
+  $SignInCommand = "`"$TrayExe`" --at-sign-in"
+  New-ItemProperty -LiteralPath $RunKey -Name $RunValue -Value $SignInCommand -PropertyType String | Out-Null
+  if ((Get-SignInEntry) -cne $SignInCommand) { throw "could not verify the sign-in entry before uninstall" }
+  Write-Host "sign-in entry, as the tray writes it: $SignInCommand"
 
   $Python = Join-Path $InstallDir "brain\python\python.exe"
   & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
