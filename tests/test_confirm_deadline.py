@@ -225,7 +225,8 @@ def test_a_redirected_windows_stdin_that_never_writes_expires():
 
     reader = threading.Thread(target=collect, daemon=True)
     reader.start()
-    finished = reader.join(timeout=20) is None
+    reader.join(timeout=20)
+    finished = not reader.is_alive()
     if not finished:
         proc.kill()
         reader.join(timeout=5)
