@@ -1843,6 +1843,10 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                # The reader can fail or be cancelled before the parent wakes.
+                # Only normal EOF should let queued commands finish.
+                if reader.done() and (reader.cancelled() or reader.exception() is not None):
+                    return
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if (self._refused_turn or self.killswitch.stopped) and not stopped and not reader.done():
                     # The rest of this turn cannot run. A silent provider must

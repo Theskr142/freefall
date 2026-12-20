@@ -277,6 +277,31 @@ def test_dispatch_error_reaches_the_caller_even_if_the_stream_stalls(make):
     assert closed.is_set()
 
 
+@pytest.mark.parametrize("first_completed", [False, True])
+def test_cancelled_reader_discards_only_pending_clicks(make, first_completed):
+    brain, provider, backend, _ = make("", max_seconds=5)
+    clicked = asyncio.Event()
+    execute = brain.executor.execute
+
+    async def record(cmd, frame):
+        result = await execute(cmd, frame)
+        clicked.set()
+        return result
+
+    async def stream(*args, **kwargs):
+        if first_completed:
+            yield "click 20 20\n"
+            await clicked.wait()
+        yield "click 100 200\n"
+        raise asyncio.CancelledError
+
+    brain.executor.execute = record
+    provider.stream = stream
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(asyncio.wait_for(brain.run("select the field"), 3))
+    assert [event.kind for event in backend.posted].count("mouse_down") == int(first_completed)
+
+
 def test_provider_timeout_is_still_a_provider_error(make):
     async def stream(*args, **kwargs):
         yield "wait 0\n"
