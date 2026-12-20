@@ -1032,6 +1032,12 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch.trigger("screen capture failed")
         call_soon(executor.release_all)
 
+    if live and sys.platform == "win32":
+        from .capture.displays import list_displays
+
+        # Refuse a pointer line whose display moved since its frame.
+        executor.live_displays = list_displays
+
     ring = FrameRing(cfg.ring_size)
     capturer = Capturer(
         backend,
