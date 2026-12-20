@@ -5,10 +5,22 @@ import asyncio
 import pytest
 
 from brain_host import as_brain_host
-from test_brain import make
+from test_brain import make as make_brain
 
 
-def test_late_first_token_never_clicks():
+@pytest.fixture
+def make(request):
+    """Close each standalone brain's in-memory store even if its run is cancelled."""
+
+    def build(*args, **kwargs):
+        result = make_brain(*args, **kwargs)
+        request.addfinalizer(result[0].tasks.close)
+        return result
+
+    return build
+
+
+def test_late_first_token_never_clicks(make):
     brain, provider, backend, _ = make('click 10 10\ndone "ok"\n', max_seconds=0.05)
     provider.first_token_s = 0.2
     result = asyncio.run(brain.run("select the field"))
@@ -16,7 +28,7 @@ def test_late_first_token_never_clicks():
     assert not backend.posted and result.commands == 0
 
 
-def test_deadline_cancels_queued_input_and_releases_held_keys():
+def test_deadline_cancels_queued_input_and_releases_held_keys(make):
     script = 'hold shift\nwait 500\nclick 10 10\ndone "ok"\n'
     brain, provider, backend, _ = make(script, max_seconds=0.15)
     provider.chunk = len(script)
@@ -28,7 +40,7 @@ def test_deadline_cancels_queued_input_and_releases_held_keys():
     assert brain.executor.held.describe() == "none"
 
 
-def test_deadline_includes_final_verification():
+def test_deadline_includes_final_verification(make):
     brain, _, _, decider = make('done "checked"\n', max_seconds=0.1)
     decider.delay_s = 0.4
     result = asyncio.run(brain.run("check the label"))
@@ -43,7 +55,7 @@ def test_deadline_includes_final_verification():
         ("move 10 10\nhold mouse\nmove 80 50\n", ["mouse_move", "mouse_down", "mouse_drag", "mouse_drag", "mouse_up"]),
     ],
 )
-def test_deadline_releases_input_before_a_stalled_stream_finishes_closing(script, expected):
+def test_deadline_releases_input_before_a_stalled_stream_finishes_closing(make, script, expected):
     async def run():
         brain, provider, backend, _ = make("", max_seconds=0.15)
         closing, finish = asyncio.Event(), asyncio.Event()
@@ -77,7 +89,7 @@ def test_deadline_releases_input_before_a_stalled_stream_finishes_closing(script
     asyncio.run(run())
 
 
-def test_confirmation_returning_after_deadline_cannot_start_input(monkeypatch):
+def test_confirmation_returning_after_deadline_cannot_start_input(make, monkeypatch):
     brain, _, backend, decider = make('type "sample"\ndone "ok"\n', max_seconds=5)
     decider.answers["risk"] = 4
 
@@ -100,7 +112,7 @@ def test_confirmation_returning_after_deadline_cannot_start_input(monkeypatch):
         (None, ["focus", "confirmation", "type"]),
     ],
 )
-def test_deadline_still_applies_when_a_field_needs_a_second_check(monkeypatch, expiry, expected):
+def test_deadline_still_applies_when_a_field_needs_a_second_check(make, monkeypatch, expiry, expected):
     from freefall.act.executor import ExecResult
     from freefall.elements import ElementStore
 
@@ -185,7 +197,7 @@ def test_refused_command_does_not_wait_for_another_token(monkeypatch, error, sta
 
 
 @pytest.mark.parametrize("reason", ["takeover", "stop", "slow_stop", "cancel"])
-def test_silent_turn_releases_shift_before_the_reader_finishes_closing(reason, monkeypatch):
+def test_silent_turn_releases_shift_before_the_reader_finishes_closing(make, reason, monkeypatch):
     async def run():
         brain, provider, backend, _ = make("", max_seconds=5)
         closing, finish, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -244,7 +256,7 @@ def test_silent_turn_releases_shift_before_the_reader_finishes_closing(reason, m
     asyncio.run(run())
 
 
-def test_dispatch_error_reaches_the_caller_even_if_the_stream_stalls():
+def test_dispatch_error_reaches_the_caller_even_if_the_stream_stalls(make):
     brain, provider, _, _ = make("", max_seconds=1)
     closed = asyncio.Event()
 
@@ -265,7 +277,7 @@ def test_dispatch_error_reaches_the_caller_even_if_the_stream_stalls():
     assert closed.is_set()
 
 
-def test_provider_timeout_is_still_a_provider_error():
+def test_provider_timeout_is_still_a_provider_error(make):
     async def stream(*args, **kwargs):
         yield "wait 0\n"
         raise TimeoutError("provider timed out")
@@ -276,7 +288,7 @@ def test_provider_timeout_is_still_a_provider_error():
     assert result.status == "error" and "provider timed out" in result.error
 
 
-def test_external_cancel_is_not_a_deadline():
+def test_external_cancel_is_not_a_deadline(make):
     async def run():
         brain, provider, *_ = make("", max_seconds=5)
         provider.first_token_s = 60
@@ -291,7 +303,7 @@ def test_external_cancel_is_not_a_deadline():
     asyncio.run(run())
 
 
-def test_deadline_during_the_last_label_update_prevents_the_wire_send(monkeypatch):
+def test_deadline_during_the_last_label_update_prevents_the_wire_send(make, monkeypatch):
     from freefall.server.dispatch import WireSink
 
     from test_stop_before_send import LabelSession
@@ -310,7 +322,7 @@ def test_deadline_during_the_last_label_update_prevents_the_wire_send(monkeypatc
     assert not session.posted and not brain._turn_actions
 
 
-def test_waiting_for_a_click_response_cannot_extend_the_task(monkeypatch):
+def test_waiting_for_a_click_response_cannot_extend_the_task(make, monkeypatch):
     async def run():
         brain, provider, backend, _ = make(
             ["hold shift\nclick 10 10\n", 'click 54 21\ndone "selected"\n'],
@@ -349,7 +361,7 @@ def test_waiting_for_a_click_response_cannot_extend_the_task(monkeypatch):
     asyncio.run(run())
 
 
-def test_caller_cancellation_during_the_move_back_still_releases_the_mouse():
+def test_caller_cancellation_during_the_move_back_still_releases_the_mouse(make):
     async def run():
         brain, _, backend, _ = make('move 10 10\nhold mouse\nmove 90 70\ndone "selected"\n')
         moving_back = asyncio.Event()
