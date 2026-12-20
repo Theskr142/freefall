@@ -11,10 +11,14 @@ the same thing on a Mac, Linux and Windows runner (tests/conftest.py checks it).
 
 from __future__ import annotations
 
+import sys
 import types
 
 # What sys.platform says on each OS the brain runs on.
 SYS_PLATFORM = {"macos": "darwin", "windows": "win32", "linux": "linux"}
+
+# The host the running test chose with as_brain_host; None: the machine's own.
+HOST: str | None = None
 
 
 def as_brain_host(monkeypatch, platform: str) -> None:
@@ -24,10 +28,19 @@ def as_brain_host(monkeypatch, platform: str) -> None:
     import freefall.platforms as platforms
 
     name = SYS_PLATFORM[platform]
+    monkeypatch.setattr(sys.modules[__name__], "HOST", platform)
     own = "windows" if name == "win32" else "macos"  # as platforms.local_platform decides
     monkeypatch.setattr(keys, "sys", types.SimpleNamespace(platform=name))
     monkeypatch.setattr(platforms, "local_platform", lambda: own)
     monkeypatch.setattr(prompt, "local_platform", lambda: own)  # imported by name there
+
+
+def pinned() -> bool:
+    """Does the brain read key names like a chosen OS rather than the one
+    running the test (as_brain_host, or a test's own sys for act/keys.py)?"""
+    import freefall.act.keys as keys
+
+    return keys.sys is not sys
 
 
 def reads_windows_keys() -> bool:
