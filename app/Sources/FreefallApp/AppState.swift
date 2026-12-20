@@ -332,7 +332,7 @@ final class AppState: ObservableObject {
 
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
-    @Published var tasks: [TaskRecord] = []
+    @Published var tasks: [TaskRecord] = [] { didSet { popoverCache = nil } }
     @Published var draft = ""
     @Published var listening = false
     @Published var live = false
@@ -728,8 +728,17 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
-    var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
+    // Typing a request and changing a setting both redraw the popover.
+    // Only a change to tasks (including a step or clock) invalidates these rows.
+    private var popoverCache: PopoverTasks?
+    private var popoverTasks: PopoverTasks {
+        if let popoverCache { return popoverCache }
+        let visible = PopoverTasks(tasks)
+        popoverCache = visible
+        return visible
+    }
+    var current: TaskRecord? { popoverTasks.current }
+    var recent: [TaskRecord] { popoverTasks.recent }
 
     // MARK: - Session
 
