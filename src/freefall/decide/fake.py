@@ -31,6 +31,9 @@ class FakeDecider:
             if q.kind == "predicate":
                 a.probability = 0.5 if v is None else float(v)
             elif q.kind == "choice":
+                # A scripted answer can outlive the options on screen.
+                if v is not None and v not in (q.options or ()):
+                    raise ValueError("Unknown choice")
                 a.choice = v if v is not None else (q.options or [None])[0]
             else:
                 a.score = 0.0 if v is None else float(v)
