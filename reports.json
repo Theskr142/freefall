@@ -572,8 +572,8 @@
   "2592": {
     "base": null,
     "head": "af03f68490896cddcfd84491f136bb0f63996928",
-    "run": null,
-    "verdict": "Awaiting checks"
+    "run": 50657333446,
+    "verdict": "Review needed"
   },
   "275": {
     "base": "3353e6265c6103ae8f437257df86f4077e17bda8",
