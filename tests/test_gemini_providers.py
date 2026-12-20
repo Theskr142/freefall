@@ -120,6 +120,23 @@ def test_missing_api_key_raises_provider_error():
 # ---------------------------------------------------------------------------
 
 
+def test_grid_denormalize_exact_pixel_boundaries():
+    # Dividing first used to put both coordinates one pixel before the target.
+    assert action_to_lines("click_at", {"x": 350, "y": 145}, width=1440, height=800) == ["click 504 116"]
+    assert denormalize_point(350.0, 145.0, 1440, 800) == (504, 116)
+    assert denormalize_point(349.99, 144.99, 1440, 800) == (503, 115)
+    for size in (750, 800, 1280, 1440, 1920):
+        for coord in range(1000):
+            assert denormalize_coord(coord, size) == coord * size // 1000, (coord, size)
+
+
+def test_grid_denormalize_adjacent_floats_straddling_a_pixel():
+    # Adjacent floats on either side of 35 * 1000 / 1440. Multiplying the
+    # lower one by 1440 in floating point rounds it up to 35000.
+    for x, pixel in [(24.305555555555554, 34), (24.305555555555557, 35)]:
+        assert action_to_lines("click_at", {"x": x, "y": 500}, width=1440, height=800) == [f"click {pixel} 400"]
+
+
 def test_grid_denormalize_points_and_bounds():
     assert denormalize_point(0, 0, 1280, 800) == (0, 0)
     assert denormalize_point(500, 500, 1280, 800) == (640, 400)
