@@ -184,9 +184,10 @@ def _session(mode):
     return s
 
 
-def test_in_the_app_a_skipped_stroke_gets_no_command_id_and_does_not_stop_the_task():
+def test_in_the_app_a_skipped_stroke_gets_no_command_id_and_does_not_stop_the_task(monkeypatch):
     """In the app a denied line stops the task. A stroke past the limit is not
     a denial: it never reaches the client, and the task goes on next turn."""
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 0.7}')
 
     async def run():
         s = _session("drive")
