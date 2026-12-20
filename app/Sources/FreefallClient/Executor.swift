@@ -151,6 +151,49 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    /// Keys refused before they are posted; `message` is the outcome's error.
+    struct RefusedKeys: Error { let message: String }
+    static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
+    static let appOnlyChordRefused = "bad_command: system shortcut (app search, app switcher, screenshot, Dock, "
+        + "VoiceOver or a focus key) is not sent while keys go only to the shared app"
+    static let modifiedTypeRefused = "bad_command: text is not typed while cmd or control is held (it would run "
+        + "shortcuts); release them first"
+    /// Chords loginwindow handles even when posted to one process (control+cmd+q
+    /// posted to one pid locked a Mac): refused in every acting mode.
+    static let sessionChords: [Set<String>] = [
+        ["control", "cmd", "q"], ["cmd", "shift", "q"], ["cmd", "option", "shift", "q"],
+        ["cmd", "option", "escape"], ["cmd", "option", "shift", "escape"],
+    ]
+    /// System shortcuts refused where keys go only to the shared app (Private
+    /// Drive, Background), whether or not posting to a process reaches the
+    /// system: app search, the app switcher, screenshots, the Dock, VoiceOver
+    /// and the keyboard focus keys (menu bar, Dock, status menus).
+    static let appOnlyChords: [Set<String>] = [
+        ["cmd", "space"], ["cmd", "option", "space"], ["cmd", "tab"], ["cmd", "shift", "tab"],
+        ["cmd", "option", "d"], ["cmd", "f5"], ["cmd", "option", "f5"],
+        ["control", "f2"], ["control", "f3"], ["control", "f8"],
+    ] + ["3", "4", "5"].flatMap { k -> [Set<String>] in [["cmd", "shift", k], ["cmd", "shift", "control", k]] }
+    /// The chord as compared: names normalized, right-hand modifiers as left,
+    /// fn and globe dropped (only control, cmd, option, shift and the main key count).
+    static func chordKeys(_ keys: [String]) -> Set<String> {
+        Set(keys.compactMap { name in
+            let k = Keys.normalize(name) ?? name.lowercased()
+            let base = k.hasPrefix("right") && k != "right" ? String(k.dropFirst(5)) : k
+            return base == "fn" || base == "globe" ? nil : base
+        })
+    }
+    /// Why these keys down together are never sent, or nil.
+    static func refusedChord(_ keys: [String], appOnly: Bool) -> String? {
+        let set = chordKeys(keys)
+        if sessionChords.contains(set) { return sessionChordRefused }
+        return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
+    }
+    static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
+    /// Keys go only to the shared app: Private Drive and Background.
+    var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
+    /// cmd or control is down, so typed text would run shortcuts.
+    var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
+    static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
     /// Private Drive: the shared app's pid once keys went to it.
     private(set) var keyPID: pid_t?
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
@@ -190,6 +233,14 @@ public final class Executor {
             return Apps.find(name)?.processIdentifier
         }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let path = launchingPath {
+            // A Background `open` of an app still launching: its keys wait for
+            // it, and never go to the app used before or the one in front.
+            guard let pid = waitRunning(path) else { return nil }
+            launchingPath = nil
+            lastPID = pid
+            return pid
+        }
         if let last = lastPID { return last }
         if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
         return nil
@@ -197,12 +248,30 @@ public final class Executor {
 
     // MARK: - Execute
 
+    /// Marks the time this executor acts, so nothing it posts can approve
+    /// the confirmation pill.
+    var injected = InjectedInput.shared
+
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
+        }
+        // Lock, log out and Force Quit chords: never, whatever the mode or the
+        // path (AX, pid or HID), including keys held earlier. Where keys go only
+        // to the shared app, no system shortcut either. Text typed while cmd or
+        // control is held would be shortcuts too.
+        if mode != .dryRun && mode != .guide {
+            if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
+                return ExecOutcome(ok: false, error: why, via: "none")
+            }
+            if case .type = cmd, shortcutModifierHeld {
+                return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
+            }
         }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
@@ -281,11 +350,18 @@ public final class Executor {
             do {
                 try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
             } catch is TargetLeftFront {
-                return ExecOutcome(ok: false, error: Self.targetChanged, via: "hid-events", postedAt: t, planned: planned, cursor: cursor)
+                // Keys stop only on the pid path, so what went out went to the pid.
+                return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
+                                   postedAt: t, planned: planned, cursor: cursor)
+            } catch let refused as RefusedKeys {
+                return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
             } catch {
                 return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
             }
-            return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "hid-events", postedAt: t, planned: planned, cursor: cursor)
+            // Keys posted to the shared app's process are not HID events.
+            let via = planned.isEmpty ? "noop"
+                : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
+            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
         }
@@ -299,6 +375,16 @@ public final class Executor {
         do {
             for e in evs {
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
+                // Lock, log out and Force Quit chords reach loginwindow even when
+                // posted to one process: never, in any acting mode, however the
+                // keys were held. Nor system shortcuts where keys stay in the
+                // app, nor text while cmd or control is down.
+                if e.kind == .keyDown, let key = e.key, let why = Self.refusedChord(held.keys + [key], appOnly: keysStayInApp) {
+                    throw RefusedKeys(message: why)
+                }
+                if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
+                    throw RefusedKeys(message: Self.modifiedTypeRefused)
+                }
                 try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
@@ -346,6 +432,7 @@ public final class Executor {
             return fail("target_changed")
         }
         lastPID = pid
+        launchingPath = nil  // a click on another app names where keys go now
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
@@ -379,6 +466,8 @@ public final class Executor {
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
+        } catch let refused as RefusedKeys {
+            return fail(refused.message)
         } catch {
             return fail("\(error)")
         }
@@ -718,9 +807,20 @@ public final class Executor {
         // The app just opened is now the one that receives pointless commands
         // (keys, typing) until a click names another.
         if mode == .background, held.isEmpty {
+            launchingPath = nil
             switch target {
             case .app(let path):
-                if let pid = runningPID(path) { lastPID = pid }
+                // NSWorkspace's list of running apps catches up on the main
+                // run loop, after the launch completes: an app that was not
+                // running can be missing from it here. Keys then went to the
+                // app in front ("open calculator and add 2 and 2" typed into
+                // Finder, public benchmark). Its keys wait for it instead.
+                if let pid = runningPID(path) {
+                    lastPID = pid
+                } else {
+                    lastPID = nil
+                    launchingPath = path
+                }
             case .link(let url, let browser):
                 // A following key must not go to the app used before the link.
                 lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
@@ -769,6 +869,22 @@ public final class Executor {
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
     }
 
+    /// The app a Background `open` launched that was not in the running list
+    /// yet (bundle path); nil once found, or after a click names another app.
+    public private(set) var launchingPath: String?
+    /// How long a key line waits for that app to appear. Replaceable in tests.
+    public var launchWait: TimeInterval = 2.0
+
+    /// `runningPID(path)`, asked again every 50 ms for up to `launchWait`.
+    func waitRunning(_ path: String) -> pid_t? {
+        let deadline = Date().addingTimeInterval(launchWait)
+        while true {
+            if let pid = runningPID(path) { return pid }
+            if Date() >= deadline { return nil }
+            usleep(50_000)
+        }
+    }
+
     // MARK: element commands (press #N, type #N "...", focus #N)
 
     /// Act on an element of an `ax.elements` table. Refuses an element that
@@ -783,6 +899,8 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
@@ -901,7 +1019,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if Date() >= deadline { return false }
+            if !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
         }
     }

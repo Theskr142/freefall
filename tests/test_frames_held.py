@@ -7,7 +7,7 @@ If the hold lasts, the run stops and names the cause."""
 import asyncio
 
 import pytest
-from test_server import client, frame, send
+from test_server import ack, client, frame, send, until
 
 HELD = "frame held: focused password field has no bounds"
 NO_ACCESS = "frame held: Accessibility is off, so password fields cannot be hidden"
@@ -122,5 +122,61 @@ def test_done_is_not_judged_from_a_frame_held_back():
             b.task = "save the note"
             assert await b._early_done() is None
             assert await b._verify_done("saved") is None
+
+    asyncio.run(run())
+
+
+def test_a_done_check_that_times_out_while_held_names_the_hold():
+    from test_brain import make
+
+    brain, _, _, _ = make('done "saved"\n', max_turns=1, frames_held_max_s=0.2, verify_done=True, dry_run=False)
+    checks = []
+
+    def held():
+        # Frames flow while the turn plans; the hold begins before the done check.
+        checks.append(1)
+        return None if len(checks) == 1 else (HELD, brain.clock.now())
+
+    brain.frames_held = held
+    result = asyncio.run(brain.run("save the note"))
+    assert result.status == "unverified" and result.verified_p is None
+    assert HELD in result.error and "not checked" in result.error
+
+
+def test_an_instant_command_waits_for_a_frame_from_after_the_hold():
+    async def run():
+        async with client("background") as (ws, s):
+            await state(ws, frames_held=HELD, frames_held_since=1.0)
+            await send(ws, "input.text.append", text="next tab")
+            await asyncio.sleep(0.3)
+            assert not s.job.done() and not s.acted  # nothing planned on the old frame
+            await state(ws)
+            await ws.send(frame(seq=18))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press control+tab"
+            await ack(ws, c)
+            await asyncio.wait_for(s.job, 2)
+
+    asyncio.run(run())
+
+
+def test_an_instant_command_does_nothing_and_names_a_hold_that_lasts():
+    async def run():
+        async with client("background") as (ws, s):
+            await state(ws, frames_held=NO_ACCESS, frames_held_since=1.0)
+            make = s.brain
+
+            def brain(*args, **kwargs):
+                b = make(*args, **kwargs)
+                b.cfg.frames_held_max_s = 0.2
+                return b
+
+            s.brain = brain
+            await send(ws, "input.text.append", text="next tab")
+            err = await until(ws, "error", code="instant")
+            assert "stopped sending the screen" in err["message"] and "Accessibility is off" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert not s.acted
 
     asyncio.run(run())
