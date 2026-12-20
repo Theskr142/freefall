@@ -606,8 +606,20 @@ class SessionBrain(Brain):
         table = await s.elements.wait_for(
             fresh.seq, fresh.width, fresh.height, timeout=max(0, deadline - s.clock.now())
         )
-        if table is None or table.frame_seq < fresh.seq:
-            self.killswitch.trigger("no fresh element list")
+        # A resize can supersede the frame while we wait for its table.
+        # Accept a complete newer pair without starting a second wait.
+        latest = s.ring.newest()
+        if (
+            latest is not None
+            and latest.seq > fresh.seq
+            and (latest.width, latest.height) != (fresh.width, fresh.height)
+        ):
+            table = s.elements.for_frame(latest.width, latest.height)
+            if table is not None and table.frame_seq == latest.seq:
+                return
+        elif table is not None and table.frame_seq >= fresh.seq:
+            return
+        self.killswitch.trigger("no fresh element list")
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused

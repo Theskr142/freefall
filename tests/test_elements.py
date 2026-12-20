@@ -513,6 +513,63 @@ def test_windows_refused_insert_needs_a_current_table(monkeypatch, confirmed):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("table_seq, same_size", [(19, True), (19, False), (18, True), (20, True)])
+def test_windows_refused_insert_checks_the_resized_frame_and_its_table(monkeypatch, table_seq, same_size):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from test_server import HEADER
+
+    as_brain_host(monkeypatch, "windows")
+    planner = FakeProvider(script=['type #1 "hello"\n', 'done "checked"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(platform="windows", decider="fake") as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD))
+            await send(ws, "input.text.append", text="fill the search field")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            waiting = asyncio.Event()
+            wait = s.elements.wait_for
+
+            async def observed(seq, width, height, timeout=0.3):
+                if seq == 18:
+                    waiting.set()
+                return await wait(seq, width, height, timeout=timeout)
+
+            monkeypatch.setattr(s.elements, "wait_for", observed)
+            error = "bad_command: element takes no text"
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=False, error=error)]
+            )
+            await ws.send(frame(18, "red"))
+            async with asyncio.timeout(3):
+                await waiting.wait()
+            # The window resized before the client could provide frame 18's table.
+            size = (W + 32, H)
+            buf = BytesIO()
+            Image.new("RGB", size, "blue").save(buf, "JPEG")
+            await ws.send(HEADER.pack(1, 0.6, 19) + buf.getvalue())
+            table_size = size if same_size else (W, H)
+            await send(
+                ws,
+                "ax.elements",
+                **payload(dict(FIELD, placeholder="Resized"), seq=table_seq, table="t3", size=table_size),
+            )
+            if not same_size or table_seq != 19:
+                await until(ws, "task.updated", state="stopped")
+                assert len(planner.calls) == 1
+                return
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "checked"' and last["seq"] == 19
+            assert "Resized" in planner.calls[1]["messages"][1].content
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
 def test_local_executor_refuses_element_commands():
     from freefall.act.executor import Executor
     from freefall.act.quartz import DryRunBackend
