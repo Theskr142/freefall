@@ -56,6 +56,23 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    /// Return the same stride and rows as [`to_bgr24`], reusing the final frame's allocation.
+    pub fn into_bgr24(mut self) -> (u32, Vec<u8>) {
+        let width = self.width as usize;
+        let stride = (width * 3).div_ceil(4) * 4;
+        for y in 0..self.height as usize {
+            // Even with padding, the new stride never exceeds width * 4.
+            // Moving forward can't overwrite an unread pixel.
+            for x in 0..width {
+                let s = (y * width + x) * 4;
+                self.data.copy_within(s..s + 3, y * stride + x * 3);
+            }
+            self.data[y * stride + width * 3..(y + 1) * stride].fill(0);
+        }
+        self.data.truncate(stride * self.height as usize);
+        (stride as u32, self.data)
+    }
+
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -720,9 +737,32 @@ mod tests {
 
     #[test]
     fn bgr24_rows_are_padded_to_four_bytes() {
-        let (stride, buf) = to_bgr24(&solid(3, 2, [1, 2, 3]));
+        let img = Bgra {
+            width: 3,
+            height: 2,
+            data: (1..=24).collect(),
+        };
+        let (stride, buf) = to_bgr24(&img);
         assert_eq!(stride, 12);
-        assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
-        assert_eq!(buf.len(), 24);
+        assert_eq!(&buf[..12], &[1, 2, 3, 5, 6, 7, 9, 10, 11, 0, 0, 0]);
+        assert_eq!(&buf[12..], &[13, 14, 15, 17, 18, 19, 21, 22, 23, 0, 0, 0]);
+        assert_eq!(img.into_bgr24(), (stride, buf));
+    }
+
+    #[test]
+    fn owned_bgr24_reuses_the_frame_and_matches_every_padding_width() {
+        for width in 0..=17 {
+            for height in [0, 1, 2, 9] {
+                let mut img = Bgra::black(width, height);
+                for (i, byte) in img.data.iter_mut().enumerate() {
+                    *byte = (i * 37 + 11) as u8;
+                }
+                let expected = to_bgr24(&img);
+                let storage = (img.data.as_ptr(), img.data.capacity());
+                let (stride, rows) = img.into_bgr24();
+                assert_eq!((rows.as_ptr(), rows.capacity()), storage);
+                assert_eq!((stride, rows), expected, "{width}x{height}");
+            }
+        }
     }
 }
