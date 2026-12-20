@@ -4,6 +4,9 @@ that app, stay capped, can be turned off, and never weaken safety."""
 import asyncio
 import json
 import sys
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, TextIOWrapper
+from types import SimpleNamespace
 
 import pytest
 
@@ -303,6 +306,70 @@ def test_cli_json_for_the_app(cli):
     assert code == 0 and json.loads(out)["app"] == "courrier" and json.loads(out)["apps"] == {}
     code, out, _ = cli("--json", "remove", "Courrier")
     assert code == 1 and json.loads(out)["error"] == "no notes for Courrier"
+
+
+@pytest.mark.parametrize(
+    "encoding, app, note",
+    [("cp1252", r"\u90ae\u4ef6", r"café \u4f60\u597d"), ("utf-8", "邮件", "café 你好")],
+)
+def test_cli_redirected_notes(cli, tmp_path, encoding, app, note):
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding=encoding, write_through=True) as out, redirect_stdout(out):
+        assert cli("add", "邮件", "café 你好")[0] == 0
+        assert AppNotes.in_data_dir(tmp_path / "data").all() == {"邮件": ["café 你好"]}
+        assert cli("list")[0] == 0
+        assert cli("remove", "邮件")[0] == 0
+        assert cli("remove", "邮件")[0] == 1
+        assert out.encoding == encoding and out.errors == "strict"
+        lines = buf.getvalue().decode(encoding).splitlines()
+    assert lines[:3] == [f"{app}: 1 of {MAX_LINES} notes", f"{app}:", f"  - {note}"]
+    assert lines[-2:] == [f"removed the notes for {app}", f"no notes for {app}"]
+
+
+def test_cli_redirected_notes_path_and_error(tmp_path):
+    data = tmp_path / "書"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"data_dir = '{data}'\n", encoding="utf-8")
+    args = ["notes", "--config", str(cfg)]
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding="cp1252", write_through=True) as out, redirect_stdout(out):
+        assert main(args) == 0
+        assert r"\u66f8" in buf.getvalue().decode("cp1252")
+    data.mkdir()
+    (data / "app-notes.json").write_text("broken", encoding="utf-8")
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding="cp1252", write_through=True) as err, redirect_stderr(err):
+        assert main(args) == 2
+        message = buf.getvalue().decode("cp1252")
+    assert message.startswith("error: cannot read ") and r"\u66f8" in message
+
+
+def test_redirected_confirmation_uses_the_stored_app_name(cli, tmp_path):
+    store = AppNotes.in_data_dir(tmp_path / "data")
+    store.add("\u212a", "First")  # Kelvin sign case-folds to k.
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding="cp1252", write_through=True) as out, redirect_stdout(out):
+        assert cli("add", "k.exe", "Second")[0] == 0
+        assert buf.getvalue().decode("cp1252").splitlines() == [f"\\u212a: 2 of {MAX_LINES} notes"]
+    assert store.all() == {"\u212a": ["First", "Second"]}
+
+
+def test_notes_confirm_the_saved_note_when_stdout_has_no_encoding(cli, tmp_path):
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding="ascii", write_through=True) as out:
+        with redirect_stdout(SimpleNamespace(write=out.write, flush=out.flush, encoding=None)):
+            assert cli("add", "書", MAIL_NOTE)[0] == 0
+        assert buf.getvalue().decode("ascii").splitlines() == [rf"\u66f8: 1 of {MAX_LINES} notes"]
+    assert AppNotes.in_data_dir(tmp_path / "data").all() == {"書": [MAIL_NOTE]}
+
+
+def test_redirected_hint_escapes_the_localized_app_name(cli, monkeypatch):
+    monkeypatch.setattr("freefall.cli._running_apps", lambda: [("Mail.app", "\u90ae\u4ef6")])
+    buf = BytesIO()
+    with TextIOWrapper(buf, encoding="cp1252", write_through=True) as err, redirect_stderr(err):
+        code, out, _ = cli("add", "Mail", MAIL_NOTE)
+        assert code == 0 and out == f"Mail: 1 of {MAX_LINES} notes\n"
+        assert r'freefall notes add "\u90ae\u4ef6"' in buf.getvalue().decode("cp1252")
 
 
 def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch, capsys):

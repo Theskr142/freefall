@@ -234,6 +234,8 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+If you redirect `freefall notes` to a file or pipe, characters the output encoding cannot represent appear as escapes such as `\u4f60`. The saved notes keep the original text.
+
 ## Live mode (preview)
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
