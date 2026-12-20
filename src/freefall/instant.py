@@ -14,8 +14,8 @@
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
-    again | a little more      -> within 15 s of a scroll: the same scroll
-                                  (a little more: half of it)
+    again | a little more      -> within 15 s of a scroll, and no other input
+                                  since: the same scroll (a little more: half of it)
     another page | one more page -> the same scroll again within 15 s, else one page down
 
 A match becomes ordinary command lines. The session runs them through the

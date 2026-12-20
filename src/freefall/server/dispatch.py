@@ -277,6 +277,11 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
+        if cmd.verb in MUTATING and cmd.verb != "scroll":
+            # "again" repeats a scroll only while nothing else has gone out
+            # since: after a click, key or typed text (even one that failed)
+            # the old scroll is no longer what the user is looking at.
+            s.last_scroll = None
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":

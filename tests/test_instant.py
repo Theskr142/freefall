@@ -525,6 +525,115 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     asyncio.run(run())
 
 
+class ClickingPlanner:
+    """A stand-in planner: clicks once for "pick the pricing result", else
+    just answers. `tasks` records each task it was asked to plan."""
+
+    name = "fake:test"
+    timing = None
+
+    def __init__(self):
+        self.tasks = []
+        self.clicked = False
+
+    async def stream(self, messages, *a, **kw):
+        text = messages[-1].content
+        self.tasks.append(text.split("Task: ", 1)[-1].split("\n", 1)[0])
+        if "pick the pricing result" in text and not self.clicked:
+            self.clicked = True
+            yield 'click 10 10\ndone "opened"\n'
+        else:
+            yield 'done "answered"\n'
+
+
+async def request(ws, s, text, refuse_clicks=False):
+    """Send one typed request, ack what the client is asked to run, and return
+    those lines once the task ends."""
+    lines = []
+    await send(ws, "input.text.append", text=text, pointer=dict(x=110, y=60))
+    async with asyncio.timeout(5):
+        while True:
+            event = json.loads(await ws.recv())
+            if event["type"] == "computer.commands":
+                for c in event["data"]["cmds"]:
+                    lines.append(c["line"])
+                    refused = refuse_clicks and c["line"].startswith("click")
+                    await ack(ws, c, ok=not refused, error="stale_target" if refused else None)
+                    if refused:  # the planner looks again at a newer frame
+                        seq = s.ring.newest().seq + 1
+                        await ws.send(frame(seq))
+                        await send(ws, "media.frame.meta", seq=seq, display=7)
+            data = event["data"]
+            if event["type"] == "task.updated" and data["title"] == text and data["state"] != "active":
+                break
+    while s.job and not s.job.done():
+        await asyncio.sleep(0)
+    return lines
+
+
+AGAIN_AFTER = {
+    # case: (requests between "scroll down" and the repeat, repeat phrase, seconds later, replays the scroll)
+    "right after": ([], "again", 0, True),
+    "after 16 s": ([], "again", 16, False),
+    "after a planner click": (["pick the pricing result"], "again", 0, False),
+    "after a click that failed": (["pick the pricing result!refuse"], "again", 0, False),
+    "after a key": (["press tab"], "again", 0, False),
+    "after typed text": (['type "hello"'], "again", 0, False),
+    "a little more after a click": (["pick the pricing result"], "a little more", 0, False),
+    "keep going after a click": (["pick the pricing result"], "keep going", 0, False),
+    # The planner only answered: no input went out, so the scroll still repeats.
+    "after a request that sent no input": (['open "Notes"'], "again", 0, True),
+}
+
+
+@pytest.mark.parametrize("case", list(AGAIN_AFTER))
+def test_again_repeats_a_scroll_only_while_no_other_input_went_out(monkeypatch, case):
+    """Once a click, key or typed text has gone out (even a refused one), the
+    scroll is not what the user is looking at any more: "again" goes to the
+    planner, which sees the screen."""
+    between, phrase, later, replays = AGAIN_AFTER[case]
+    net = NoNetwork(monkeypatch)
+    planner = ClickingPlanner()
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: planner)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # stand-in planner: a task's start checks that one is set
+
+    async def run():
+        async with client("dry-run", decider="fake") as (ws, s):
+            assert await request(ws, s, "scroll down") == ["scroll 20 20 0 360"]
+            for text in between:
+                await request(ws, s, text.removesuffix("!refuse"), refuse_clicks=text.endswith("!refuse"))
+            if later:
+                now = s.clock.now
+                monkeypatch.setattr(s.clock, "now", lambda: now() + later)
+            planned = len(planner.tasks)
+            return await request(ws, s, phrase), planner.tasks[planned:]
+
+    lines, planned = asyncio.run(run())
+    if replays:
+        assert lines == ["scroll 20 20 0 360"] and planned == []
+    else:
+        assert not any(line.startswith("scroll") for line in lines)
+        assert planned == [phrase]
+    assert [c for c in net.calls if c[0] != "model"] == []
+
+
+def test_another_page_after_a_click_is_a_page_not_the_old_scroll(monkeypatch):
+    NoNetwork(monkeypatch)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: ClickingPlanner())
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("dry-run", decider="fake") as (ws, s):
+            await request(ws, s, "scroll down 5")
+            right_after = await request(ws, s, "another page")
+            await request(ws, s, "pick the pricing result")
+            return right_after, await request(ws, s, "another page")
+
+    right_after, after_click = asyncio.run(run())
+    assert right_after == ["scroll 20 20 0 600"]  # the same scroll again
+    assert len(after_click) == 1 and after_click[0].startswith("scroll ") and after_click != right_after
+
+
 def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
     """Voice: synthesized PCM and a fake recognizer, never the microphone."""
     NoNetwork(monkeypatch)
