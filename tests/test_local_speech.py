@@ -54,6 +54,24 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert not local_speech.installed(SPEC)
 
 
+def test_overlapping_speech_installs_keep_each_download_intact(files):
+    second_folder = None
+
+    def progress(_):
+        nonlocal second_folder
+        if second_folder is None:
+            # Pause the first write while the other installer completes.
+            with web(files) as other_client:
+                second_folder = local_speech.install(SPEC, http=other_client)
+
+    with web(files) as client:
+        folder = local_speech.install(SPEC, progress, http=client)
+
+    assert folder == second_folder
+    assert all((folder / name).read_bytes() == data for name, data in files.items())
+    assert not list(folder.glob("*.part"))
+
+
 def test_a_wrong_or_failed_download_never_looks_installed(files):
     with pytest.raises(local_speech.LocalSpeechError, match="not the expected"):
         local_speech.install(SPEC, http=web({**files, "a.onnx": b"x" * 5000}))
@@ -152,7 +170,11 @@ def test_no_brain_code_runs_an_installer():
     # The brain ships its extras; no code path may install packages at
     # runtime, whatever it would call (subprocess, os.system, asyncio).
     src = Path(__file__).parents[1] / "src"
-    hits = [f"{p.relative_to(src)}: {u}" for p in sorted(src.rglob("*.py")) for u in installer_uses(p.read_text())]
+    hits = [
+        f"{p.relative_to(src)}: {u}"
+        for p in sorted(src.rglob("*.py"))
+        for u in installer_uses(p.read_text(encoding="utf-8"))
+    ]
     assert hits == []
 
 
@@ -163,7 +185,7 @@ def test_a_missing_extra_is_explained(files, no_extra, capsys):
 
 
 def test_the_extra_stays_out_of_the_default_install():
-    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extra = {p.split("==")[0] for p in project["optional-dependencies"]["local-stt"]}
     assert {"onnx-asr", "onnxruntime", "numpy"} <= extra
     assert not extra & {p.split("==")[0] for p in project["dependencies"]}

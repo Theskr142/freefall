@@ -1,4 +1,4 @@
-"""Fifth review of the safety gate (code-keeper on #73 at fc0c6633), each
+"""Fifth review of the safety gate (on #73 at fc0c6633), each
 reproduced with the fake planner and a fake decider scoring every action
 low. No real model is called.
 
@@ -51,9 +51,11 @@ def test_a_line_break_still_keeps_the_typed_field(monkeypatch):
 
 
 # ------------------------------------------------ 2: lines that never ran
-def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch):
-    turns = ['type #3 "Jev"\npress tab\n', 'press cmd+space\ntype #3 "x"\n', 'press return\ndone "x"\n']
-    ran, asked = run(monkeypatch, [SEARCH, DELETE], turns, step_done=0.0, delay_s=0.05)
+# A global shortcut each OS refuses: Spotlight on macOS, Run on Windows.
+@pytest.mark.parametrize("platform, shortcut", [("macos", "cmd+space"), ("windows", "win+r")])
+def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch, platform, shortcut):
+    turns = ['type #3 "Jev"\npress tab\n', f'press {shortcut}\ntype #3 "x"\n', 'press return\ndone "x"\n']
+    ran, asked = run(monkeypatch, [SEARCH, DELETE], turns, step_done=0.0, delay_s=0.05, platform=platform)
     assert 'type #3 "x"' not in ran  # skipped with the refused shortcut
     assert asked == [f"press return {UNKNOWN}"], asked
     assert "press return" not in ran
@@ -62,7 +64,7 @@ def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch):
 def test_a_repeat_skipped_line_does_not_leave_its_planned_focus():
     # The server stops the task on a skipped line; the CLI brain goes on, so
     # the focus planned for the skipped line must not outlive it.
-    brain, _, backend, _ = make('done "x"\n')
+    brain, _, backend, _ = make('done "x"\n', platform="macos")
     brain.table = parse_table(payload(SEARCH))
     line = parse_line('type #3 "x"', elements=brain.table)
     brain._plan(line)
