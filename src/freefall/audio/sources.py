@@ -29,6 +29,11 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
             raise ValueError("truncated PCM WAV: incomplete final frame")
     if ch == 1:
         return data, rate
+    if ch == 2:
+        # Advance one iterator twice per frame without copying or slicing the samples.
+        stereo = iter(memoryview(data).cast("h"))
+        mono = array.array("h", ((left + right) // 2 for left, right in zip(stereo, stereo, strict=True)))
+        return mono.tobytes(), rate
     samples = array.array("h")
     samples.frombytes(data)
     mono = array.array("h", (sum(samples[i : i + ch]) // ch for i in range(0, len(samples), ch)))
