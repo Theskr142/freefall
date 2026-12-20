@@ -152,7 +152,12 @@ pub fn open_mic() -> Result<AudioSource, String> {
             CoUninitialize();
         });
     }
-    let guard = wait_started(started, stop, START_WAIT, "microphone: Windows did not start the capture within 5 s")?;
+    let guard = wait_started(
+        started,
+        stop,
+        START_WAIT,
+        "microphone: Windows did not start the capture within 5 s",
+    )?;
     Ok(Box::new(move || {
         let _keep = &guard; // the capture runs as long as the source lives
         let samples = std::mem::take(&mut *captured.lock().unwrap());
@@ -214,7 +219,12 @@ pub fn open_speaker() -> Result<AudioSink, String> {
             CoUninitialize();
         });
     }
-    let guard = wait_started(started, stop, START_WAIT, "speaker: Windows did not start playback within 5 s")?;
+    let guard = wait_started(
+        started,
+        stop,
+        START_WAIT,
+        "speaker: Windows did not start playback within 5 s",
+    )?;
     Ok(Box::new(move |pcm: &[u8]| {
         let _keep = &guard;
         queue
@@ -230,7 +240,13 @@ mod tests {
 
     /// A stream thread that says it started after `after`, then reports
     /// whether it saw the stop by then.
-    fn stream(after: Duration) -> (Receiver<Result<(), String>>, Arc<AtomicBool>, std::thread::JoinHandle<bool>) {
+    fn stream(
+        after: Duration,
+    ) -> (
+        Receiver<Result<(), String>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<bool>,
+    ) {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, started) = channel();
         let seen = stop.clone();

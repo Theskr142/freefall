@@ -150,11 +150,7 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     if !private.is_empty() {
         args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
     }
-    args.extend([
-        "--seconds".into(),
-        seconds.to_string(),
-        "--yes".into(),
-    ]);
+    args.extend(["--seconds".into(), seconds.to_string(), "--yes".into()]);
     Ok(args)
 }
 
