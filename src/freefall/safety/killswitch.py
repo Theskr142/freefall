@@ -1,7 +1,9 @@
 """Kill switch: Esc twice within 1 s stops everything. Pure logic + flag."""
+
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 
 class KillSwitch:
@@ -10,6 +12,7 @@ class KillSwitch:
         self._last_esc: float | None = None
         self._stopped = threading.Event()
         self.reason: str | None = None
+        self.on_stop: Callable[[], None] | None = None  # runs on the triggering thread
 
     def on_escape(self, t: float) -> bool:
         """Feed an Esc key-down at time t (seconds). True if this triggers the stop."""
@@ -24,6 +27,8 @@ class KillSwitch:
         if not self._stopped.is_set():
             self.reason = reason
             self._stopped.set()
+            if self.on_stop is not None:
+                self.on_stop()
 
     @property
     def stopped(self) -> bool:

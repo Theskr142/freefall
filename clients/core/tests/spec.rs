@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use freefall_client_core::media::HEADER_BYTES;
-use freefall_client_core::privacy::{CaptureScope, TargetBinding, element_table, AxNode};
+use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding, element_table};
 use freefall_client_core::protocol::*;
 use serde_json::{Value, json};
 
@@ -35,9 +35,18 @@ fn events(spec: &Value, direction: &str) -> BTreeSet<String> {
 fn keys_fit(spec: &Value, def: &str, payload: &impl serde::Serialize) {
     let v = serde_json::to_value(payload).unwrap();
     let schema = &spec["$defs"][def];
-    let props: BTreeSet<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+    let props: BTreeSet<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     let keys: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert!(keys.is_subset(&props), "{def}: {:?} not in the spec", keys.difference(&props).collect::<Vec<_>>());
+    assert!(
+        keys.is_subset(&props),
+        "{def}: {:?} not in the spec",
+        keys.difference(&props).collect::<Vec<_>>()
+    );
     for r in schema["required"].as_array().into_iter().flatten() {
         assert!(keys.contains(r.as_str().unwrap()), "{def}: missing required {r}");
     }
@@ -52,12 +61,12 @@ fn same_events_media_header_and_modes() {
     assert_eq!(b2c, events(&s, "brain-to-client"));
     assert_eq!(s["x-media"]["header_bytes"], json!(HEADER_BYTES));
     assert_eq!(s["x-default-mode"], json!(Mode::default().as_str()));
-    // The client may support a subset of the brain's modes (guide: not yet).
-    let spec_modes = s["x-modes"].as_array().unwrap();
-    for m in [Mode::DryRun, Mode::Background, Mode::Drive] {
-        assert!(spec_modes.contains(&json!(m.as_str())), "{} missing from x-modes", m.as_str());
-    }
-    assert!(spec_modes.contains(&json!("guide")));
+    // Every mode of the spec, guide included (the client refuses to act in guide).
+    let modes: Vec<String> = [Mode::DryRun, Mode::Background, Mode::Drive, Mode::Guide]
+        .iter()
+        .map(|m| m.as_str().into())
+        .collect();
+    assert_eq!(s["x-modes"], json!(modes));
     assert_eq!(s["x-endpoint"]["default_url"], json!(DEFAULT_BRAIN_URL));
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
@@ -67,30 +76,130 @@ fn same_events_media_header_and_modes() {
 #[test]
 fn client_payloads_fit_the_spec() {
     let s = spec();
-    let display = DisplayInfo { id: 1, width_pt: 1280.0, height_pt: 800.0, scale: 1.0, origin: [0.0, 0.0] };
+    let display = DisplayInfo {
+        id: 1,
+        width_pt: 1280.0,
+        height_pt: 800.0,
+        scale: 1.0,
+        origin: [0.0, 0.0],
+    };
     keys_fit(&s, "Display", &display);
-    keys_fit(&s, "SessionCreate", &SessionCreate {
-        client: "freefall-windows/0.1".into(),
-        displays: vec![display],
-        modes: vec![Mode::DryRun, Mode::Background],
-        mode: Mode::Background,
-        input_backend: "uia".into(),
-        target_app: Some("FixtureApp".into()),
-        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-        drive_consent: None,
-    });
-    keys_fit(&s, "FrameMeta", &FrameMeta { seq: 1, width: 2, height: 3, display: 1, scale: 1.0, changed_rect: Some(vec![]), region: Some([0.0; 4]), windows: Some(1) });
+    keys_fit(
+        &s,
+        "SessionCreate",
+        &SessionCreate {
+            client: "freefall-windows/0.1".into(),
+            displays: vec![display],
+            modes: vec![Mode::DryRun, Mode::Background],
+            mode: Mode::Background,
+            input_backend: "uia".into(),
+            target_app: Some("FixtureApp".into()),
+            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            drive_consent: None,
+            platform: Some("windows".into()),
+            owner_nonce: Some("0123456789abcdef".repeat(4)),
+            owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
+        },
+    );
+    let platforms: Vec<&str> = s["$defs"]["SessionCreate"]["properties"]["platform"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(platforms, PLATFORMS);
+    keys_fit(
+        &s,
+        "FrameMeta",
+        &FrameMeta {
+            seq: 1,
+            width: 2,
+            height: 3,
+            display: 1,
+            scale: 1.0,
+            changed_rect: Some(vec![]),
+            region: Some([0.0; 4]),
+            windows: Some(1),
+            captured: Some(0.5),
+        },
+    );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
-    keys_fit(&s, "CommandResult", &CommandResult { cmd_id: "c".into(), ok: false, at: 1.0, error: Some("stale_target".into()), observed: Some(json!({})) });
-    keys_fit(&s, "InputNack", &InputNack { scope: NackScope::Escape, cmd_ids: vec![], released: vec![] });
-    keys_fit(&s, "ConfirmReply", &ConfirmReply { confirm_id: "c".into(), approved: false });
-    keys_fit(&s, "ClientState", &ClientState { held: vec![], frontmost_app: None, pointer: Point { x: 1.0, y: 2.0 }, drive_consent: Some(false) });
+    keys_fit(
+        &s,
+        "CommandResult",
+        &CommandResult {
+            cmd_id: "c".into(),
+            ok: false,
+            at: 1.0,
+            error: Some("stale_target".into()),
+            observed: Some(json!({})),
+        },
+    );
+    keys_fit(
+        &s,
+        "InputNack",
+        &InputNack {
+            scope: NackScope::Escape,
+            cmd_ids: vec![],
+            released: vec![],
+        },
+    );
+    keys_fit(
+        &s,
+        "ConfirmReply",
+        &ConfirmReply {
+            confirm_id: "c".into(),
+            approved: false,
+        },
+    );
+    keys_fit(
+        &s,
+        "ClientState",
+        &ClientState {
+            held: vec![],
+            frontmost_app: None,
+            pointer: Point { x: 1.0, y: 2.0 },
+            drive_consent: Some(false),
+        },
+    );
     let me = TargetBinding { pid: 1, start_time: 2 };
-    let node = AxNode { role: "button".into(), title: Some("Go".into()), enabled: false, owner: Some(me), rect: [1, 1, 4, 4], ..Default::default() };
+    let node = AxNode {
+        role: "button".into(),
+        title: Some("Go".into()),
+        enabled: false,
+        owner: Some(me),
+        rect: [1, 1, 4, 4],
+        ..Default::default()
+    };
     let (els, _) = element_table(&[node], me, [10, 10]);
     keys_fit(&s, "AXElement", &els[0]);
-    keys_fit(&s, "AXElements", &AxElements { table: "t1".into(), frame_seq: 1, frame: [10, 10], elements: Some(els.clone()), truncated: Some(true), unchanged: None });
-    keys_fit(&s, "AXResult", &AxResult { query_id: "q".into(), app: None, elements: els, frame: Some([10, 10]) });
+    let (els, _) = element_table(&dialog_tree(), me, [128, 96]);
+    assert!(els.iter().any(|e| e.dialog.is_some()));
+    for e in &els {
+        keys_fit(&s, "AXElement", e);
+    }
+    keys_fit(
+        &s,
+        "AXElements",
+        &AxElements {
+            table: "t1".into(),
+            frame_seq: 1,
+            frame: [10, 10],
+            elements: Some(els.clone()),
+            truncated: Some(true),
+            unchanged: None,
+        },
+    );
+    keys_fit(
+        &s,
+        "AXResult",
+        &AxResult {
+            query_id: "q".into(),
+            app: None,
+            elements: els,
+            frame: Some([10, 10]),
+        },
+    );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));
     let _ = CaptureScope::FullScreen { display: 1 };
 }
@@ -112,4 +221,57 @@ fn every_brain_example_parses() {
         }
     }
     assert!(parsed >= 15);
+}
+
+/// A window with a "Delete report?" dialog, as the Windows and Linux
+/// mappings hand it to the core (owner pid 1, start time 2), in a 128x96
+/// frame (the Python brain tests' screen).
+fn dialog_tree() -> Vec<AxNode> {
+    let me = TargetBinding { pid: 1, start_time: 2 };
+    let node = |role: &str, title: &str, rect: [i64; 4], children: Vec<AxNode>| AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        enabled: true,
+        owner: Some(me),
+        rect,
+        children,
+        ..Default::default()
+    };
+    let mut dialog = node(
+        "window",
+        "Delete report?",
+        [20, 20, 90, 60],
+        vec![
+            node(
+                "text",
+                "Report 12 will be deleted. This cannot be undone.",
+                [24, 28, 80, 8],
+                vec![],
+            ),
+            node("button", "OK", [30, 60, 24, 8], vec![]),
+            node("button", "Cancel", [60, 60, 24, 8], vec![]),
+        ],
+    );
+    dialog.dialog = true;
+    vec![node(
+        "window",
+        "Reports",
+        [0, 0, 128, 96],
+        vec![node("button", "New report", [2, 2, 30, 8], vec![]), dialog],
+    )]
+}
+
+/// The element table the Windows and Linux clients send for `dialog_tree`
+/// is the one the Python brain's tests feed the safety gate and routine
+/// replay (tests/test_gate_rust_dialog.py): the two sides agree on the
+/// `dialog` field.
+#[test]
+fn dialog_elements_match_the_shared_fixture() {
+    let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dir.push("fixtures/dialog_elements.json");
+    let me = TargetBinding { pid: 1, start_time: 2 };
+    let (els, truncated) = element_table(&dialog_tree(), me, [128, 96]);
+    let got = json!({ "frame": [128, 96], "truncated": truncated, "elements": els });
+    let want: Value = serde_json::from_str(&std::fs::read_to_string(&dir).unwrap()).unwrap();
+    assert_eq!(got, want, "regenerate {} from this test's output", dir.display());
 }

@@ -1,0 +1,716 @@
+//! Decisions for `freefall-tray`, the Windows tray app (the Mac menu bar
+//! app's counterpart). OS-neutral and tested on any OS; the Win32 window,
+//! tray icon and Credential Manager calls are in `src/bin/tray.rs`.
+//!
+//! The tray app does not run sessions itself: each task runs the
+//! `freefall-windows` client next to it, so consent, the disclosure, Esc
+//! twice, Private mode and the owner proof are the client's own. The tray
+//! starts one brain with an owner token and hands the token to every run.
+
+use std::path::{Path, PathBuf};
+
+/// The modes the task window offers, in its order. Drive is not offered:
+/// this build refuses it.
+pub const MODES: [(&str, &str); 3] = [
+    ("Dry-run: plan and show, touch nothing", "dry-run"),
+    ("Background: act in the Private app only", "background"),
+    ("Guide: point, you click", "guide"),
+];
+
+/// How a task is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Typed in the task field.
+    Text,
+    /// Push to talk: the microphone until the user presses Talk again.
+    Talk,
+    /// Live: screen and microphone stream to the Live model until stopped.
+    Live,
+}
+
+/// One request from the task window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub kind: Kind,
+    pub task: String,
+    pub mode: String,
+    pub private: String,
+    /// Live only: the Live model (empty: the brain's default) and whether it speaks.
+    pub live_provider: String,
+    pub speak: bool,
+}
+
+/// How long a run may last: a typed or spoken task, or a Live session.
+pub const TASK_SECONDS: u32 = 300;
+pub const LIVE_SECONDS: u32 = 1800;
+
+/// Where a planner's key lives, for the vendors the Settings window can
+/// store a key for (as the brain's DEFAULT_KEY_ENVS, first name).
+pub fn key_env(provider: &str) -> Option<&'static str> {
+    let vendor = provider.split(':').next()?.trim().to_ascii_lowercase();
+    Some(match vendor.as_str() {
+        "openai" => "OPENAI_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "vercel" => "AI_GATEWAY_API_KEY",
+        "openai-compatible" => "OPENAI_COMPATIBLE_API_KEY",
+        "ollama" => "OLLAMA_API_KEY",
+        _ => return None,
+    })
+}
+
+/// Where a Live model's key lives (the brain's LIVE_VENDORS).
+pub fn live_key_env(spec: &str) -> Option<&'static str> {
+    let vendor = spec.split(':').next()?.trim().to_ascii_lowercase();
+    Some(match vendor.as_str() {
+        "gemini-live" | "gemini" | "gemini-duplex" => "GEMINI_API_KEY",
+        "openai-realtime" | "realtime" | "openai" => "OPENAI_API_KEY",
+        "qwen" | "qwen-omni" | "dashscope" => "DASHSCOPE_API_KEY",
+        _ => return None,
+    })
+}
+
+/// Every key the tray may have stored, so the brain gets them all.
+pub const KEY_ENVS: [&str; 9] = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
+    "OLLAMA_API_KEY",
+    "DASHSCOPE_API_KEY",
+];
+
+/// The Credential Manager entry for one key (a generic credential of the
+/// signed-in user, as the Mac app's Keychain item).
+pub fn credential_target(env: &str) -> String {
+    format!("Freefall/{env}")
+}
+
+/// A planner spec the brain accepts: `vendor:model`, one line, no spaces
+/// around the colon. Empty is allowed (the brain's own default).
+pub fn check_provider(spec: &str) -> Result<String, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Ok(String::new());
+    }
+    match spec.split_once(':') {
+        Some((v, m)) if !v.trim().is_empty() && !m.trim().is_empty() && !spec.chars().any(char::is_whitespace) => {
+            Ok(spec.to_string())
+        }
+        _ => Err(format!(
+            "\"{spec}\" is not vendor:model. Examples: openrouter:anthropic/claude-haiku-5.5, ollama:qwen3.5"
+        )),
+    }
+}
+
+/// The client's arguments for one request, once the user said yes to the
+/// recipients in the tray's dialog: `--yes` carries that answer. Drive is
+/// refused in this build. Confirmations are denied, as in the headless
+/// client.
+pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
+    if r.mode == "drive" {
+        return Err("Drive is off in this build.".into());
+    }
+    let task = r.task.trim();
+    if r.kind == Kind::Text && task.is_empty() {
+        return Err("Type what Freefall should do first, or press Talk and say it.".into());
+    }
+    let private = r.private.trim();
+    if r.mode == "background" && private.is_empty() {
+        return Err(
+            "Background mode acts in one app only: name it under \"Only this app\" (for example notepad).".into(),
+        );
+    }
+    let mut args: Vec<String> = vec!["--brain".into(), brain.into(), "--mode".into(), r.mode.clone()];
+    let seconds = match r.kind {
+        Kind::Text => {
+            args.extend(["--text".into(), task.into()]);
+            TASK_SECONDS
+        }
+        Kind::Talk => {
+            args.push("--voice".into());
+            TASK_SECONDS
+        }
+        Kind::Live => {
+            args.push("--live".into());
+            if !r.live_provider.trim().is_empty() {
+                args.extend(["--live-provider".into(), r.live_provider.trim().into()]);
+            }
+            if r.speak {
+                args.push("--speak".into());
+            }
+            LIVE_SECONDS
+        }
+    };
+    if !private.is_empty() {
+        args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
+    }
+    args.extend([
+        "--seconds".into(),
+        seconds.to_string(),
+        "--yes".into(),
+    ]);
+    Ok(args)
+}
+
+/// The connection check's line naming where the screen, text and audio go
+/// (the client prints it from the brain's `session.created`).
+pub fn recipients(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find(|l| l.starts_with("hosted services"))
+        .map(|l| l.trim().to_string())
+}
+
+/// Said first when the tray uses a brain it did not start (no owner token).
+pub const UNVERIFIED_BRAIN: &str = "Freefall did not start the brain at this address: it was already running \
+     and cannot prove it is Freefall's. What you share goes to whatever program answers there.";
+
+/// The question the tray asks before a run sends anything. `unverified`:
+/// the tray did not start the brain, so nothing proves who receives it.
+pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool) -> String {
+    let screen = if private.trim().is_empty() {
+        "your full screen (display 1)".to_string()
+    } else {
+        format!("only the windows of {} (Private mode)", private.trim())
+    };
+    let what = match kind {
+        Kind::Text => screen,
+        Kind::Talk => format!("{screen}, your microphone until you press Talk again,"),
+        Kind::Live => format!("{screen}, your microphone until you stop Live,"),
+    };
+    let warning = if unverified {
+        format!("{UNVERIFIED_BRAIN}\n\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "{warning}This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
+         {recipients}\n\nEsc twice stops everything. Start the task?"
+    )
+}
+
+/// The client next to the tray (`bin\` in an install, `target\<profile>\`
+/// in a cargo build).
+pub fn client_exe(tray_exe: &Path) -> PathBuf {
+    tray_exe.with_file_name("freefall-windows.exe")
+}
+
+/// The settings file: only the planner choice (keys go to Credential Manager).
+pub fn settings_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-provider.txt")
+}
+
+/// The other settings, one file each: the Live model and the speech-to-text.
+pub fn live_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-live.txt")
+}
+
+pub fn stt_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-stt.txt")
+}
+
+/// The saved Settings a brain this tray starts is given: the planner and the
+/// push-to-talk speech-to-text, as its arguments (the keys go in its
+/// environment). Talk asks the running brain only for `--voice`.
+pub fn brain_settings_args(provider: &str, stt: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if !provider.is_empty() {
+        args.extend(["--app-provider".to_string(), provider.to_string()]);
+    }
+    if !stt.is_empty() {
+        args.extend(["--stt".to_string(), stt.to_string()]);
+    }
+    args
+}
+
+/// The status line while the tray uses a brain it did not start.
+pub const REUSED_STATUS: &str = "Ready, on a brain this tray did not start (see the log). Esc twice stops a task.";
+
+/// What a brain the tray did not start (one already listening) leaves out
+/// of the saved Settings: the tray gives them only to a brain it starts, so
+/// on a reused brain they do nothing until it is gone and the tray starts
+/// its own. None when nothing saved is left out.
+pub fn reuse_notice(provider: &str, stt: &str, has_key: bool) -> Option<String> {
+    let mut left = Vec::new();
+    if !provider.is_empty() {
+        left.push(format!("planner {provider}"));
+    }
+    if !stt.is_empty() {
+        left.push(format!("speech-to-text {stt}"));
+    }
+    if has_key {
+        left.push("saved keys".to_string());
+    }
+    if left.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Your saved Settings ({}) do not apply to this brain: the tray gives them only to a brain it starts. \
+         To use them, close the other Freefall that started this brain, then press Save in Settings.",
+        left.join(", ")
+    ))
+}
+
+/// The named mutex that keeps one tray app per user session. It is taken
+/// before the window check, so two launches at once cannot both start.
+pub const SINGLE_INSTANCE: &str = "Local\\FreefallTray";
+
+/// Just after sign-in, or while Explorer restarts, the notification area may
+/// not take the icon yet: the tray tries again this often, this many times
+/// (two minutes), instead of exiting. Its task window opens either way.
+pub const ICON_RETRY_MS: u32 = 2000;
+pub const ICON_RETRIES: u32 = 60;
+
+/// Whether to try adding the icon again after `tries` failed retries.
+pub fn icon_retry(tries: u32) -> bool {
+    tries < ICON_RETRIES
+}
+
+/// How Windows ends the session (sign-out, restart or shutdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// WM_QUERYENDSESSION: Windows asks whether the session may end.
+    Asked,
+    /// WM_ENDSESSION with TRUE: it ends now.
+    Ending,
+    /// WM_ENDSESSION with FALSE: the end was cancelled.
+    Cancelled,
+}
+
+/// What the tray does for each step of the end of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStep {
+    /// Stop the running task, as the Stop button does.
+    pub stop_task: bool,
+    /// Stop the brain this tray started, as Quit does.
+    pub stop_brain: bool,
+    /// Close the tray as Quit does. Windows Installer sends the same messages
+    /// when it closes apps whose files are in use (an upgrade or uninstall),
+    /// without ending the session, so the tray never stays without its brain.
+    pub close_tray: bool,
+    /// The window procedure's answer.
+    pub answer: isize,
+}
+
+/// The tray never blocks the end of a session. When Windows asks, the
+/// running task stops at once; when the session (or Windows Installer's
+/// close) goes ahead, the brain stops and the tray closes. A cancelled end
+/// changes nothing more.
+pub fn session_end(e: SessionEnd) -> SessionStep {
+    match e {
+        SessionEnd::Asked => SessionStep {
+            stop_task: true,
+            stop_brain: false,
+            close_tray: false,
+            answer: 1,
+        },
+        SessionEnd::Ending => SessionStep {
+            stop_task: true,
+            stop_brain: true,
+            close_tray: true,
+            answer: 0,
+        },
+        SessionEnd::Cancelled => SessionStep {
+            stop_task: false,
+            stop_brain: false,
+            close_tray: false,
+            answer: 0,
+        },
+    }
+}
+
+// ---- Start when I sign in ----
+
+/// The signed-in user's Run key: an entry there starts the tray at that
+/// user's sign-in, for that user only. The tray writes it only when the user
+/// turns "Start when I sign in" on; the installer never does.
+pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Where Task Manager's Startup apps page records an entry it turned off.
+pub const RUN_APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+/// The tray's value name in both keys.
+pub const RUN_VALUE: &str = "Freefall tray";
+/// The argument the uninstaller runs the tray with, to take its entry away.
+pub const FORGET_SIGN_IN: &str = "--forget-sign-in";
+/// The argument the Run entry starts the tray with: only the icon appears,
+/// no window (the window opens if the icon cannot be added).
+pub const AT_SIGN_IN: &str = "--at-sign-in";
+
+/// The user's sign-in entry for the tray, as the tray reads and changes it
+/// (the registry in `src/bin/tray.rs`, a fake in the tests).
+pub trait SignInEntry {
+    /// The command in the Run key, if there is one.
+    fn run(&self) -> Option<String>;
+    fn set_run(&mut self, command: &str) -> Result<(), String>;
+    /// Deleting an entry that is not there succeeds.
+    fn delete_run(&mut self) -> Result<(), String>;
+    /// Task Manager's record for the entry, if it made one.
+    fn approved(&self) -> Option<Vec<u8>>;
+    fn delete_approved(&mut self) -> Result<(), String>;
+}
+
+/// The Run command for this tray: its path in quotes, then `AT_SIGN_IN`.
+pub fn sign_in_command(tray_exe: &Path) -> String {
+    format!("\"{}\" {AT_SIGN_IN}", tray_exe.display())
+}
+
+/// Whether a Run command starts this tray: its path (Windows paths ignore
+/// case), quoted or not, with no argument or `AT_SIGN_IN` only.
+fn starts_this_tray(command: &str, tray_exe: &Path) -> bool {
+    let command = command.trim();
+    let (path, rest) = match command.strip_prefix('"') {
+        Some(quoted) => match quoted.split_once('"') {
+            Some((path, rest)) => (path, rest.trim()),
+            None => return false,
+        },
+        None => (command, ""),
+    };
+    (rest.is_empty() || rest == AT_SIGN_IN) && path.eq_ignore_ascii_case(&tray_exe.display().to_string())
+}
+
+/// Whether Task Manager turned the entry off. It writes a binary value whose
+/// first byte is odd (3 or 7) for off and even (2 or 6) for on.
+fn turned_off_in_task_manager(approved: Option<Vec<u8>>) -> bool {
+    approved.is_some_and(|b| b.first().is_some_and(|first| first & 1 == 1))
+}
+
+/// What the tray menu's check mark shows: the Run entry starts this tray and
+/// Task Manager has not turned it off.
+pub fn starts_at_sign_in(entry: &impl SignInEntry, tray_exe: &Path) -> bool {
+    entry.run().is_some_and(|c| starts_this_tray(&c, tray_exe)) && !turned_off_in_task_manager(entry.approved())
+}
+
+/// The menu item. On: the Run entry starts this tray, and Task Manager's
+/// "off" for it is cleared, since the user just asked for it. Off: as
+/// `forget_sign_in`.
+pub fn set_start_at_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path, on: bool) -> Result<(), String> {
+    if !on {
+        return forget_sign_in(entry, tray_exe);
+    }
+    entry.set_run(&sign_in_command(tray_exe))?;
+    entry.delete_approved()
+}
+
+/// Off, and what the uninstaller runs: the entry goes only if it starts this
+/// tray, so removing one copy leaves another copy's entry alone.
+pub fn forget_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path) -> Result<(), String> {
+    if entry.run().is_some_and(|c| starts_this_tray(&c, tray_exe)) {
+        entry.delete_run()?;
+        entry.delete_approved()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_vendor_names_its_key() {
+        assert_eq!(
+            key_env("openrouter:anthropic/claude-haiku-5.5"),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert_eq!(key_env("Anthropic:claude"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("lmstudio:x"), None);
+        for env in KEY_ENVS {
+            assert!(env.ends_with("_API_KEY"));
+        }
+        assert_eq!(credential_target("OPENAI_API_KEY"), "Freefall/OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn a_provider_is_vendor_colon_model() {
+        assert_eq!(check_provider("  ollama:qwen3.5 ").unwrap(), "ollama:qwen3.5");
+        assert_eq!(check_provider("").unwrap(), "");
+        assert!(check_provider("gpt").is_err());
+        assert!(check_provider("openai:").is_err());
+        assert!(check_provider("openai: gpt").is_err());
+    }
+
+    fn req(kind: Kind, task: &str, mode: &str, private: &str) -> Request {
+        Request {
+            kind,
+            task: task.into(),
+            mode: mode.into(),
+            private: private.into(),
+            live_provider: String::new(),
+            speak: false,
+        }
+    }
+
+    #[test]
+    fn a_task_becomes_the_clients_arguments() {
+        let a = client_args("ws://b", &req(Kind::Text, " open the File menu ", "dry-run", "")).unwrap();
+        assert_eq!(
+            a,
+            [
+                "--brain",
+                "ws://b",
+                "--mode",
+                "dry-run",
+                "--text",
+                "open the File menu",
+                "--seconds",
+                "300",
+                "--yes"
+            ]
+        );
+        let b = client_args("ws://b", &req(Kind::Text, "t", "background", "notepad.exe")).unwrap();
+        assert!(b.windows(2).any(|w| w == ["--private", "notepad"]));
+        assert!(client_args("ws://b", &req(Kind::Text, "  ", "dry-run", "")).is_err());
+        assert!(
+            client_args("ws://b", &req(Kind::Text, "t", "background", ""))
+                .unwrap_err()
+                .contains("one app")
+        );
+    }
+
+    #[test]
+    fn talk_live_and_drive_arguments() {
+        let talk = client_args("ws://b", &req(Kind::Talk, "", "dry-run", "")).unwrap();
+        assert!(talk.contains(&"--voice".to_string()) && !talk.contains(&"--text".to_string()));
+        let mut live = req(Kind::Live, "", "dry-run", "");
+        live.live_provider = "gemini-live:gemini-live-1".into();
+        live.speak = true;
+        let l = client_args("ws://b", &live).unwrap();
+        assert!(
+            l.windows(2)
+                .any(|w| w == ["--live-provider", "gemini-live:gemini-live-1"])
+        );
+        assert!(l.contains(&"--speak".to_string()) && l.windows(2).any(|w| w == ["--seconds", "1800"]));
+        assert!(
+            client_args("ws://b", &req(Kind::Text, "t", "drive", "notepad"))
+                .unwrap_err()
+                .contains("off in this build")
+        );
+        assert!(MODES.iter().all(|m| m.1 != "drive"), "Drive is not offered");
+    }
+
+    #[test]
+    fn live_models_name_their_key_and_no_confirmation_is_asked() {
+        let a = client_args("ws://b", &req(Kind::Text, "t", "dry-run", "")).unwrap();
+        assert!(!a.contains(&"--confirm".to_string()), "confirmations stay denied");
+        assert_eq!(live_key_env("gemini-live:gemini-live-1"), Some("GEMINI_API_KEY"));
+        assert_eq!(live_key_env("openai-realtime:x"), Some("OPENAI_API_KEY"));
+        assert_eq!(live_key_env("fake"), None);
+    }
+
+    #[test]
+    fn the_recipients_line_is_found_and_asked_about() {
+        let out = "session s_1 with freefall/0.2\nhosted services the brain sends screen, text or audio to: Anthropic (planner)\nconnected";
+        let r = recipients(out).unwrap();
+        assert!(r.contains("Anthropic"));
+        assert_eq!(recipients("connected"), None);
+        let q = consent_question(&r, "", Kind::Text, false);
+        assert!(q.contains("full screen") && q.contains("Anthropic") && q.contains("Esc twice"));
+        assert!(consent_question(&r, "notepad", Kind::Text, false).contains("only the windows of notepad"));
+        assert!(consent_question(&r, "", Kind::Talk, false).contains("your microphone until you press Talk again"));
+        assert!(consent_question(&r, "", Kind::Live, false).contains("your microphone until you stop Live"));
+        assert!(!q.contains(UNVERIFIED_BRAIN));
+        assert!(consent_question(&r, "", Kind::Text, true).starts_with(UNVERIFIED_BRAIN));
+    }
+
+    #[test]
+    fn the_client_sits_next_to_the_tray() {
+        let t = Path::new("C:/Program Files/Freefall/bin/freefall-tray.exe");
+        assert_eq!(
+            client_exe(t),
+            Path::new("C:/Program Files/Freefall/bin/freefall-windows.exe")
+        );
+        assert!(settings_path(Path::new("C:/A")).ends_with("Freefall/tray-provider.txt"));
+    }
+
+    #[test]
+    fn the_end_of_a_session_stops_the_task_then_the_brain_and_never_blocks() {
+        let asked = session_end(SessionEnd::Asked);
+        assert!(asked.stop_task && !asked.stop_brain && !asked.close_tray);
+        assert_eq!(asked.answer, 1, "the tray never refuses the end of a session");
+        // The session ends, or Windows Installer closes the tray for files in
+        // use: the brain stops and the tray closes, so it never stays without it.
+        let ending = session_end(SessionEnd::Ending);
+        assert!(ending.stop_task && ending.stop_brain && ending.close_tray);
+        assert_eq!(ending.answer, 0);
+        let cancelled = session_end(SessionEnd::Cancelled);
+        assert!(!cancelled.stop_task && !cancelled.stop_brain && !cancelled.close_tray);
+        assert_eq!(cancelled.answer, 0);
+    }
+
+    #[test]
+    fn the_icon_is_retried_for_two_minutes_and_one_tray_runs_per_session() {
+        assert!(icon_retry(0) && icon_retry(ICON_RETRIES - 1));
+        assert!(!icon_retry(ICON_RETRIES));
+        assert_eq!(u64::from(ICON_RETRY_MS) * u64::from(ICON_RETRIES), 120_000);
+        assert_eq!(SINGLE_INSTANCE, "Local\\FreefallTray");
+    }
+
+    /// The registry for one user, in memory.
+    #[derive(Default)]
+    struct FakeEntry {
+        run: Option<String>,
+        approved: Option<Vec<u8>>,
+        fail: bool,
+    }
+
+    impl SignInEntry for FakeEntry {
+        fn run(&self) -> Option<String> {
+            self.run.clone()
+        }
+        fn set_run(&mut self, command: &str) -> Result<(), String> {
+            if self.fail {
+                return Err("access denied".into());
+            }
+            self.run = Some(command.to_string());
+            Ok(())
+        }
+        fn delete_run(&mut self) -> Result<(), String> {
+            if self.fail {
+                return Err("access denied".into());
+            }
+            self.run = None;
+            Ok(())
+        }
+        fn approved(&self) -> Option<Vec<u8>> {
+            self.approved.clone()
+        }
+        fn delete_approved(&mut self) -> Result<(), String> {
+            self.approved = None;
+            Ok(())
+        }
+    }
+
+    const TRAY: &str = "C:\\Program Files\\Freefall\\bin\\freefall-tray.exe";
+
+    #[test]
+    fn start_when_i_sign_in_is_off_until_the_user_turns_it_on() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry::default();
+        assert!(!starts_at_sign_in(&e, tray), "nothing turns it on by itself");
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(
+            e.run.as_deref(),
+            Some("\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\" --at-sign-in")
+        );
+        assert!(starts_at_sign_in(&e, tray));
+        set_start_at_sign_in(&mut e, tray, false).unwrap();
+        assert_eq!(e.run, None);
+        assert!(!starts_at_sign_in(&e, tray));
+        assert_eq!(RUN_KEY, "Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        assert_eq!((FORGET_SIGN_IN, AT_SIGN_IN), ("--forget-sign-in", "--at-sign-in"));
+    }
+
+    #[test]
+    fn task_managers_off_shows_unchecked_and_turning_it_on_clears_it() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry {
+            run: Some(sign_in_command(tray)),
+            approved: Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ..Default::default()
+        };
+        assert!(!starts_at_sign_in(&e, tray));
+        e.approved = Some(vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(starts_at_sign_in(&e, tray));
+        e.approved = Some(vec![7]);
+        assert!(!starts_at_sign_in(&e, tray));
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(e.approved, None);
+        assert!(starts_at_sign_in(&e, tray));
+    }
+
+    #[test]
+    fn only_this_trays_entry_is_taken_away() {
+        let tray = Path::new(TRAY);
+        // Another copy of the tray (an older build in another folder) keeps its entry.
+        let other = "\"C:\\Users\\me\\AppData\\Local\\Programs\\Freefall\\freefall-tray.exe\"";
+        let mut e = FakeEntry {
+            run: Some(other.into()),
+            approved: Some(vec![3]),
+            ..Default::default()
+        };
+        assert!(!starts_at_sign_in(&e, tray));
+        forget_sign_in(&mut e, tray).unwrap();
+        assert_eq!(e.run.as_deref(), Some(other));
+        assert_eq!(e.approved, Some(vec![3]));
+        // This tray's entry goes, whatever the case of its path and with or
+        // without quotes; a missing entry is not an error.
+        for command in [
+            "\"c:\\program files\\freefall\\BIN\\freefall-tray.exe\"",
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\"  --at-sign-in ",
+            "C:\\Program Files\\Freefall\\bin\\freefall-tray.exe",
+        ] {
+            e.run = Some(command.into());
+            e.approved = Some(vec![2]);
+            forget_sign_in(&mut e, tray).unwrap();
+            assert_eq!((e.run.as_deref(), e.approved.as_deref()), (None, None), "{command}");
+        }
+        forget_sign_in(&mut e, tray).unwrap();
+        // An entry that starts this tray with any other argument, or with an
+        // unclosed quote, is not this tray's: it stays.
+        for command in [
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe\" --forget-sign-in",
+            "\"C:\\Program Files\\Freefall\\bin\\freefall-tray.exe",
+        ] {
+            e.run = Some(command.into());
+            assert!(!starts_at_sign_in(&e, tray), "{command}");
+            forget_sign_in(&mut e, tray).unwrap();
+            assert_eq!(e.run.as_deref(), Some(command));
+        }
+        // Turning it on replaces an entry of the same name that starts another copy.
+        e.run = Some(other.into());
+        set_start_at_sign_in(&mut e, tray, true).unwrap();
+        assert_eq!(e.run, Some(sign_in_command(tray)));
+    }
+
+    #[test]
+    fn a_registry_error_is_reported() {
+        let tray = Path::new(TRAY);
+        let mut e = FakeEntry {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(set_start_at_sign_in(&mut e, tray, true), Err("access denied".into()));
+        e.run = Some(sign_in_command(tray));
+        assert_eq!(forget_sign_in(&mut e, tray), Err("access denied".into()));
+    }
+
+    #[test]
+    fn a_brain_the_tray_starts_gets_the_saved_planner_and_speech_to_text() {
+        assert_eq!(
+            brain_settings_args("openrouter:x/y", "whisper:small"),
+            ["--app-provider", "openrouter:x/y", "--stt", "whisper:small"]
+        );
+        assert_eq!(brain_settings_args("", "parakeet:v3"), ["--stt", "parakeet:v3"]);
+        assert_eq!(
+            brain_settings_args("ollama:qwen3.5", ""),
+            ["--app-provider", "ollama:qwen3.5"]
+        );
+        assert!(brain_settings_args("", "").is_empty());
+        // Talk names no speech-to-text of its own: the brain's is the one used.
+        let talk = client_args("ws://b", &req(Kind::Talk, "", "dry-run", "")).unwrap();
+        assert!(!talk.iter().any(|a| a == "--stt"));
+    }
+
+    #[test]
+    fn a_reused_brain_says_which_saved_settings_it_leaves_out() {
+        let n = reuse_notice("", "whisper:small", false).unwrap();
+        assert!(n.contains("(speech-to-text whisper:small)"), "{n}");
+        assert!(
+            n.contains("do not apply to this brain") && n.contains("then press Save in Settings"),
+            "{n}"
+        );
+        let n = reuse_notice("openrouter:x/y", "parakeet:v3", true).unwrap();
+        assert!(
+            n.contains("(planner openrouter:x/y, speech-to-text parakeet:v3, saved keys)"),
+            "{n}"
+        );
+        assert!(reuse_notice("", "", true).unwrap().contains("(saved keys)"));
+        // Nothing saved: nothing is left out, and no notice.
+        assert_eq!(reuse_notice("", "", false), None);
+        assert!(REUSED_STATUS.starts_with("Ready") && REUSED_STATUS.ends_with("Esc twice stops a task."));
+    }
+}
