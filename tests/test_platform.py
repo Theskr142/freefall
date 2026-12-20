@@ -113,6 +113,17 @@ def test_gate_uses_the_clients_platform_not_the_brains(monkeypatch):
         SafetyGate(platform="os2")
 
 
+@pytest.mark.parametrize(
+    "platform,delete_key", [("macos", "delete"), ("windows", "forwarddelete"), ("linux", "delete")]
+)
+def test_cmd_backspace_means_mac_delete_on_every_host(monkeypatch, platform, delete_key):
+    as_brain_host(monkeypatch, platform)
+    assert parse_line("press cmd+delete").args["keys"] == ["cmd", delete_key]
+    shortcut = parse_line("press cmd+backspace")
+    assert shortcut.args["keys"] == ["cmd", "delete"]
+    assert SafetyGate(platform=platform).rule_check(shortcut).action == "confirm"
+
+
 def test_instant_zoom_uses_ctrl_off_macos():
     assert instant.match("zoom in", platform="macos").keys == ("cmd", "=")
     assert instant.match("zoom in", platform="windows").keys == ("control", "=")
