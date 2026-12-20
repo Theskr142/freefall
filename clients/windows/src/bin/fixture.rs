@@ -41,12 +41,15 @@ mod app {
     const LIFETIME_MS: u32 = 120_000;
 
     fn text(hwnd: HWND, id: i32) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW;
+
         // SAFETY: a child of our own window; the buffer outlives the call.
         unsafe {
             let Ok(child) = GetDlgItem(Some(hwnd), id) else {
                 return String::new();
             };
-            let mut buf = [0u16; 512];
+            // This thread owns the edit control. Allow one more UTF-16 unit for the terminator.
+            let mut buf = vec![0u16; GetWindowTextLengthW(child).max(0) as usize + 1];
             let n = GetWindowTextW(child, &mut buf);
             String::from_utf16_lossy(&buf[..n.max(0) as usize])
         }
@@ -173,6 +176,53 @@ mod app {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_name_report_keeps_the_whole_edit_value() -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
+
+        for name in [
+            String::new(),
+            "hello from freefall".into(),
+            "x".repeat(511),
+            "x".repeat(512),
+            format!("{}\u{1f310} tail", "x".repeat(510)),
+        ] {
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: a message-only parent and its edit control on this thread.
+            // Neither appears on the desktop. The text lives through creation.
+            let reported = unsafe {
+                let parent = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?;
+                let edit = child(
+                    parent,
+                    w!("EDIT"),
+                    PCWSTR(wide.as_ptr()),
+                    ES_AUTOHSCROLL as u32,
+                    NAME_ID,
+                    [0, 0, 300, 26],
+                );
+                let value = text(parent, NAME_ID);
+                DestroyWindow(parent)?;
+                edit?;
+                value
+            };
+            assert_eq!(reported, name);
         }
         Ok(())
     }
