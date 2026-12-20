@@ -49,7 +49,8 @@ jobs:
           PR_NUMBER: ${{ inputs.pr }}
         run: python .github/fork_checks/queue_prs.py discover
 
-  pending_reports:
+  # This local reusable workflow resolves at the caller's commit.
+  pending_reports:  # zizmor: ignore[self-repository]
     needs: discover
     if: needs.discover.outputs.panels != '[]'
     permissions:
@@ -137,7 +138,8 @@ jobs:
           fi
           python pilot/scripts/quality_pilot/pilot.py tests base candidate --paired
 
-  reports:
+  # This local reusable workflow resolves at the caller's commit.
+  reports:  # zizmor: ignore[self-repository]
     needs: [discover, check, pending_reports]
     if: "!cancelled() && needs.discover.result == 'success' && needs.discover.outputs.rows != '[]'"
     permissions:
