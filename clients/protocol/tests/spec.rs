@@ -215,6 +215,19 @@ fn unknown_fields_and_wrong_directions_are_refused() {
 }
 
 #[test]
+fn client_event_data_must_be_an_object() {
+    assert_eq!(
+        ClientEvent::decode("live.stop", json!({})).unwrap(),
+        ClientEvent::LiveStop
+    );
+    assert!(ClientEvent::decode("live.stop", json!([])).is_err());
+
+    let frame = Incoming::parse(r#"{"type":"media.frame.meta","data":{"seq":1}}"#).unwrap();
+    assert!(matches!(frame.event, ClientEvent::FrameMeta(meta) if meta.seq == 1));
+    assert!(Incoming::parse(r#"{"type":"media.frame.meta","data":[1]}"#).is_err());
+}
+
+#[test]
 fn frames_parse_and_encode() {
     let text = r#"{"type":"input.text.append","id":"evt_1","session":null,"ts":1.5,"data":{"text":"hi"}}"#;
     let inc = Incoming::parse(text).unwrap();
