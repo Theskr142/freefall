@@ -181,6 +181,39 @@ class LiveMetrics:
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _RefIdentity:
+    """Identity of an AX target captured when a Live reference was made."""
+
+    element_id: str
+    role: str
+    name: str
+
+
+@dataclass
+class _RefState:
+    found: Found
+    identity: _RefIdentity | None
+    screen_version: tuple[int, int, int, str, str, str]
+    query: str | None
+
+
+def _candidate_name(c: dict) -> str:
+    return next((str(c[k]) for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
+
+
+def _candidate_label(c: dict) -> str:
+    name = _candidate_name(c)
+    return f"{c.get('role', '')} '{name}'".strip()
+
+
+def _candidate_center(c: dict) -> tuple[int, int] | None:
+    try:
+        return int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     """Cheap energy check on PCM16LE (RMS over full scale)."""
     import array
@@ -307,6 +340,7 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self.ref_states: dict[str, _RefState] = {}
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -338,9 +372,16 @@ class LiveAgent:
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
-    def cancel_tools(self) -> None:
-        for t in list(self.tasks):
+    def cancel_tools(self) -> list[asyncio.Task]:
+        """Cancel the running tool calls and return them, so a caller can wait
+        until they have let go of the session. The calling task is left
+        alone: `task stop` is itself a tool and has to finish Session.stop
+        and send its reply."""
+        caller = asyncio.current_task()
+        cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
+        for t in cancelled:
             t.cancel()
+        return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
@@ -468,6 +509,8 @@ class LiveAgent:
                 self.user_text = ""
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
+            # Discard the partial reply before either turn_complete or the next reply arrives.
+            self.agent_text = ""
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
@@ -521,15 +564,135 @@ class LiveAgent:
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
-    def _ref(self, found: Found) -> str:
+    def _ref(
+        self,
+        found: Found,
+        identity: _RefIdentity | None = None,
+        screen_version: tuple[int, int, int, str, str, str] | None = None,
+        query: str | None = None,
+    ) -> str:
         key = f"t{len(self.refs) + 1}"
         self.refs[key] = found
+        self.ref_states[key] = _RefState(
+            found,
+            identity,
+            self._screen_version() if screen_version is None else screen_version,
+            query,
+        )
         return key
 
+    def _screen_version(self) -> tuple[int, int, int, str, str, str]:
+        ring = self.s.ring
+        frame = ring.newest()
+        if frame is None:
+            return int(getattr(ring, "seq", 0)), 0, 0, "", "", ""
+        meta = frame.meta or {}
+        return (
+            int(getattr(ring, "seq", frame.seq)),
+            frame.width,
+            frame.height,
+            repr(meta.get("display")),
+            repr(meta.get("scale")),
+            repr(meta.get("region")),
+        )
+
+    def _ref_identity(self, found: Found) -> _RefIdentity | None:
+        """Keep the AX identity from the same candidate that was resolved."""
+        if not found.via.startswith("ax") or not found.element_name:
+            return None
+        return _RefIdentity(found.element_id or "", found.role, found.element_name)
+
+    async def _refresh_ref(self, key: str) -> tuple[Found | None, str | None]:
+        """Resolve a reference against the current screen, fail closed.
+
+        A find reference is tied to the frame in which it was found. Once the
+        screen changes, its cached coordinates cannot be trusted. AX targets
+        are retargeted by their stable element id; labels are only a fallback
+        and must identify exactly one element.
+        """
+        state = self.ref_states.get(key)
+        found = self.refs.get(key)
+        if state is None or found is None:
+            return None, f"unknown ref {key}"
+        current = self._screen_version()
+        if current == state.screen_version:
+            return found, None
+        identity = state.identity
+        if identity is None:
+            if not found.via.startswith("grounder:") or not state.query:
+                return None, f"stale ref {key}: screen changed; find the target again"
+            try:
+                fresh = await self.resolver.find(state.query)
+            except Exception:
+                fresh = None
+            if self._screen_version() != current:
+                return None, f"stale ref {key}: screen changed while verifying; find the target again"
+            if fresh is None or fresh.via.startswith("ax"):
+                return None, f"stale ref {key}: cannot verify the target on the current screen"
+            self.refs[key] = fresh
+            self.ref_states[key] = _RefState(fresh, None, current, state.query)
+            return fresh, None
+        ax_query = getattr(self.resolver, "ax_query", None)
+        if ax_query is None:
+            return None, f"stale ref {key}: cannot verify the target after the screen changed"
+        try:
+            candidates = await ax_query()
+        except Exception:
+            return None, f"stale ref {key}: cannot verify the target right now"
+        if self._screen_version() != current:
+            return None, f"stale ref {key}: screen changed while verifying; find the target again"
+        if candidates is None:
+            return None, f"stale ref {key}: cannot verify the target right now"
+        if not candidates:
+            return None, f"stale ref {key}: target is no longer on screen"
+        if identity.element_id:
+            by_id = [c for c in candidates if str(c.get("id") or "") == identity.element_id]
+            if len(by_id) == 1:
+                c = by_id[0]
+                if str(c.get("role") or "") != identity.role:
+                    return None, f"stale ref {key}: target is no longer on screen"
+            elif len(by_id) > 1:
+                return None, f"stale ref {key}: target is ambiguous; find it again"
+            else:
+                return None, f"stale ref {key}: target is no longer on screen"
+        elif identity.name:
+            by_name = [
+                c
+                for c in candidates
+                if _candidate_name(c) == identity.name and str(c.get("role") or "") == identity.role
+            ]
+            if len(by_name) != 1:
+                if len(by_name) > 1:
+                    return None, f"stale ref {key}: target is ambiguous; find it again"
+                return None, f"stale ref {key}: target is no longer on screen"
+            c = by_name[0]
+        else:
+            return None, f"stale ref {key}: target is no longer on screen"
+        center = _candidate_center(c)
+        if center is None:
+            return None, f"stale ref {key}: target has no valid coordinates"
+        fresh = Found(
+            center[0],
+            center[1],
+            found.label,
+            found.via,
+            found.ms,
+            found.score,
+            str(c.get("role") or ""),
+            identity.element_id or None,
+            _candidate_name(c) or None,
+        )
+        self.refs[key] = fresh
+        refreshed_identity = _RefIdentity(identity.element_id, fresh.role, fresh.element_name or "")
+        self.ref_states[key] = _RefState(fresh, refreshed_identity, current, state.query)
+        return fresh, None
+
     async def tool_find(self, target: str = "") -> dict:
+        version = self._screen_version()
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
+        identity = self._ref_identity(f)
         await self.s.emit(
             "ink.draw",
             shape="circle",
@@ -537,7 +700,13 @@ class LiveAgent:
             color="#4285ff",
             ttl_ms=900,
         )
-        return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
+        return {
+            "ok": True,
+            "found": True,
+            "ref": self._ref(f, identity, version, target),
+            "label": f.label,
+            "via": f.via,
+        }
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
@@ -554,14 +723,16 @@ class LiveAgent:
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
                 if desc:
+                    version = self._screen_version()
                     f = await self.resolver.find(desc)
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
-                    self._ref(f)
+                    self._ref(f, self._ref_identity(f), version, desc)
                 else:
-                    f = self.refs.get(m.group(3))
-                    if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                    key = m.group(3)
+                    f, err = await self._refresh_ref(key)
+                    if err:
+                        return None, err
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -593,16 +764,26 @@ class LiveAgent:
             return {"ok": False, "error": "no lines"}
         done: list[str] = []
         async with self.act_lock:
-            for line in lines[:12]:
-                resolved, err = await self._resolve_line(line.strip())
-                if err:
-                    return {"ok": False, "done": done, "error": err}
-                out = await self.s.live_act([resolved])
-                status = out[-1] if out else "no result"
-                done.append(status)
-                self.last_act_t = self.s.clock.now()
-                if act_failed(status):
-                    return {"ok": False, "done": done, "error": status}
+            # One turn for the whole batch: a typed request, an instant
+            # command or a delegated task cannot start between two lines
+            # (while the next target is looked up) and act in the middle.
+            with self.s.live_turn() as held:
+                if not held:
+                    return {
+                        "ok": False,
+                        "done": done,
+                        "error": "busy: another action is running (task stop to cancel it)",
+                    }
+                for line in lines[:12]:
+                    resolved, err = await self._resolve_line(line.strip())
+                    if err:
+                        return {"ok": False, "done": done, "error": err}
+                    out = await self.s.live_act([resolved])
+                    status = out[-1] if out else "no result"
+                    done.append(status)
+                    self.last_act_t = self.s.clock.now()
+                    if act_failed(status):
+                        return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -621,11 +802,16 @@ class LiveAgent:
             while m := _draw_ref(line):
                 by_id = m[0].startswith("t")
                 target = m[0] if by_id else draw.unquote(m[0])
-                f = self.refs.get(target) if by_id else await self.resolver.find(target)
-                if f is None:
-                    return {"ok": False, "error": f"could not find {target!r} on screen"}
-                if not by_id:
-                    self._ref(f)
+                if by_id:
+                    f, err = await self._refresh_ref(target)
+                    if err:
+                        return {"ok": False, "error": err}
+                else:
+                    version = self._screen_version()
+                    f = await self.resolver.find(target)
+                    if f is None:
+                        return {"ok": False, "error": f"could not find {target!r} on screen"}
+                    self._ref(f, self._ref_identity(f), version, target)
                 line = line[: m.start() - 1] + f"{f.x} {f.y}" + line[m.end() :]
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
@@ -681,7 +867,7 @@ class LiveAgent:
         if op == "stop":
             await s.stop()
             return {"ok": True}
-        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.list()][-8:]}
+        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job

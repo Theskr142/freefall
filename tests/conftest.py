@@ -20,14 +20,10 @@ TMP_PATH = "hard-codes /tmp, which Windows does not have"
 LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
-    # tests/test_bench_client.py
-    "tests/test_bench_client.py::test_client_up_closes_the_log_and_reaps_the_child_when_it_never_connects": "starts a shell script as the client; Windows cannot run it directly",
     # tests/test_chatgpt_provider.py
-    "tests/test_chatgpt_provider.py::test_a_cloned_repo_config_cannot_choose_the_codex_binary": "writes a Windows path into TOML unescaped",
     "tests/test_chatgpt_provider.py::test_a_codex_that_cannot_turn_off_the_shell_is_refused": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_a_hung_turn_times_out_and_is_interrupted": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_app_server_must_prove_no_mcp_server_is_on": POSIX_UID,
-    "tests/test_chatgpt_provider.py::test_chatgpt_needs_no_api_key_and_no_model": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_codex_gets_a_trimmed_environment_and_no_api_keys": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_codex_others_can_replace_is_refused": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_doctor_reports_presence_and_sign_in_without_tokens": POSIX_UID,
@@ -58,14 +54,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_elements.py::test_planner_gets_the_table_and_acts_by_id": TMP_PATH,
     "tests/test_elements.py::test_stale_element_result_replans_on_a_newer_frame": TMP_PATH,
     "tests/test_elements.py::test_tables_only_from_a_target_app_client": TMP_PATH,
-    # tests/test_firstrun.py
-    "tests/test_firstrun.py::test_cli_live_without_a_terminal_aborts_cleanly": "Windows refuses live input earlier, with its own message about the Esc hooks",
-    # tests/test_guide.py
-    "tests/test_guide.py::test_confirmations_off_cannot_let_guide_act": TMP_PATH,
-    "tests/test_guide.py::test_guide_needs_the_client_to_offer_it": TMP_PATH,
-    "tests/test_guide.py::test_guide_refuses_open_lines_from_act": TMP_PATH,
-    "tests/test_guide.py::test_instant_commands_are_refused_in_guide": TMP_PATH,
-    "tests/test_guide.py::test_where_do_i_search_points_at_the_search_field": TMP_PATH,
     # tests/test_instant.py
     "tests/test_instant.py::test_again_repeats_the_last_scroll_and_click_uses_the_pointer": LOOPBACK,
     "tests/test_instant.py::test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network": LOOPBACK,
@@ -104,6 +92,7 @@ GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_c
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 
+    from freefall.safety import gate
     from freefall.safety.gate import SafetyGate
 
     gate_test = request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS)
@@ -111,8 +100,33 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         brain_host.as_brain_host(monkeypatch, "macos")
     problems: list[str] = []
     original = SafetyGate.__init__
+    original_combo = SafetyGate._combo
+
+    def always_asks(keys: set[str], confirm: list[set[str]], send: list[set[str]]) -> str | None:
+        if any(c <= keys for c in confirm):
+            return "deletes"
+        return "sends" if any(c <= keys for c in send) else None
+
+    def combo(self, keys: set[str]):
+        # A gate without a platform takes the OS running the test. When a key
+        # combo is a delete or send shortcut on one OS and not on the other
+        # (Cmd+Return sends on a Mac; on Windows cmd is the Windows key), the
+        # test passes on one runner and fails on the other, so it must name
+        # the platform and the brain host. A test that pins the brain's OS
+        # (as_brain_host, or its own sys for the key module) runs the same
+        # everywhere.
+        if getattr(self, "_test_platformless", False) and not brain_host.pinned():
+            mac = always_asks(keys, gate.CONFIRM_COMBOS, gate.SEND_COMBOS)
+            pc = always_asks(keys, gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS, gate.WINDOWS_SEND_COMBOS)
+            if mac != pc:
+                problems.append(
+                    f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "
+                    "and not the other: pass platform= and call brain_host.as_brain_host(monkeypatch, platform)"
+                )
+        return original_combo(self, keys)
 
     def checked(self, *args, platform=None, **kw):
+        self._test_platformless = platform is None
         if platform is None:
             if gate_test:
                 problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
@@ -130,6 +144,7 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         original(self, *args, platform=platform, **kw)
 
     monkeypatch.setattr(SafetyGate, "__init__", checked)
+    monkeypatch.setattr(SafetyGate, "_combo", combo)
     yield
     if problems:
         pytest.fail("this test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))

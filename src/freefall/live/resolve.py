@@ -117,6 +117,8 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    element_id: str | None = None
+    element_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -271,6 +273,7 @@ class Resolver:
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+        name = next((str(c[k]) for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
         return Found(
             int(c["x"] + c["w"] / 2),
             int(c["y"] + c["h"] / 2),
@@ -279,6 +282,8 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            str(c.get("id") or "") or None,
+            name or None,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
