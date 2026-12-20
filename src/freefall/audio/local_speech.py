@@ -242,6 +242,17 @@ def installed(spec: str) -> bool:
     )
 
 
+def _verified_file(path: Path, size: int, sha: str) -> bool:
+    """A previous install may already have the right file, even after a cancellation."""
+    try:
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest() == sha
+    except OSError as exc:
+        raise LocalSpeechError(f"Cannot read the speech model: {exc.strerror or exc}") from exc
+
+
 def install(
     spec: str,
     progress: Callable[[float], None] = lambda _: None,
@@ -290,7 +301,14 @@ def install(
                     while chunk := f.read(CHUNK):
                         yield chunk
 
-            sources = [target, *(d / model.folder / remote for d in (other_copies() if copies is None else copies))]
+            # Do not copy a verified file onto itself. It may be open in a
+            # running recognizer and a second copy can need hundreds of MB.
+            if _verified_file(target, size, sha):
+                done += size
+                progress(done / total)
+                continue
+
+            sources = (d / model.folder / remote for d in (other_copies() if copies is None else copies))
             try:
                 ok = any(p.is_file() and p.stat().st_size == size and save(read(p)) for p in sources)
                 if not ok:

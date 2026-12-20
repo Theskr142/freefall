@@ -81,6 +81,35 @@ def test_a_wrong_or_failed_download_never_looks_installed(files):
     assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
 
 
+def test_reinstall_keeps_verified_model_files_in_place(files, monkeypatch):
+    folder = local_speech.install(SPEC, http=web(files))
+    steps, seen = [], []
+    original_open = Path.open
+
+    def no_temp_writes(path, mode="r", *args, **kwargs):
+        if path.parent == folder and "w" in mode:
+            pytest.fail(f"unnecessary write to {path.name}")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_temp_writes)
+    # On Windows an open reader can prevent replacing the encoder file.
+    with (folder / "a.onnx").open("rb") as reader:
+        assert local_speech.install(SPEC, steps.append, http=web({}, seen)) == folder
+        assert reader.read() == files["a.onnx"]
+    assert not seen and steps == sorted(steps) and steps[-1] == 1.0
+
+
+def test_reinstall_repairs_only_the_damaged_file(files):
+    folder = local_speech.install(SPEC, http=web(files))
+    (folder / "vocab.txt").write_bytes(b"x" * len(files["vocab.txt"]))
+    seen = []
+    with (folder / "a.onnx").open("rb"):
+        local_speech.install(SPEC, http=web(files, seen))
+    assert [u.rsplit("/", 1)[-1] for u in seen] == ["vocab.txt"]
+    assert (folder / "vocab.txt").read_bytes() == files["vocab.txt"]
+    assert not list(folder.glob("*.part"))
+
+
 def test_install_reuses_a_verified_copy(files, tmp_path):
     other = tmp_path / "other"
     (other / "tiny/onnx").mkdir(parents=True)
