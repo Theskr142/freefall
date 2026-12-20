@@ -69,6 +69,24 @@ def test_removing_the_last_app_deletes_the_file(store):
     assert not store.path.exists()
 
 
+@pytest.mark.parametrize("keep_other", [True, False])
+def test_remove_forgets_all_names_for_one_app_in_an_edited_file(store, keep_other):
+    store.path.parent.mkdir(parents=True)
+    apps = {"Notepad": ["first"], "NOTEPAD.EXE": ["older"], "notepad.app": ["another"]}
+    if keep_other:
+        apps["Notepad++"] = ["keep"]
+    store.path.write_text(json.dumps({"version": 1, "apps": apps}), encoding="utf-8")
+
+    assert store.remove(" notepad.exe ") == "Notepad"
+    reopened = AppNotes(store.path)
+    assert reopened.for_app("Notepad") is None
+    assert reopened.remove("NOTEPAD.EXE") is None
+    if keep_other:
+        assert reopened.all() == {"Notepad++": ["keep"]}
+    else:
+        assert not store.path.exists()
+
+
 def test_caps_on_apps_lines_and_length(store):
     for i in range(MAX_APPS):
         store.add(f"App {i}", "note")

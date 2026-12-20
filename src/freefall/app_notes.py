@@ -248,16 +248,19 @@ class AppNotes:
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
         it had none."""
-        if not app_key(app):
+        key = app_key(app)
+        if not key:
             return None
         with self._locked():
             notes = self._read()
-            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-            if stored is None:
+            # A hand-edited file can have several spellings of the same app.
+            matches = [name for name in notes if app_key(name) == key]
+            if not matches:
                 return None
-            del notes[stored]
+            for name in matches:
+                del notes[name]
             self._write(notes)
-        return stored
+        return matches[0]
 
     def clear(self) -> None:
         """Delete the notes file (all apps)."""
