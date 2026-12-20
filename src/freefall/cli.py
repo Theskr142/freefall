@@ -1057,49 +1057,52 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
-    gate = SafetyGate(
-        decider,
-        threshold=cfg.risk_threshold,
-        timeout_s=cfg.risk_timeout_s,
-        mode=cfg.risk_check,
-        confirm=terminal_confirm,
-        live=live,
-        confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
-        fast_path=cfg.risk_fast_path,
-    )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
-    brain = Brain(
-        provider=provider,
-        decider=decider,
-        ring=ring,
-        executor=executor,
-        gate=gate,
-        clock=clock,
-        telemetry=tele,
-        tasks=tasks,
-        killswitch=killswitch,
-        printer=out,
-        cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
-        # Keyboard lines after a terminal confirmation go back to the target
-        # app first (issue #236). Live only: dry-run never asks.
-        front_app=make_front_app() if live else None,
-        config=BrainConfig(
-            max_turns=cfg.turns_for("drive" if live else "dry-run"),
-            max_seconds=cfg.max_seconds,
-            max_tokens=cfg.max_tokens,
-            frames_per_turn=cfg.frames_per_turn,
-            app_response_timeout_s=cfg.app_response_timeout_s,
-            coordinate_space=cfg.coordinate_space,
-            language=cfg.stt_language,
-            dry_run=not live,
-            show_events=not args.quiet,
-        ),
-    )
+    def new_brain() -> Brain:
+        # Completed steps, held modifiers and verification belong to one request.
+        gate = SafetyGate(
+            decider,
+            threshold=cfg.risk_threshold,
+            timeout_s=cfg.risk_timeout_s,
+            mode=cfg.risk_check,
+            confirm=terminal_confirm,
+            live=live,
+            confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+            fast_path=cfg.risk_fast_path,
+        )
+        return Brain(
+            provider=provider,
+            decider=decider,
+            ring=ring,
+            executor=executor,
+            gate=gate,
+            clock=clock,
+            telemetry=tele,
+            tasks=tasks,
+            killswitch=killswitch,
+            printer=out,
+            cursor=cursor_position,
+            ax_chain=None if sys.platform == "win32" else element_chain,
+            # Keyboard lines after a terminal confirmation go back to the target
+            # app first (issue #236). Live only: dry-run never asks.
+            front_app=make_front_app() if live else None,
+            config=BrainConfig(
+                max_turns=cfg.turns_for("drive" if live else "dry-run"),
+                max_seconds=cfg.max_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                language=cfg.stt_language,
+                dry_run=not live,
+                show_events=not args.quiet,
+            ),
+        )
 
+    brain = new_brain()
     monitor = None
     # Esc, a failed monitor and the planner itself can all trip the switch.
     loop = asyncio.get_running_loop()
@@ -1138,6 +1141,40 @@ async def _run_async(args, cfg: Config) -> int:
                 + ("; your input pauses the agent" if live else "")
             )
 
+    async def run_request(text: str) -> bool:
+        brain = new_brain()
+        if monitor:
+            brain.user_idle = monitor.idle_for
+            if live:
+                # Both the interrupt callback and the typing takeover count
+                # must follow this request, not the previous brain.
+                monitor.on_user_input = watch_user_input(brain, executor, loop)
+                if monitor.idle_for() < 1.5:
+                    brain.interrupt("user input")
+        task = tasks.add(text, activate=True)
+        brain.note_task_id = task.id
+        tele.event("task_start", task_id=task.id)
+        out(f"task #{task.id}: {text}")
+        # Signal stop before cancelling a stalled stream. A provider that
+        # finishes during cancellation must not advance the queue.
+        deadline = asyncio.get_running_loop().call_later(cfg.max_seconds, killswitch.trigger, "voice task timed out")
+        try:
+            result = await brain.run(text)
+        finally:
+            deadline.cancel()
+        if killswitch.stopped:
+            return False
+        out(f"result #{task.id}: {result.status} {result.summary or result.error or ''}".rstrip())
+        if any(t.extra.get("verdict") == "deny" or t.extra.get("error") for t in result.timings):
+            out("voice queue stopped after a denied or failed action")
+            return False
+        if result.status != "done" and (live or result.status != "unverified"):
+            return False
+        # The planner may already have completed this task explicitly.
+        if (record := tasks.get(task.id)) and record.status != "done":
+            tasks.done(task.id)
+        return True
+
     task_text = args.text
     from .act.console_exit import ConsoleExitRelease
 
@@ -1152,6 +1189,13 @@ async def _run_async(args, cfg: Config) -> int:
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
+
+            if getattr(args, "continuous", False):
+                from .audio.session import run_continuous
+
+                return await run_continuous(
+                    args, cfg, decider, killswitch, run_request, out, release_input=executor.release_all
+                )
 
             try:
                 task_text = await _voice_start(args, cfg, decider, brain, out)
@@ -1386,6 +1430,21 @@ def cmd_run(args) -> int:
     if args.voice_file is not None and not args.voice_file.strip():
         print("error: --voice-file requires a nonblank WAV path", file=sys.stderr)
         return 2
+    if getattr(args, "continuous", False):
+        from .audio.session import continuous_source_error
+
+        if args.text is not None or args.voice == (args.voice_file is not None):
+            print("--continuous needs exactly one of --voice or --voice-file and no --text", file=sys.stderr)
+            return 2
+        if error := continuous_source_error(args, cfg):
+            print(error, file=sys.stderr)
+            return 2
+        if args.live and (args.no_tap or args.no_confirm or not cfg.confirmations or cfg.risk_check == "off"):
+            print("--continuous --live requires the input monitor, risk checks and confirmations", file=sys.stderr)
+            return 2
+        if args.live and any(split_spec(spec)[0] == "fake" for spec in (cfg.stt, cfg.decider)):
+            print("--continuous --live cannot use scripted speech or decisions", file=sys.stderr)
+            return 2
     if args.voice or args.voice_file:
         from .audio import local_speech
 
@@ -1638,6 +1697,11 @@ def build_parser() -> argparse.ArgumentParser:
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    r.add_argument(
+        "--continuous",
+        action="store_true",
+        help="run voice requests in order while listening (--voice-file is dry-run only in this mode)",
+    )
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")

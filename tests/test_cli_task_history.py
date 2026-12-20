@@ -1,6 +1,8 @@
-"""One-shot CLI requests share a database, not a task's notes."""
+"""A CLI request keeps its own notes even when another job shares the database."""
 
 from contextlib import closing
+
+import pytest
 
 from freefall import cli
 from freefall.providers.fake import FakeProvider
@@ -8,7 +10,7 @@ from freefall.tasks import TaskStore
 from test_voice_local import _fake_capture
 
 
-def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
+def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3, continuous=False):
     _fake_capture(monkeypatch)
     planner = script if isinstance(script, FakeProvider) else FakeProvider(script=script)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
@@ -20,7 +22,15 @@ def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
         max_turns=max_turns,
     )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    assert cli.main(["run", "--text", title, "--no-tap"]) == 0
+    source = ["--text", title]
+    if continuous:
+        # Feed one recognized request into the real voice queue callback.
+        async def recognized(args, config, decider, switch, run, out, **kwargs):
+            return 0 if await run(title) else 1
+
+        monkeypatch.setattr("freefall.audio.session.run_continuous", recognized)
+        source = ["--continuous", "--voice-file", "synthetic.wav"]
+    assert cli.main(["run", *source, "--no-tap"]) == 0
     return [call["messages"][-1].content for call in planner.calls]
 
 
@@ -35,7 +45,8 @@ def test_new_request_never_uses_the_previous_task_for_notes(monkeypatch, tmp_pat
         assert store.notes(2) == ["green sample"]
 
 
-def test_another_cli_process_cannot_redirect_a_pending_note(monkeypatch, tmp_path):
+@pytest.mark.parametrize("continuous", [False, True], ids=["text", "voice-queue"])
+def test_another_cli_process_cannot_redirect_a_pending_note(monkeypatch, tmp_path, continuous):
     class Overlap(FakeProvider):
         async def stream(self, *args, **kwargs):
             if not self.calls:
@@ -47,7 +58,7 @@ def test_another_cli_process_cannot_redirect_a_pending_note(monkeypatch, tmp_pat
                 yield chunk
 
     planner = Overlap(script=['note "my note"\n', 'done "ok"\n'])
-    prompts = run_request(monkeypatch, tmp_path, "my job", planner)
+    prompts = run_request(monkeypatch, tmp_path, "my job", planner, continuous=continuous)
     assert "my note" in prompts[1] and "parallel note" not in prompts[1]
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert store.notes(1) == ["my note"] and store.notes(2) == ["parallel note"]
