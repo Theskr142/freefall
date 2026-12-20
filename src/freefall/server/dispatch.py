@@ -16,7 +16,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
 
 
@@ -191,6 +191,7 @@ class WireGate(SafetyGate):
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
         s = self.s
+        s.open_check = None  # this event ends the client's pending check
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
@@ -486,6 +487,7 @@ class SessionBrain(Brain):
         s = self.executor.s
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
+            timing.extra["skipped"] = "interrupted"  # no mutation for the early completion judge
             if assessment:
                 assessment.cancel()
             return
@@ -504,6 +506,7 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
+        s.open_check = cmd_id  # until the gate closes it (finalize emits safety.finished)
         if preview:
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
@@ -511,19 +514,26 @@ class SessionBrain(Brain):
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
-            if preview and s.sent_cmd_id != cmd_id:
-                # It showed where it would act but never went out (blocked,
-                # declined, stale target, repeat guard, stopped): the client
-                # takes the overlay back instead of leaving it on that target.
+            if preview and s.sent_cmd_id != cmd_id and (not s.local or not timing.extra.get("skipped")):
+                # Withdraw an unsent preview on the remote client even when
+                # the gate already closed its check before the interruption.
                 with suppress(Exception):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
+        if timing.extra.get("skipped"):
+            # A stop or takeover landed while the line was still ours: nothing
+            # was posted, so it leaves no clock report and no timing record.
+            # Close the client's pending check only if the gate never closed
+            # it (a completed check may still have no action to report).
+            if self.timings and self.timings[-1] is timing:
+                self.timings.pop()  # a skipped line has no timing
+            if s.open_check == cmd_id:
+                s.open_check = None
+                await self.gate.finalize(cmd, Verdict("deny", "interrupted"))
+            return
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
-        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
-            # The repeat guard skipped it, or a stop landed while it was gated
-            # and it was never sent: the stop or interrupt already in force
-            # decides what happens next.
-            return
+        if timing.extra.get("repeat_skipped"):
+            return  # The repeat guard skips this line. A different action may follow.
         error = timing.extra.get("error")
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
@@ -635,8 +645,10 @@ class SessionBrain(Brain):
                 for i, cmd in enumerate(commands, 1):
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                    if self.interrupted.is_set() or self.killswitch.stopped:
+                        break  # a skipped line leaves no timing to read
                     last = self.timings[-1].extra
-                    if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
+                    if last["verdict"] == "deny" and not last.get("soft"):
                         break
             finally:
                 # MCP act, Live act and Insert end here, and the caller then goes
