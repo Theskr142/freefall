@@ -120,7 +120,8 @@ def test_doctor_reports_invalid_specs_even_when_servers_are_up(monkeypatch, caps
 
 @pytest.mark.parametrize("spec", ["fake:", "chatgpt:", "codex:", "ollama:qwen:7b"])
 def test_doctor_keeps_allowed_default_models_and_model_tags(monkeypatch, capsys, tmp_path, spec):
-    out = _doctor(monkeypatch, capsys, tmp_path, spec, lambda request: httpx.Response(200, json=MODELS))
+    models = {"object": "list", "data": [{"id": "qwen:7b"}]}
+    out = _doctor(monkeypatch, capsys, tmp_path, spec, lambda request: httpx.Response(200, json=models))
     assert "All good" in out
 
 
