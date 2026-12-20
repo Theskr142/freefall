@@ -56,20 +56,32 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+fn parse_command(args: &[String]) -> Result<Option<Args>, String> {
+    runner::parse_with_local(args, "--list-apps")
+}
+
+#[test]
+fn local_flag_is_only_special_in_option_position() {
+    let parse = |args: &[&str]| parse_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(parse(&["--list-apps"]), Ok(None));
+    let request = parse(&["--text", "--list-apps"]).unwrap().unwrap();
+    assert_eq!(request.text.as_deref(), Some("--list-apps"));
+    let private = parse(&["--private", "--list-apps", "--fake"]).unwrap().unwrap();
+    assert_eq!(private.private.as_deref(), Some("--list-apps"));
+    assert_eq!(parse(&["--text", "--list-apps", "--help"]).unwrap_err(), runner::USAGE);
+    for args in [["--fake", "--list-apps"], ["--list-apps", "--fake"]] {
+        assert_eq!(parse(&args).unwrap_err(), "use --list-apps on its own");
+    }
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A local query only. Never start the brain, capture, or install hooks.
-    if args.iter().any(|arg| arg == "--list-apps") {
-        if args.len() != 1 {
-            eprintln!("use --list-apps on its own");
-            return 2;
-        }
-        return runner::exit_code(list_apps());
-    }
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let a = match parse_command(&args) {
+        Ok(None) => return runner::exit_code(list_apps()),
+        Ok(Some(a)) => a,
         Err(e) => {
             eprintln!("{e}");
             if e.ends_with(runner::USAGE) {
