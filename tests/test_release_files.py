@@ -45,6 +45,18 @@ def test_one_installer_is_enough(tmp_path):
     assert release_files.problems(make(tmp_path / "dist", ["Freefall-macOS.dmg"])) == []
 
 
+@pytest.mark.parametrize("installer", ["Freefall-windows-x64.msi", "Freefall-linux-x86_64.AppImage"])
+def test_a_partial_release_cannot_ship_a_cask_without_its_dmg(tmp_path, installer):
+    assert release_files.problems(make(tmp_path / "plain", [installer])) == []
+    dist = make(tmp_path / "dist", [installer, "freefall.rb"])
+    assert release_files.problems(dist) == ["freefall.rb requires Freefall-macOS.dmg"]
+    assert release_files.main(["x", str(dist)]) == 1
+
+
+def test_the_cask_can_ship_with_just_its_dmg(tmp_path):
+    assert release_files.problems(make(tmp_path / "dist", ["Freefall-macOS.dmg", "freefall.rb"])) == []
+
+
 @pytest.mark.parametrize(
     "extra", ["freefall-logo-light.png", "freefall-hook-talk-small.gif", "build.log", "Freefall.dmg"]
 )
