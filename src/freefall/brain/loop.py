@@ -1352,6 +1352,20 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
+        # Check at dispatch time. An earlier line in this batch may have
+        # just added this task. A missing ID would leave the old task active.
+        if cmd.verb == "task" and "id" in cmd.args and self.tasks.get(cmd.args["id"]) is None:
+            if assessment is not None:
+                assessment.cancel()
+            error = f"unknown task #{cmd.args['id']}"
+            await self.gate.finalize(cmd, Verdict("deny", error))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", error=error)
+            self.confirmed.append(f"{cmd.as_written} (error: {error})")
+            self._finish_timing(timing)
+            if self.stops_on_refused_line:
+                self.killswitch.trigger(error)
+            return
         if cmd.verb in MUTATING and self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
