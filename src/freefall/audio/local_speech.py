@@ -19,6 +19,7 @@ import hashlib
 import importlib.metadata
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -237,9 +238,15 @@ def downloaded(exclude: str = "") -> str | None:
 def installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
     folder = model_dir(spec)
-    return all(
-        (folder / n).is_file() and (folder / n).stat().st_size == size for n, (_, size, _) in MODELS[spec].files.items()
-    )
+    for name, (_, size, _) in MODELS[spec].files.items():
+        # A concurrent removal can race separate checks for type and size.
+        try:
+            info = (folder / name).stat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            return False
+    return True
 
 
 def _verified_file(path: Path, size: int, sha: str) -> bool:
