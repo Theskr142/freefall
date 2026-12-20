@@ -13,7 +13,7 @@ Freefall is a voice and screen agent: you say what you want, and it works your c
 - **Contributions from others.** Windows fixes and ideas from other people's pull requests are included only after they have been read in full, reviewed independently and tested on a clean machine. The authors keep their names in the history and are credited in each build's notes.
 - **Nothing hidden.** The notes for each build list every pull request it contains, with its author and the exact commit.
 
-The Windows code lives on the [`windows-rc`](https://github.com/Theskr142/freefall/tree/windows-rc) branch. This `main` branch holds the fork's own test tooling.
+The `main` branch combines the Windows build with our open pull requests to the main project as they pass this fork’s tests. We build installers from [`windows-rc`](https://github.com/Theskr142/freefall/tree/windows-rc).
 
 ## Download
 
