@@ -57,7 +57,12 @@ use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::ChannelMonitor;
 
-pub const CLIENT_NAME: &str = "freefall-linux/0.1";
+pub const CLIENT_NAME: &str = concat!(
+    "freefall-linux/",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -78,6 +83,9 @@ pub struct Real {
     pub backends: Backends,
     pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
+    /// Why no monitor started; folded into the "needs a way to stop" refusal
+    /// so a portal error (for example "An app id is required") is visible.
+    pub monitor_error: Option<String>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -92,16 +100,26 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
     }
 }
 
+/// The refusal with why the stop monitor did not start (public #906): the
+/// portal's own words, such as "An app id is required", instead of only
+/// "none is available".
+pub fn with_cause(why: String, cause: Option<String>) -> String {
+    match cause {
+        Some(c) => format!("{why}: {c}"),
+        None => why,
+    }
+}
+
 /// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args) -> Result<Vec<String>, String> {
+pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
-    let monitor = require_monitor(a.mode, real.monitor)?;
+    let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
     };
-    runner::run_with(CLIENT_NAME, a, real.backends, hooks)
+    runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -121,25 +139,15 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run(CLIENT_NAME, &a, backends)
+        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
         eprintln!("{}", disclosure(&a));
-        run_real(&a)
+        run_real(&a, print)
     };
-    match result {
-        Ok(lines) => {
-            for l in lines {
-                println!("{l}");
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
+    runner::exit_code(result)
 }
 
 /// The Linux backends for this session.
@@ -212,7 +220,10 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                let monitor = x11::start_monitor(tx).ok().map(|_| monitor);
+                let (monitor, monitor_error) = match x11::start_monitor(tx) {
+                    Ok(()) => (Some(monitor), None),
+                    Err(err) => (None, Some(err)),
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -222,6 +233,7 @@ mod linux {
                     },
                     target,
                     monitor,
+                    monitor_error,
                 })
             }
             DisplayServer::Wayland => {
@@ -239,7 +251,10 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 // No bound stop shortcut means no monitor: acting modes are refused.
-                let monitor = portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor);
+                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
+                    Ok(()) => (Some(monitor), None),
+                    Err(err) => (None, Some(err)),
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -249,6 +264,7 @@ mod linux {
                     },
                     target,
                     monitor,
+                    monitor_error,
                 })
             }
         }
@@ -290,6 +306,12 @@ mod tests {
     use freefall_client_core::protocol::platform_of;
 
     #[test]
+    fn client_name_reports_the_package_release() {
+        let release = CLIENT_NAME.strip_prefix("freefall-linux/").unwrap();
+        assert!(release.split('.').eq(env!("CARGO_PKG_VERSION").split('.').take(2)));
+    }
+
+    #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
@@ -304,6 +326,14 @@ mod tests {
                 .contains("stop the agent")
         );
         assert!(require_monitor(Mode::Background, Some(ChannelMonitor::new().0)).is_ok());
+        // public #906: the portal's reason reaches the refusal.
+        let why = require_monitor(Mode::Background, None).unwrap_err();
+        let full = with_cause(why.clone(), Some("An app id is required".into()));
+        assert!(
+            full.starts_with(&why) && full.ends_with(": An app id is required"),
+            "{full}"
+        );
+        assert_eq!(with_cause(why.clone(), None), why);
         let (m, tx) = ChannelMonitor::new();
         let mut poll = user_monitor(m);
         tx.send(monitor::Signal::Stop).unwrap();

@@ -14,6 +14,11 @@ Adapter conventions (all providers, including the OpenAI ones):
   falls back to first-token time if it is missing.
 - Use httpx directly. No vendor SDKs.
 - Never log or raise with the API key in the message.
+- An adapter that can see the same text twice (a retried turn, a reconnect
+  that resends, a tool call delivered again) yields `Delta`s: text with its
+  position in the reply and the attempt it belongs to. The brain then runs
+  each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
+  they come.
 """
 
 from __future__ import annotations
@@ -31,7 +36,24 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "Delta",
 ]
+
+
+class Delta(str):
+    """A text delta that says where it belongs: `offset` is its position in
+    the reply's text for this `attempt`. A provider that starts the reply over
+    (a retried turn, a reconnect that resends) counts `attempt` up and starts
+    again at offset 0. The text is the str itself."""
+
+    offset: int
+    attempt: int
+
+    def __new__(cls, text: str, offset: int, attempt: int = 0) -> Delta:
+        d = super().__new__(cls, text)
+        d.offset = offset
+        d.attempt = attempt
+        return d
 
 
 class ProviderError(RuntimeError):
@@ -43,6 +65,20 @@ class ProviderError(RuntimeError):
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+
+
+def unreadable_reply(exc: BaseException) -> bool:
+    """The model server ended the stream because it could not parse the
+    model's own reply (public #1060): Ollama runs its Qwen tool-call parser
+    over every reply, even with no tools sent, and a line that looks like
+    `<tool_call>` XML ends the stream with an error event such as "XML syntax
+    error on line 3: unexpected EOF" ("qwen tool call parsing failed" in its
+    log). The request itself was fine, so planning the turn once more can
+    work. Any other provider error is not this."""
+    if not isinstance(exc, ProviderError):
+        return False
+    text = str(exc).lower()
+    return "xml syntax error" in text or "tool call parsing failed" in text
 
 
 @dataclass

@@ -7,7 +7,10 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import functools
+import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -20,7 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from .dispatch import DryRunOnly
+from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
 
@@ -41,18 +44,77 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
+# The app that starts this brain puts a fresh random token here (public
+# #958). Read once and removed from the environment, so programs the brain
+# starts never inherit it; never logged, never written anywhere.
+OWNER_TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
+
+# The token itself never crosses the socket. The app sends a fresh nonce and
+# HMAC(token, APP_ROLE + nonce); the brain answers HMAC(token, BRAIN_ROLE +
+# nonce) in session.created. Each side proves it holds the token, and the
+# two labels keep one side's proof from being replayed as the other's.
+OWNER_APP_ROLE = b"freefall owner app\n"
+OWNER_BRAIN_ROLE = b"freefall owner brain\n"
+
+
+def take_owner_token() -> str | None:
+    token = os.environ.pop(OWNER_TOKEN_ENV, None)
+    return token if token and len(token) >= 32 else None
+
+
+def owner_proof(token: str, role: bytes, nonce: str) -> str:
+    return hmac.new(token.encode(), role + nonce.encode(), hashlib.sha256).hexdigest()
+
+
+def _valid_nonce(nonce) -> bool:
+    return isinstance(nonce, str) and 32 <= len(nonce) <= 128 and nonce.isascii() and nonce.isalnum()
+
+
 class Hub:
-    def __init__(self, cfg):
+    def __init__(self, cfg, owner_token=None):
         self.cfg = cfg
         self.sessions = set()
+        # A session that proves this token in session.create is the app that
+        # started the brain: it may set the user's settings (Drive,
+        # confirmations, the Live provider). A brain started with a token
+        # serves that app only; a brain started by hand (no token) serves any
+        # local client, and those can only make settings stricter.
+        self._owner_token = owner_token
+        # Task ids for every session of this brain: a reconnect starts a new
+        # session but never reuses an id, so an MCP client polling an id from
+        # before it gets "unknown task", not a newer task (public #1039).
+        self.task_ids = functools.partial(next, itertools.count(1))
+        self._nonces = set()  # owner nonces already used: a proof is good once
+
+    @property
+    def owner_only(self) -> bool:
+        return self._owner_token is not None
+
+    def owner_proof(self, data) -> str | None:
+        """The brain's answer when `data` proves the owner token, else None.
+        Pops the owner fields so nothing after this sees them."""
+        nonce = data.pop("owner_nonce", None)
+        presented = data.pop("owner_proof", None)
+        data.pop("owner_token", None)  # the old form: the raw token is no longer accepted
+        token = self._owner_token
+        if token is None or not _valid_nonce(nonce) or not isinstance(presented, str) or nonce in self._nonces:
+            return None
+        if not hmac.compare_digest(presented.encode(), owner_proof(token, OWNER_APP_ROLE, nonce).encode()):
+            return None
+        self._nonces.add(nonce)
+        return owner_proof(token, OWNER_BRAIN_ROLE, nonce)
+
+    def is_owner(self, data) -> bool:
+        return self.owner_proof(data) is not None
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = Session(self.cfg, ws)
+        s = Session(self.cfg, ws, task_ids=self.task_ids)
         try:
-            raw = await asyncio.wait_for(ws.recv(), 10)
+            async with asyncio.timeout(10):
+                raw = await ws.recv()
             if not isinstance(raw, str):
                 raise ValueError
             first = json.loads(raw)
@@ -60,6 +122,14 @@ class Hub:
                 raise ValueError
             if first["type"] != "session.create":
                 raise ValueError
+            proof = self.owner_proof(first["data"])  # pops the owner fields before anything sees the data
+            if proof is None and self.owner_only:
+                # The app's brain: another local process or user gets no
+                # session, so no planning on the user's keys and no notes.
+                await ws.close(1008, "this brain serves only the app that started it")
+                return
+            s.owner = proof is not None
+            s.owner_proof = proof
             await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:
@@ -67,6 +137,8 @@ class Hub:
                     await s.receive(msg)
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
+                except MissingKey as exc:
+                    await s.emit("error", code="missing_key", message=str(exc))
                 except (
                     ValueError,
                     TypeError,
@@ -93,7 +165,9 @@ class Hub:
 
     async def control(self, reader, writer, *, token=None):
         try:
-            req = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            async with asyncio.timeout(5):
+                line = await reader.readline()
+            req = json.loads(line)
             if token is not None:  # Windows loopback port: anyone local can connect
                 presented = req.pop("token", None) if isinstance(req, dict) else None
                 if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
@@ -176,7 +250,7 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
-    hub = Hub(cfg)
+    hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":
