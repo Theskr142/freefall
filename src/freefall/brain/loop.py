@@ -487,6 +487,7 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
+        self._deadline: float | None = None
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -996,15 +997,20 @@ class Brain:
         finally:
             self._releasing = False
 
-    async def _let_go_bounded(self, why: str) -> None:
+    async def _let_go_bounded(self, why: str) -> asyncio.CancelledError | None:
         """`_let_go_before_exit` within LET_GO_TIMEOUT_S, for a run or a
         batch that is ending on an error, a cancel or a closed connection.
         When the move back stalls (a slow client), the release still goes
         out after it: the client runs lines in order, so it lets go where the
-        move left the pointer, not over the control the drag ended on."""
+        move left the pointer, not over the control the drag ended on.
+        Return a caller cancellation so the planner can propagate it after
+        releasing the rest of the held input."""
+        cancelled = None
         try:
             async with asyncio.timeout(LET_GO_TIMEOUT_S):
                 await self._let_go_before_exit(why)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
         except BaseException:
             pass  # best effort; held input is released after this either way
         if self._moving_back:
@@ -1012,8 +1018,11 @@ class Brain:
             try:
                 async with asyncio.timeout(1):
                     await self._release_after_stalled_move()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
             except BaseException:
                 pass
+        return cancelled
 
     async def _release_after_stalled_move(self) -> None:
         """Send `release mouse` without waiting for it to run. Commands run
@@ -1083,10 +1092,14 @@ class Brain:
             source=cmd.as_written,
         )
 
+    def _out_of_time(self) -> bool:
+        return self._deadline is not None and self.clock.now() >= self._deadline
+
     def _stopping(self) -> bool:
-        """The kill switch or an interrupt is set, outside the move back and
-        release that let go of a held mouse button (those run after a stop)."""
-        return (self.killswitch.stopped or self.interrupted.is_set()) and not self._releasing
+        """Also checked by the wire sink after its final label update. A
+        callback may finish past the deadline before asyncio can cancel it.
+        The move back and release still run after a stop."""
+        return not self._releasing and (self.killswitch.stopped or self.interrupted.is_set() or self._out_of_time())
 
     def _skip_stopped(self, cmd: Command, timing: ActionTiming, held: set[str] | None = None) -> None:
         """The run stopped while this line waited for the gate (the decider,
@@ -1446,6 +1459,9 @@ class Brain:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return
         if verdict.fast and res.error and res.error.startswith(AX_FOCUS_FAILED):
+            if self._out_of_time():
+                self._skip_stopped(cmd, timing, held)
+                return
             # The fast path assumed AX focus. The field refused it, and the
             # client did not fall back to a click or keys at the element's
             # centre (`ax_only`). Check the line the normal way (the decider,
@@ -1818,8 +1834,11 @@ class Brain:
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
+        reader: asyncio.Task[None]
+        stopped = False
 
         async def dispatcher() -> None:
+            nonlocal stopped
             while True:
                 item = await queue.get()
                 if item is None:
@@ -1827,7 +1846,17 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                # The reader can fail or be cancelled before the parent wakes.
+                # Only normal EOF should let queued commands finish.
+                if reader.done() and (reader.cancelled() or reader.exception() is not None):
+                    return
                 await self._dispatch(cmd, timing, frame, assessment, plan)
+                if (self._refused_turn or self.killswitch.stopped) and not stopped and not reader.done():
+                    # The rest of this turn cannot run. A silent provider must
+                    # not spend the remaining budget on an abandoned plan.
+                    stopped = True
+                    reader.cancel()
+                    await self._release_input("command refused")
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
@@ -1838,14 +1867,11 @@ class Brain:
                     self._watchers.append(w)
 
         assessments = []
-        disp_task = asyncio.create_task(dispatcher())
+        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         replan_task = None
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
-        line_start: float | None = None
-        stopped = False
         text_parts: list[str] = []
 
         done_queued = False
@@ -1900,10 +1926,13 @@ class Brain:
                     done_queued = True
 
         guard = StreamGuard()
-        try:
+
+        async def read_stream() -> None:
+            nonlocal stopped, cut
+            line_start: float | None = None
             async for raw_chunk in stream:
                 now = self.clock.now()
-                if self.killswitch.stopped or self.interrupted.is_set():
+                if stopped or self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
                     break
                 # Each part of the reply once, in order: a repeated or
@@ -1930,6 +1959,8 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
+                if stopped:
+                    return
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
@@ -1953,8 +1984,37 @@ class Brain:
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+
+        # Cancelling an async generator can wait for its network cleanup.
+        # Let this task cancel both workers and release input before draining.
+        reader = asyncio.create_task(read_stream())
+        disp_task = asyncio.create_task(dispatcher())
+        takeover = asyncio.create_task(self.interrupted.wait())
+        try:
+            # The kill switch is a thread flag. It can fire without a
+            # takeover or a new token, including while a key is held.
+            while not self.killswitch.stopped:
+                ready, _ = await asyncio.wait(
+                    (reader, disp_task, takeover), timeout=0.1, return_when=asyncio.FIRST_COMPLETED
+                )
+                if ready:
+                    break
+            if disp_task.done():
+                disp_task.result()  # dispatch failed before the end marker
+            # A user can take over between tokens, including while Shift is
+            # held. Let the dispatcher finish any open confirmation first.
+            interrupted = not reader.done()
+            if interrupted:
+                if not stopped:
+                    stopped = True
+                    reader.cancel()
+            elif not (stopped and reader.cancelled()):
+                reader.result()
             queue.put_nowait(None)
-            await disp_task
+            await asyncio.shield(disp_task)
+            if interrupted:
+                await self._release_input("interrupted")
+                await asyncio.gather(reader, return_exceptions=True)
         except (asyncio.CancelledError, Exception) as exc:
             if isinstance(exc, Exception):
                 # The dispatcher re-raises its own failures here too; only the
@@ -1964,13 +2024,17 @@ class Brain:
                 detail = error_text(exc, limit=500)
                 self.print(f"provider error: {detail[:300]}")
                 self._log("provider_error", error=detail)
-            children = [disp_task, *assessments, *watchers]
+            stopped = True
+            children = [reader, disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
-            await asyncio.gather(*children, return_exceptions=True)
-            stopped = True  # close the model stream below
+            try:
+                await self._release_input("turn cancelled or failed")
+            finally:
+                await asyncio.gather(*children, return_exceptions=True)
             raise
         finally:
+            takeover.cancel()
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)
@@ -2352,31 +2416,76 @@ class Brain:
         return p
 
     # -------------------------------------------------------------------- run
+    async def _release_input(self, why: str) -> None:
+        """Return a held mouse to its start before releasing any remaining input."""
+        cancelled = None
+        if self._held_at is not None or self._moving_back:
+            cancelled = await self._let_go_bounded(why)
+        released = self.executor.release_all()
+        if released:
+            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        if cancelled is not None:
+            raise cancelled
+
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
         including a cancel (user stop, session closed) or an unexpected error.
-        A run that acts holds the acting lock (safety/acting.py) throughout."""
+        A run that acts holds the acting lock (safety/acting.py) throughout:
+        through the deadline, the input release and the watcher drain."""
         with self.acting():
+            result = RunResult("max_turns")
+            # The CLI has no enclosing session deadline. A single turn can stall
+            # during streaming, dispatch or verification, before the next check.
+            deadline = asyncio.timeout(self.cfg.max_seconds)
+            self._deadline = self.clock.now() + self.cfg.max_seconds
             try:
-                return await self._run(task)
-            except BaseException:
+                async with deadline:
+                    result = await self._run(task, result)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+            finally:
+                expired = deadline.expired() or self._out_of_time()
+                self._deadline = None
                 for w in self._watchers:
                     w.cancel()
-                self._watchers = []
-                await self._let_go_bounded("run ended with an error or a cancel")
-                released = self.executor.release_all()
-                if released:
-                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                raise
+                try:
+                    await self._release_input("timeout" if expired else f"run ended: {result.status}")
+                finally:
+                    await asyncio.gather(*self._watchers, return_exceptions=True)
+                    self._watchers = []
+            if expired:
+                # Count finished lines even if a turn never returned its count.
+                # A pointer line and its substeps share the same turn and index.
+                count = len({(t.turn, t.index) for t in self.timings if t.turn > 0 and not t.extra.get("skipped")})
+                # A stop can precede the deadline even if the reader is still
+                # closing when the timer fires. Keep the original stop reason.
+                if self.killswitch.stopped:
+                    result = RunResult(
+                        "stopped", self.killswitch.reason or "stopped", turns=result.turns, commands=count
+                    )
+                else:
+                    result = RunResult("timeout", turns=result.turns, commands=count)
+            result.timings = self.timings
+            for t in self.timings:
+                self._log("timing", **t.to_dict())
+            self._log(
+                "run_done",
+                status=result.status,
+                summary=result.summary,
+                turns=result.turns,
+                commands=result.commands,
+                error=result.error,
+            )
+            return result
 
     def acting(self):
         """The acting lock when this brain posts real input (not Dry-run or
         Guide); AgentActing when another run holds it."""
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
-    async def _run(self, task: str) -> RunResult:
+    async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
-        start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)
@@ -2391,7 +2500,6 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
-        result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
@@ -2400,8 +2508,7 @@ class Brain:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
-                result.status = "timeout"
+            if self._out_of_time():
                 break
             if self.interrupted.is_set():
                 await self._let_go_before_exit("interrupted")
@@ -2422,6 +2529,7 @@ class Brain:
                 self.print(f"stopped: {result.error}")
                 break
             turn += 1
+            result.turns = turn
             early = None
             if (
                 self._turn_mutated
@@ -2463,7 +2571,7 @@ class Brain:
                     self._log("early_done", turn=turn, p=p)
                     result.status, result.verified_p = "done", p
                     result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                    turn -= 1  # that planner turn was abandoned before it acted
+                    result.turns -= 1  # that planner turn was abandoned before it acted
                     break
                 self._hold.set()
                 self._hold = None
@@ -2615,27 +2723,6 @@ class Brain:
                 break
             if self._after_repeat(changes0, result):
                 break
-        result.turns = turn
-        # Clocks still waiting for a screen change are not worth waiting for.
-        for w in self._watchers:
-            w.cancel()
-        await asyncio.gather(*self._watchers, return_exceptions=True)
-        self._watchers = []
-        await self._let_go_before_exit(f"run ended: {result.status}")
-        released = self.executor.release_all()
-        if released:
-            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-        result.timings = self.timings
-        for t in self.timings:
-            self._log("timing", **t.to_dict())
-        self._log(
-            "run_done",
-            status=result.status,
-            summary=result.summary,
-            turns=turn,
-            commands=result.commands,
-            error=result.error,
-        )
         return result
 
 
