@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 import certifi
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConcurrencyError, ConnectionClosed
 
 from ..config import ws_proxy
 from ..redact import redact
@@ -254,6 +254,7 @@ class GeminiLiveSession:
         self._closing: dict[asyncio.Task[None], Any] = {}  # replaced sockets still closing
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
+        self._turn_deadline: asyncio.Timeout | None = None
         self._closed = False
         self.last_send_at: float | None = None
 
@@ -558,6 +559,9 @@ class GeminiLiveSession:
     async def cancel(self) -> None:
         """Barge-in cancel: stop yielding the active turn and interrupt server generation."""
         self._cancel_event.set()
+        # Wake a blocked read without cancelling the consumer between reads.
+        if self._turn_deadline is not None and not self._turn_deadline.expired():
+            self._turn_deadline.reschedule(0)
         if self.on_interrupt is not None:
             self.on_interrupt()
         if self._ws is not None and not self._closed:
@@ -572,7 +576,9 @@ class GeminiLiveSession:
                 pass
 
     def reset_cancel(self) -> None:
-        self._cancel_event.clear()
+        # A paused consumer must still see its own interrupt after a new turn starts.
+        if self._cancel_event.is_set():
+            self._cancel_event = asyncio.Event()
 
     def _handle_control_fields(self, msg: Mapping[str, Any]) -> None:
         update = msg.get("sessionResumptionUpdate") or msg.get("session_resumption_update")
@@ -596,41 +602,45 @@ class GeminiLiveSession:
             if isinstance(ids, list):
                 self.state.cancelled_tool_ids.extend(str(i) for i in ids)
 
+    async def _read_for_turn(self) -> str | bytes:
+        # Match the socket's single-reader rule before replacing its deadline.
+        if self._turn_deadline is not None:
+            raise ConcurrencyError("Another turn is already reading the Gemini Live socket")
+        # Await recv directly. The deadline must never span a yield to the consumer.
+        try:
+            async with asyncio.timeout(self.config.recv_timeout_s) as self._turn_deadline:
+                return await self._ws.recv()
+        finally:
+            self._turn_deadline = None
+
     async def receive_turn(self, *, timing: StreamTiming | None = None) -> AsyncIterator[str]:
         """Yield text deltas for the active model turn until complete or cancelled.
 
         Automatically reconnects with the saved session resumption handle if the
         server rotates the WebSocket (`goAway` or connection drop).
         """
-        self._cancel_event.clear()
+        self.reset_cancel()
+        cancelled = self._cancel_event
         while True:
-            if self._cancel_event.is_set():
+            # A queued recv may never suspend. Give a pending stop a chance.
+            await asyncio.sleep(0)
+            if cancelled.is_set():
                 return
-
             try:
-                recv_task = asyncio.create_task(self._ws.recv())
-                cancel_task = asyncio.create_task(self._cancel_event.wait())
-                done, pending = await asyncio.wait(
-                    {recv_task, cancel_task},
-                    timeout=self.config.recv_timeout_s,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                    try:
-                        await task
-                    except BaseException:
-                        pass
-                if not done:
-                    raise ProviderError("Gemini Live receive timed out")
-                if cancel_task in done and self._cancel_event.is_set():
+                raw = await self._read_for_turn()
+            except TimeoutError as exc:
+                if cancelled.is_set():
                     return
-                raw = recv_task.result()
+                raise ProviderError("Gemini Live receive timed out") from exc
             except ConnectionClosed as exc:
+                if cancelled.is_set():
+                    return
                 if await self.reconnect(timing=timing):
                     continue
                 raise self._ws_closed_error(exc) from exc
 
+            if cancelled.is_set():
+                return
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
 
@@ -681,6 +691,8 @@ class GeminiLiveSession:
                         if timing is not None:
                             timing.mark_token()
                         yield text
+                        if cancelled.is_set():
+                            return
 
             out_tx = server_content.get("outputTranscription") or server_content.get("output_transcription")
             if isinstance(out_tx, Mapping):
@@ -689,6 +701,8 @@ class GeminiLiveSession:
                     if timing is not None:
                         timing.mark_token()
                     yield tx_text
+                    if cancelled.is_set():
+                        return
 
             turn_complete = bool(server_content.get("turnComplete") or server_content.get("turn_complete"))
             interaction_status = server_content.get("interactionStatus") or server_content.get("interaction_status")
@@ -793,6 +807,8 @@ class GeminiLiveProvider:
         frame_task: asyncio.Task[None] | None = None
         try:
             await session.connect(timing=self.timing)
+            if session._cancel_event.is_set():
+                return
 
             # A typed turn carries its images inside the clientContent user
             # turn. Sent as realtime video they were not used: Google's docs
@@ -842,6 +858,9 @@ class GeminiLiveProvider:
             else:
                 await session.send_text(DEFAULT_PROMPT)
 
+            # A new session can be interrupted while sending its first request.
+            if session._cancel_event.is_set():
+                return
             async for delta in session.receive_turn(timing=self.timing):
                 yield delta
         finally:

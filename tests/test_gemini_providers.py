@@ -573,9 +573,16 @@ def test_live_typed_turn_carries_its_images_inline(mode):
         async for _ in provider.stream(history, images=[FRAME_1280, zoom], **options):
             pass
 
+    sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        # Advance the fake clock, but still let the live frame sender run on sleep(0).
+        clock.advance(delay)
+        await sleep(0)
+
     with (
         patch("freefall.providers.gemini_live.connect") as connect,
-        patch("freefall.providers.gemini_live.asyncio.sleep", side_effect=clock.advance),
+        patch("freefall.providers.gemini_live.asyncio.sleep", side_effect=fake_sleep),
     ):
         connect.return_value.__aenter__.return_value = ws
         asyncio.run(run())
@@ -595,6 +602,7 @@ def test_live_typed_turn_carries_its_images_inline(mode):
     ]
     # Only the live stream, never the turn's own images, goes as video; nothing waits.
     assert video == ([FRAME_1440.jpeg] if mode == "live" else [])
+    assert clock() == 0.0
     assert all(t == 0.0 for t, _ in sent)
     assert provider.state.frames_sent == 2 + (1 if mode == "live" else 0)
 
