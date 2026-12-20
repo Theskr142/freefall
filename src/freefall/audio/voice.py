@@ -23,6 +23,9 @@ from .stt import STT
 from .utterance import clean_transcript
 from .vad import EnergyVAD
 
+# Recognizers can split or hyphenate the name. Strip repeated calls together.
+_WAKE_PREFIX = re.compile(r"^(?:free[ -]?fall(?:[\s,.:;!?–—]+|$))+", re.IGNORECASE)
+
 INTENT_COMPLETE = dq.Question(
     name="intent_complete",
     kind="predicate",
@@ -87,6 +90,7 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    require_wake_word: bool = False
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -94,6 +98,13 @@ class VoicePipeline:
         act early once the request itself is already clear."""
         if self.decider is None:
             return 1.0, 0.0
+        if self.require_wake_word:
+            from ..decide.local import LocalDecider
+
+            # The local heuristic counts any mention of Freefall as a request.
+            # Mask it only for this check, keeping the actual command intact.
+            if isinstance(self.decider, LocalDecider):
+                text = re.sub(r"\bfreefall\b", "the app", text, flags=re.IGNORECASE)
         questions = [dq.addressed_to_agent()]
         if partial:
             questions.append(INTENT_COMPLETE)
@@ -167,8 +178,10 @@ class VoicePipeline:
                 if vad is None:
                     vad = EnergyVAD(rate=rate)
                 # Copy the utterance so far only when we can submit it.
+                # A partial can still gain or lose the wake word.
                 partial_due = (
-                    accept_partials
+                    not self.require_wake_word
+                    and accept_partials
                     and (pending is None or pending.done())
                     and time.monotonic() - last_partial >= self.partial_every_s
                 )
@@ -229,6 +242,12 @@ class VoicePipeline:
         stt_ms = (time.perf_counter() - t0) * 1000
         if not text:
             return
+        if self.require_wake_word:
+            # Ask about the request without the prefix, and never log side talk.
+            text, matched = _WAKE_PREFIX.subn("", text.strip(), count=1)
+            if not matched or not text or self.decider is None:
+                self.events.append(VoiceEvent("ignored", "", time.monotonic() - start, stt_ms=stt_ms))
+                return
         fired = self._fired
         p, dms = (1.0, 0.0) if fired else await self._addressed(text)
         # p is None only when a configured decider failed or gave no answer:
@@ -236,7 +255,8 @@ class VoicePipeline:
         if p is None:
             self.had_final_decision_failure = True
         kind = "final" if (p is not None and p >= 0.5) else "ignored"
-        self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
+        logged = "" if self.require_wake_word and kind == "ignored" else text
+        self.events.append(VoiceEvent(kind, logged, time.monotonic() - start, p, stt_ms, dms))
         if kind == "final":
             if not self._fired:
                 self._fired = True

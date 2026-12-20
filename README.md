@@ -257,6 +257,10 @@ freefall run --voice-file hola.wav --stt whisper-local --stt-language es   # voi
 freefall replay runs/                                                  # timing table of the last run
 ```
 
+With `run --voice` or `run --voice-file`, add `--require-wake-word` and say the name and request together, as in “Freefall, scroll down”. The transcript can start with “Freefall”, “Free fall” or “Free-fall”. Freefall waits for the full utterance, removes the name and checks whether the rest is a request addressed to it. Rejected speech stays out of the voice event history.
+
+The check happens **after transcription**. The configured speech provider still receives each utterance, including background speech. The option is off by default and applies only to the CLI voice inputs above.
+
 ### Voice that stays on your Mac
 
 `--stt whisper-local` (in the app: Settings > Voice > "Voice stays on this Mac") turns speech into text on a Whisper server on this Mac. Freefall sends the audio only to a literal loopback address (127.0.0.1 or ::1), never follows a redirect, ignores proxy settings for this call and sends no key. Live mode is refused while it is on, because Live streams the microphone to its model. The text of your request still goes to the model you picked. No model is bundled; install the server once (tested with whisper.cpp v1.9.5, commit `d1be6fde11ac6e0407606b4e42fe72d34add8037`):

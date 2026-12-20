@@ -1269,6 +1269,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"No key for speech to text {stt.name}, so nothing was recorded. Set "
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
         )
+    require_wake_word = getattr(args, "require_wake_word", False)
     first: asyncio.Future = asyncio.get_running_loop().create_future()
     switch = getattr(brain, "killswitch", None)
     first_final: str | None = None
@@ -1277,7 +1278,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         if switch is not None and switch.stopped:
             return
         out(f"voice intent: {text!r}")
-        brain.task_from_partial = True
+        brain.task_from_partial = not require_wake_word
         if not first.done():
             first.set_result(text)
         else:
@@ -1302,9 +1303,12 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         on_intent=on_intent,
         on_final=on_final,
         early=early_enabled(cfg),
+        require_wake_word=require_wake_word,
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
+    if require_wake_word:
+        out('Start each request with "Freefall". The check happens after transcription.')
 
     async def mic_with_feedback():
         # A microphone has no end of file. Report each kind of final failure
@@ -1374,6 +1378,9 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 
 def cmd_run(args) -> int:
+    if getattr(args, "require_wake_word", False) and not (args.voice or args.voice_file):
+        print("--require-wake-word needs --voice or --voice-file", file=sys.stderr)
+        return 2
     cfg = _config_from_args(args)
     # A blank path is falsy below and would quietly fall back to the mic or --text.
     if args.voice_file is not None and not args.voice_file.strip():
@@ -1620,6 +1627,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
+    r.add_argument(
+        "--require-wake-word",
+        action="store_true",
+        help='only accept completed voice requests starting with "Freefall" (checked after transcription)',
+    )
     r.add_argument(
         "--stt",
         help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
