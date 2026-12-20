@@ -138,6 +138,9 @@ impl Canvas {
             return self;
         }
         let k = self.width.div_ceil(max_w) as usize;
+        if k == 2 && self.height >= 2 {
+            return self.half_size();
+        }
         let (w, h) = (self.width as usize / k, self.height as usize / k);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -163,6 +166,32 @@ impl Canvas {
             height: h as u32,
             rgb,
         }
+    }
+
+    /// Average complete 2x2 blocks, dropping an odd last row or column as in fit_width.
+    fn half_size(mut self) -> Canvas {
+        let stride = self.width as usize * 3;
+        self.width /= 2;
+        self.height /= 2;
+        let mut row = vec![[0u8; 3]; self.width as usize];
+        let mut written = 0;
+        for y in 0..self.height as usize {
+            let start = y * 2 * stride;
+            let end = start + stride + row.len() * 6; // Only complete pixel pairs in the lower row.
+            let (top, bottom) = self.rgb[start..end].split_at(stride);
+            for ((a, b), pixel) in top.chunks_exact(6).zip(bottom.chunks_exact(6)).zip(&mut row) {
+                *pixel = std::array::from_fn(|c| {
+                    let sum = a[c] as u16 + a[c + 3] as u16 + b[c] as u16 + b[c + 3] as u16;
+                    (sum / 4) as u8
+                });
+            }
+            // Both source rows have been read, so the output can reuse their storage.
+            let bytes = row.as_flattened();
+            self.rgb[written..written + bytes.len()].copy_from_slice(bytes);
+            written += bytes.len();
+        }
+        self.rgb.truncate(written);
+        self
     }
 
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
@@ -293,6 +322,35 @@ mod tests {
         assert_eq!(lit, vec![5, 6, 9, 10]);
         assert_eq!(c.paste(&white, 3, 3, 10, 10, [0, 0, 4, 4]), 0, "outside the canvas");
         assert_eq!(c.paste(&white[..5], 3, 3, 0, 0, [0, 0, 4, 4]), 0, "short source");
+    }
+
+    #[test]
+    fn half_size_averages_full_blocks_without_rounding_up() {
+        let mut c = Canvas::black(5, 5);
+        for (i, px) in c.rgb.chunks_exact_mut(3).enumerate() {
+            let n = i as u8;
+            px.copy_from_slice(&[n, 255 - n, if n % 2 == 0 { 255 } else { 0 }]);
+        }
+        // The fifth column and row are outside the four complete blocks.
+        let small = c.clone().fit_width(3);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!(small.rgb, [3, 252, 127, 5, 250, 127, 13, 242, 127, 15, 240, 127]);
+        // No more bytes are needed after the last pixel in the fourth block.
+        c.rgb.truncate((3 * 5 + 4) * 3);
+        assert_eq!(c.fit_width(3), small);
+    }
+
+    #[test]
+    fn fit_width_keeps_other_scale_factors() {
+        let mut c = Canvas::black(7, 3);
+        for (i, px) in c.rgb.chunks_exact_mut(3).enumerate() {
+            px.fill(i as u8);
+        }
+        assert_eq!(c.clone().fit_width(0), c);
+        assert_eq!(c.clone().fit_width(7), c);
+        let small = c.fit_width(3); // Just over twice the limit needs 3x3 blocks.
+        assert_eq!((small.width, small.height), (2, 1));
+        assert_eq!(small.rgb, [8, 8, 8, 11, 11, 11]);
     }
 
     #[test]
