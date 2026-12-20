@@ -21,11 +21,12 @@ def event(kind, **data):
 
 
 @asynccontextmanager
-async def session(monkeypatch, path=":memory:"):
+async def session(monkeypatch, path=":memory:", *, task_ids=None):
     store = sqlite3.connect(path)
     s = Session(
         Config(provider="fake", decider="fake", stt="fake:After that, check calendar"),
         ws=object(),
+        task_ids=task_ids,
         queue=RequestQueue(store),
     )
     image = BytesIO()
@@ -75,7 +76,7 @@ def test_typed_and_transcribed_fifo(monkeypatch):
     async def run():
         async with session(monkeypatch) as (s, models):
             ready = asyncio.Event()
-            s.fresh = ready.wait
+            s.fresh = lambda *, allow_held=False: ready.wait()
             await s.receive(event("input.text.append", text="check mail", pointer={"x": 1, "y": 2}))
             first = s.job
             await s.receive(event("input.text.append", text="then check news", pointer={"x": 9, "y": 9}))
@@ -102,7 +103,7 @@ def test_escape_then_restart_needs_resume(monkeypatch, tmp_path):
     async def run():
         path = tmp_path / "tasks.sqlite"
         async with session(monkeypatch, path) as (s, models):
-            s.fresh = asyncio.Event().wait
+            s.fresh = lambda *, allow_held=False: asyncio.Event().wait()
             await s.start("check mail", user=True)
             await s.start("then check calendar", user=True)
             await s.receive(event("computer.input.nack", scope="escape"))
@@ -259,5 +260,76 @@ def test_guide_refusal_pauses_following_requests(monkeypatch):
             await s.job
             assert s.stopped == {1} and s.queue.paused and not models
             assert [r.text for r in s.queue.pending()] == ["check calendar"]
+
+    asyncio.run(run())
+
+
+def test_spoken_follow_ups_keep_the_active_pointer_and_use_shared_task_ids(monkeypatch):
+    async def run():
+        ids = iter((41, 42, 43))
+        async with session(monkeypatch, task_ids=ids.__next__) as (s, models):
+            ready = asyncio.Event()
+            s.fresh = lambda *, allow_held=False: ready.wait()
+            pointer = {"x": 1, "y": 2}
+            await s.receive(event("input.text.append", text="check mail", pointer=pointer))
+            first = s.job
+            s.audio.extend(b"\x00\x10\x00\xf0" * 24000)
+            await s.receive(event("input.audio.end", pointer={"x": 9, "y": 9}))
+            await s.transcription
+            await s.receive(event("input.text.append", text="then check weather", spoken=True))
+            assert s.current == 41 and s.request_pointer == pointer
+            assert [r.text for r in s.queue.pending()] == ["check calendar", "check weather"]
+            ready.set()
+            await first
+            await s.job
+            await s.job
+            assert [t.id for t in s.tasks.list("done")] == [41, 42, 43]
+            assert len(models) == 3 and s.request_pointer is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_recording_pointer_survives_the_previous_task_finishing(monkeypatch, opt_in, fallback):
+    async def run():
+        async with session(monkeypatch) as (s, _):
+            if not opt_in:
+                s.queue = None
+            s.displays = {7: {"width_pt": 64, "height_pt": 48, "origin": [100, 50]}}
+            s.ring.newest().meta["display"] = 7
+            ready, listening, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            s.fresh = lambda *, allow_held=False: ready.wait()
+            lines = []
+            emit = s.emit
+
+            async def record(kind, **data):
+                if kind == "computer.commands":
+                    lines.extend(cmd["line"] for cmd in data["cmds"])
+                await emit(kind, **data)
+
+            async def transcribe(pcm):
+                listening.set()
+                await finish.wait()
+                if fallback:
+                    raise OSError("use app speech")
+                return "scroll down"
+
+            s.emit, s.transcribe = record, transcribe
+            await s.receive(event("input.text.append", text="scroll up", pointer={"x": 110, "y": 60}))
+            first = s.job
+            s.audio.extend(b"\x00\x10\x00\xf0" * 24000)
+            await s.receive(event("input.audio.end", pointer={"x": 118, "y": 62}))
+            await listening.wait()
+            ready.set()
+            await first
+            finish.set()
+            await s.transcription
+            if fallback:
+                await s.receive(event("input.text.append", text="scroll down", spoken=True))
+            await s.job
+            assert lines[-1] == "scroll 36 24 0 360"
+            if opt_in:
+                assert lines[0] == "scroll 20 20 0 -360"
 
     asyncio.run(run())
