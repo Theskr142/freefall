@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from freefall.brain import loop
 from freefall.clock import ActionTiming
-from freefall.providers.base import StreamTiming
+from freefall.providers.base import Delta, StreamTiming
 from freefall.telemetry import Telemetry, read_run
 
 from test_brain import make
@@ -55,6 +55,57 @@ def test_no_log_releases_consumed_stream_chunks():
     result = asyncio.run(brain.run("find the button"))
     assert result.status == "done" and result.commands == 2
     assert retained == [False]
+
+
+def test_no_log_releases_the_chunks_passed_to_the_parser(monkeypatch):
+    # The guard can replace the provider's raw strings. Track its output too.
+    class Chunk(str):
+        pass
+
+    refs = []
+
+    class TrackingGuard(loop.StreamGuard):
+        def feed(self, chunk):
+            text = Chunk(super().feed(chunk))
+            refs.append(weakref.ref(text))
+            return text
+
+    monkeypatch.setattr(loop, "StreamGuard", TrackingGuard)
+    brain, provider, _, _ = make("")
+    retained = []
+
+    async def stream(*args, **kwargs):
+        yield "click 5 5\n"
+        yield 'done "o'
+        retained.append(refs[0]() is not None)
+        yield 'k"'
+
+    provider.stream = stream
+    result = asyncio.run(brain.run("find the button"))
+    assert result.status == "done" and result.commands == 2
+    assert retained == [False]
+
+
+def test_recorded_reply_includes_only_text_delivered_once_in_order(tmp_path):
+    brain, provider, _, _ = make("")
+    brain.telemetry = Telemetry(tmp_path, brain.clock)
+    first, last = "click 5 5\n", 'done "ok"\n'
+
+    async def stream(*args, **kwargs):
+        yield Delta(last, len(first))
+        yield Delta(first, 0)
+        yield Delta(first, 0)
+        yield Delta(first + last, 0, attempt=1)
+
+    provider.stream = stream
+    try:
+        result = asyncio.run(brain.run("find the button"))
+    finally:
+        brain.telemetry.close()
+    assert result.status == "done" and result.commands == 2
+    reply = next(e for e in read_run(brain.telemetry.path) if e["type"] == "turn_done")
+    assert reply["text"] == first + last
+    assert (reply["repeated_chunks"], reply["reordered_chunks"], reply["restarts"]) == (1, 1, 1)
 
 
 def test_log_keeps_full_reply_usage_and_final_timings(tmp_path):
