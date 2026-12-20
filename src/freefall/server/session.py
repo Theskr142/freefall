@@ -1253,9 +1253,14 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.done(t.id)
         self.current = None
+        self.tasks.requeue_active()
+        # The task update first, as at a normal end, so a client waiting for
+        # its run sees "stopped" before the idle label. The label still goes
+        # out when publishing fails: clients release held input on it.
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
             await self.publish_tasks()
+        with suppress(Exception):
+            await self.label("Listening")
 
     async def plan(self, b, t, routine=None):
         candidate = None
@@ -1329,6 +1334,10 @@ class Session:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
+        # Only start() runs a task: one the planner made active (a `task
+        # activate ID` line) goes back to the queue when this run ends,
+        # instead of staying active with nothing running it.
+        self.tasks.requeue_active()
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
@@ -1807,11 +1816,17 @@ class Session:
             self.stopped.add(self.current)
             self.tasks.done(self.current)
             self.current = None
+            self.tasks.requeue_active()  # as at the end of plan()
 
     async def _stopped_notice(self, run):
-        if self.current is None or (self.current, self.job) == run:  # not over a newer request's labels
-            await self.label("Paused")
-        await self.publish_tasks()
+        # As in _cancelled_job: "stopped" first, and Paused even when
+        # publishing fails.
+        try:
+            await self.publish_tasks()
+        finally:
+            # Check after publishing: a newer request owns its own label.
+            if self.current is None or (self.current, self.job) == run:
+                await self.label("Paused")
 
     async def close(self):
         # The socket handler runs this in its finally block, and a shutdown

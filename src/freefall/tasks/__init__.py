@@ -88,6 +88,11 @@ class TaskStore:
     def _deactivate(self) -> None:
         self.db.execute("UPDATE tasks SET status='queued', updated=? WHERE status='active'", (time.time(),))
 
+    def requeue_active(self) -> None:
+        """Put the active task, if any, back in the queue."""
+        with self.db:
+            self._deactivate()
+
     def activate(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
