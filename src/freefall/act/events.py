@@ -124,6 +124,11 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
             lines_y = -1 if a["dy"] > 0 else 1
         if a["dx"] and lines_x == 0:
             lines_x = -1 if a["dx"] > 0 else 1
+        if sys.platform == "win32":
+            # Reject the whole command before its leading pointer move.
+            from .windows import validate_wheel_lines
+
+            validate_wheel_lines(lines_x, lines_y)
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":

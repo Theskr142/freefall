@@ -161,6 +161,50 @@ def test_scroll_directions_and_wheel_units(backend):
     assert signed32(wheels[1].mi.mouseData) == 240  # 2 lines right
 
 
+@pytest.mark.parametrize("dx, dy", [(274, 0), (-274, 1), (0, 274), (1, -274), (0, 2**31)])
+def test_scroll_outside_signed_wheel_range_posts_nothing(backend, dx, dy):
+    from freefall.act.events import OSEvent
+
+    b, sent = backend
+    with pytest.raises(ValueError, match="wheel range"):
+        b.post(OSEvent("scroll", 10, 20, dx=dx, dy=dy))
+    assert not sent
+
+
+@pytest.mark.parametrize("lines", [-273, 273])
+def test_scroll_at_wheel_limit_preserves_both_directions(backend, lines):
+    from freefall.act.events import OSEvent
+
+    b, sent = backend
+    b.post(OSEvent("scroll", dx=lines, dy=lines))
+    assert [ctypes.c_int16(i.mi.mouseData).value for i in sent[0]] == [lines * 120, -lines * 120]
+
+
+def test_windows_rejects_oversized_scroll_before_moving_the_pointer(monkeypatch):
+    import asyncio
+
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+    from freefall.types import Frame
+
+    async def run():
+        monkeypatch.setattr(sys, "platform", "win32")
+        backend = DryRunBackend()
+        executor = Executor(backend, SessionClock())
+        frame = Frame(b"", 128, 96, 0)
+        bad = await executor.execute(parse_line("scroll 10 20 40 10960"), frame)
+        assert bad.error and "wheel range" in bad.error
+        assert not backend.posted
+        ok = await executor.execute(parse_line("scroll 10 20 40 10920"), frame)
+        assert ok.error is None
+        assert [event.kind for event in backend.posted] == ["mouse_move", "scroll"]
+        assert backend.posted[-1].dy == -273
+
+    asyncio.run(run())
+
+
 def test_key_events_use_virtual_keys_scan_codes_and_tags(backend):
     from freefall.act import windows as W
     from freefall._win32 import OUR_TAG
