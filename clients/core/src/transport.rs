@@ -241,6 +241,37 @@ impl WsTransport {
     }
 }
 
+trait CloseStream: Read + Write {
+    fn bound_close_write(&self) -> io::Result<()>;
+}
+
+impl CloseStream for Pipe {
+    fn bound_close_write(&self) -> io::Result<()> {
+        // Only the final reply needs a deadline. Leave the reader and normal writes alone.
+        self.tcp.set_write_timeout(Some(Duration::from_millis(100)))
+    }
+}
+
+// Keep WebSocket messages separate from the socket deadline and readiness wait.
+fn recv_ws<S: CloseStream>(ws: &mut WebSocket<S>, close_reason: &mut Option<String>) -> tungstenite::Result<Incoming> {
+    loop {
+        match ws.read()? {
+            Message::Text(t) => return Ok(Incoming::Text(t.as_str().to_string())),
+            Message::Binary(b) => return Ok(Incoming::Binary(b.to_vec())),
+            Message::Close(frame) => {
+                *close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                // Tungstenite queued the reply. The session drops the socket on Closed,
+                // so flush it now. A peer already gone must not hide its close reason.
+                if ws.get_ref().bound_close_write().is_ok() {
+                    let _ = ws.flush();
+                }
+                return Ok(Incoming::Closed);
+            }
+            _ => continue, // Reading again flushes any pending pong.
+        }
+    }
+}
+
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
@@ -253,14 +284,8 @@ impl Transport for WsTransport {
         // already sent still get read by a zero-timeout recv.
         let deadline = deadline_after(timeout.max(Duration::from_millis(1)));
         loop {
-            return match self.ws.read() {
-                Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
-                Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
-                Ok(Message::Close(frame)) => {
-                    self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
-                    Ok(Some(Incoming::Closed))
-                }
-                Ok(_) => continue, // ping/pong: tungstenite answers on the next write
+            return match recv_ws(&mut self.ws, &mut self.close_reason) {
+                Ok(incoming) => Ok(Some(incoming)),
                 // Only the pipe says WouldBlock (nothing buffered yet); a timeout
                 // from the socket itself is an error, not "nothing arrived".
                 Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
@@ -309,6 +334,115 @@ impl Transport for MemTransport {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
         }
+    }
+}
+
+#[cfg(test)]
+mod close_handshake {
+    use super::*;
+    use std::io::Cursor;
+    use tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
+
+    #[derive(Default)]
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+        fail_next_write: bool,
+    }
+
+    impl CloseStream for Duplex {
+        fn bound_close_write(&self) -> io::Result<()> {
+            Ok(()) // In-memory writes never block.
+        }
+    }
+
+    impl Duplex {
+        fn with_input(bytes: Vec<u8>) -> Self {
+            Self {
+                input: Cursor::new(bytes),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            // Each side gets exactly one frame. No more bytes can arrive.
+            let n = self.input.read(out)?;
+            if n == 0 && !out.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.fail_next_write) {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn closing_client(sent_first: bool) -> WebSocket<Duplex> {
+        let mut peer = WebSocket::from_raw_socket(Duplex::default(), Role::Server, None);
+        peer.close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "finished".into(),
+        }))
+        .unwrap();
+        let stream = Duplex::with_input(std::mem::take(&mut peer.get_mut().output));
+        let mut client = WebSocket::from_raw_socket(stream, Role::Client, None);
+        if sent_first {
+            client.close(None).unwrap();
+            assert!(!client.get_ref().output.is_empty());
+            client.get_mut().output.clear();
+        }
+        client
+    }
+
+    #[test]
+    fn peer_close_is_acknowledged_before_closed() {
+        let mut ws = closing_client(false);
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        // Drop now. A second read or an explicit flush could hide a missing reply.
+        let reply = std::mem::take(&mut ws.get_mut().output);
+        drop(ws);
+        // Exactly one masked client close: two header bytes, four mask bytes,
+        // two code bytes and the UTF-8 reason.
+        assert_eq!(reply.len(), 8 + "finished".len());
+        let mut peer = WebSocket::from_raw_socket(Duplex::with_input(reply), Role::Server, None);
+        let Message::Close(Some(frame)) = peer.read().unwrap() else {
+            panic!("expected close reply")
+        };
+        assert_eq!(frame.code, CloseCode::Normal);
+        assert_eq!(frame.reason.as_str(), "finished");
+    }
+
+    #[test]
+    fn peer_acknowledgement_does_not_send_a_second_close() {
+        let mut ws = closing_client(true);
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(ws.get_ref().output.is_empty());
+    }
+
+    #[test]
+    fn a_failed_reply_preserves_the_peer_close_reason() {
+        let mut ws = closing_client(false);
+        ws.get_mut().fail_next_write = true;
+        let mut reason = None;
+        assert_eq!(recv_ws(&mut ws, &mut reason).unwrap(), Incoming::Closed);
+        assert_eq!(reason.as_deref(), Some("finished"));
+        assert!(!ws.get_ref().fail_next_write, "the reply was attempted");
+        assert!(ws.get_ref().output.is_empty(), "a broken pipe is not retried");
     }
 }
 
