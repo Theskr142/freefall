@@ -686,6 +686,10 @@ impl<T: Transport> Client<T> {
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
             _ => unreachable!(),
         };
+        // An OK button can keep its name and bounds while the question changes.
+        if current.dialog != el.dialog {
+            return Err("stale_target".into());
+        }
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }

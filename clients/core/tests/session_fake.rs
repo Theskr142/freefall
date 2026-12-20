@@ -267,6 +267,59 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
 }
 
 #[test]
+fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
+    let tree = |dialog: Option<&str>, x| {
+        let ok = button("OK", [x, 300, 80, 30], true);
+        match dialog {
+            Some(title) => AxNode {
+                role: "window".into(),
+                title: Some(title.into()),
+                owner: Some(APP),
+                rect: [0, 0, 800, 480],
+                dialog: true,
+                children: vec![ok],
+                ..Default::default()
+            },
+            None => ok,
+        }
+    };
+    let open = Some("Open document?");
+    let discard = Some("Discard changes?");
+    for (before, after, x, stale) in [
+        (open, open, 600, false),
+        (open, open, 605, true),
+        (open, discard, 600, true),
+        (None, discard, 600, true),
+        (open, None, 600, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(tree(before, 600));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["dialog"], json!(before));
+
+        h.tree.borrow_mut()[0] = tree(after, x);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+                    "element": {"table": table["table"], "n": 1}}]),
+        );
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+            assert!(h.posted.borrow().is_empty());
+            assert!(!c.stopped());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it
