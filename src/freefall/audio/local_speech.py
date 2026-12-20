@@ -390,12 +390,33 @@ class Model:
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
 
-    def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
+    def _waveform(self, pcm: bytes, rate: int):
         np = self.np
-        wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768
+        samples = np.frombuffer(pcm, np.int16, count=len(pcm) // 2)
+        if rate == 24_000:
+            # For the app's 24 kHz audio, sample at 0, 1.5, 3, 4.5 and so on.
+            # Each triple gives its first sample and the midpoint of the next
+            # two. A trailing pair gives one sample and a lone sample gives none.
+            wave = np.empty(len(samples) * 2 // 3, dtype=np.float32)
+            wave[::2] = samples[:-1:3]
+            # Widen before adding so loud pairs cannot overflow int16.
+            np.add(samples[1:-1:3], samples[2::3], out=wave[1::2], dtype=np.float32)
+            wave[1::2] *= 0.5
+            wave *= 1 / 32768
+            return wave
+        if rate > RATE and rate % RATE == 0:
+            # Integer steps land exactly on input samples. Keep only full steps.
+            step = int(rate // RATE)
+            samples = samples[: len(samples) // step * step : step]
+            rate = RATE
+        wave = np.multiply(samples, 1 / 32768, dtype=np.float32)
         if rate != RATE and len(wave):
             at = np.arange(int(len(wave) * RATE / rate)) * rate / RATE
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
+        return wave
+
+    def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
+        wave = self._waveform(pcm, rate)
         if len(wave) < RATE // 10:
             return ""
         # The loaded model is shared. Override its default only for this utterance.
