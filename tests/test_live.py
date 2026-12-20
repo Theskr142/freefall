@@ -62,6 +62,37 @@ def test_match_ax_targets_and_ordinals():
     assert get("send button") is None
 
 
+@pytest.mark.parametrize("target, element", [("Close button", FIXTURE[2]), ("second result", FIXTURE[4])])
+def test_live_local_choice_does_not_turn_a_miss_into_the_only_button(target, element):
+    from freefall.decide.local import LocalDecider
+
+    query = AsyncMock(return_value=[element])
+    resolver = Resolver(query, None, lambda: None, chooser=LocalDecider())
+    assert asyncio.run(resolver.find(target, wait_s=0)) is None
+
+
+@pytest.mark.parametrize("score, via", [(0.45, "grounder:fake"), (0.5, "grounder:fake"), (0.55, "ax+choice")])
+def test_live_ax_choice_must_beat_none_of_these(score, via):
+    from freefall.decide import Answer
+
+    async def choose(questions):
+        (q,) = questions
+        button, none = q.options
+        return [Answer(q.name, q.kind, choice=button, probabilities={button: score, none: 1 - score})]
+
+    frame = Frame(jpeg(), 1280, 831, 0)
+    grounder = Mock(locate=AsyncMock(return_value=(100, 80)))
+    grounder.name = "fake"
+    resolver = Resolver(AsyncMock(return_value=[FIXTURE[2]]), grounder, lambda: frame, chooser=Mock(decide=choose))
+    found = asyncio.run(resolver.find("Look up", wait_s=0))
+    assert found.via == via
+    if via == "ax+choice":
+        grounder.locate.assert_not_awaited()
+    else:
+        grounder.locate.assert_awaited_once_with("Look up", frame)
+        assert (found.x, found.y) == (100, 80)
+
+
 def test_voiced_and_resample():
     assert voiced(tone(0.04)) and not voiced(silence(0.04))
     out = resample_pcm16(tone(0.1), 24000, 16000)

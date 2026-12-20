@@ -298,7 +298,8 @@ class Resolver:
             f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
             for i, c in enumerate(usable)
         ]
-        options.append("none of these")
+        no_match = "none of these"
+        options.append(no_match)
         q = Question(
             name="target",
             kind="choice",
@@ -311,10 +312,12 @@ class Resolver:
         except Exception:
             return None
         a = answers[0] if answers else None
-        if a is None or not a.choice or a.choice == "none of these":
+        if a is None or not a.choice or a.choice == no_match:
             return None
-        p = (a.probabilities or {}).get(a.choice, a.confidence if a.confidence is not None else 1.0)
-        if p is not None and p < 0.4:
+        # With one unrelated element the local decider ties it with "none of these" at 0.5.
+        probabilities = a.probabilities or {}
+        p = probabilities.get(a.choice, a.confidence)
+        if p is not None and (p < 0.4 or p <= probabilities.get(no_match, 0.0)):
             return None
         return usable[options.index(a.choice)] if a.choice in options else None
 
