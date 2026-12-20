@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from typing import Callable
 
 from PIL import Image
 
@@ -113,14 +114,42 @@ class SCKBackend:
 class MSSBackend:
     name = "mss"
 
-    def __init__(self) -> None:
+    def __init__(self, live_displays: Callable[[], list[DisplayGeometry]] | None = None) -> None:
         import mss
 
         # mss objects are thread-affine on Windows (capture runs on the
         # Capturer thread), so create one per grab instead of sharing it.
         self._mss = mss.MSS
+        # Windows: the current monitor list, checked before every grab.
+        self._live_displays = live_displays
+
+    def _check_in_place(self, display: DisplayGeometry) -> None:
+        """Refuse a display that moved, changed size or was disconnected.
+
+        Frames and clicks both use the geometry picked when capture started.
+        Once the monitor is unplugged, moved or set to another resolution,
+        that rectangle shows another monitor's pixels or none, and Windows
+        puts a click outside every monitor on the nearest one. The error
+        stops capture: the CLI then stops input and lets go of held keys. A
+        failed or empty enumeration decides nothing; the next grab checks
+        again.
+        """
+        if self._live_displays is None:
+            return
+        try:
+            live = self._live_displays()
+        except OSError:
+            return
+        rect = (display.x, display.y, display.width_pt, display.height_pt)
+        if live and not any(
+            d.display_id == display.display_id and (d.x, d.y, d.width_pt, d.height_pt) == rect for d in live
+        ):
+            raise CaptureError(
+                f"display {display.display_id} moved, changed size or was disconnected; start again to capture it"
+            )
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        self._check_in_place(display)
         region = {
             "left": int(display.x),
             "top": int(display.y),
@@ -147,6 +176,10 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
             prefer = "mss"
+        if prefer == "mss":
+            from .displays import list_displays
+
+            return MSSBackend(live_displays=list_displays)
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)
