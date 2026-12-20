@@ -49,14 +49,25 @@ class AgentActing(ValueError):
 
 class LockUnavailable(AgentActing):
     """The lock file cannot be created or opened (a read-only home folder):
-    the run refuses, since it could not tell whether another one acts."""
+    the run refuses, since it could not tell whether another one acts.
 
-    def __init__(self, exc: OSError):
+    `path` is the lock file when it is there but opening it is refused (left
+    read-only): the home folder is fine then, and that file is named. Other
+    errors (too many open files, a disk error) keep the general advice."""
+
+    def __init__(self, exc: OSError, path: Path | None = None):
         why = exc.strerror or type(exc).__name__
-        super().__init__(
-            f"Freefall cannot create its acting lock ({why}), so it will not act. "
-            "Check that your home folder is writable, then try again."
-        )
+        if path is None:
+            super().__init__(
+                f"Freefall cannot create its acting lock ({why}), so it will not act. "
+                "Check that your home folder is writable, then try again."
+            )
+        else:
+            super().__init__(
+                f"Freefall cannot open its acting lock {path} ({why}), so it will not act. "
+                "If no Freefall run is active, remove that file (it may have been left "
+                "read-only), then try again."
+            )
 
 
 def lock_path() -> Path:
@@ -98,7 +109,8 @@ def acting() -> Iterator[None]:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
-        raise LockUnavailable(exc) from None
+        refused = isinstance(exc, (PermissionError, IsADirectoryError)) and os.path.lexists(path)
+        raise LockUnavailable(exc, path if refused else None) from None
     try:
         if not _try_lock(fd):
             raise AgentActing()

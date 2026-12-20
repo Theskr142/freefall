@@ -119,6 +119,74 @@ def test_an_unwritable_home_refuses_with_a_plain_message(tmp_path, monkeypatch, 
     assert "home folder is writable" in err and "Traceback" not in err
 
 
+def test_a_lock_file_left_read_only_is_named_not_the_home_folder(tmp_path, monkeypatch, capsys):
+    """The home folder is writable and the lock file is there, but it cannot be
+    opened for writing (left read-only): the message names that file and says
+    when it can go, instead of sending the user to check the home folder."""
+    lock = tmp_path / acting.FILE_NAME
+    lock.write_text("")
+    monkeypatch.setattr(acting, "lock_path", lambda: lock)
+    real_open = os.open
+
+    def read_only(path, flags, *args, **kwargs):
+        if os.fspath(path) == str(lock) and flags & os.O_RDWR:
+            raise PermissionError(13, "Permission denied", str(lock))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", read_only)
+    with pytest.raises(acting.LockUnavailable) as refused:
+        with acting.acting():
+            pass
+    text = str(refused.value)
+    assert str(lock) in text and "If no Freefall run is active, remove that file" in text, text
+    assert "home folder" not in text, text
+
+    async def run(args, cfg):
+        with acting.acting():
+            pass
+
+    monkeypatch.setattr(cli, "_run_async", run)
+    args = cli.build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
+    assert cli.cmd_run(args) == 2
+    err = capsys.readouterr().err
+    assert str(lock) in err and "home folder" not in err and "Traceback" not in err
+
+
+def test_another_error_on_an_existing_lock_keeps_the_general_advice(tmp_path, monkeypatch):
+    """Only a refusal points at the file: removing it would not help with too
+    many open files or a disk error."""
+    lock = tmp_path / acting.FILE_NAME
+    lock.write_text("")
+    monkeypatch.setattr(acting, "lock_path", lambda: lock)
+    real_open = os.open
+
+    def failing(path, flags, *args, **kwargs):
+        if os.fspath(path) == str(lock):
+            raise OSError(5, "Input/output error", str(lock))  # EIO
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing)
+    with pytest.raises(acting.LockUnavailable, match="home folder is writable") as refused:
+        with acting.acting():
+            pass
+    assert "remove that file" not in str(refused.value)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the read-only attribute is Windows'")
+def test_a_lock_file_with_the_read_only_attribute_is_named(tmp_path, monkeypatch):
+    lock = tmp_path / acting.FILE_NAME
+    lock.write_text("")
+    os.chmod(lock, 0o444)  # sets FILE_ATTRIBUTE_READONLY
+    monkeypatch.setattr(acting, "lock_path", lambda: lock)
+    try:
+        with pytest.raises(acting.LockUnavailable, match="remove that file") as refused:
+            with acting.acting():
+                pass
+        assert str(lock) in str(refused.value)
+    finally:
+        os.chmod(lock, 0o666)
+
+
 def test_insert_says_another_agent_is_acting():
     from test_server import client, send, until
 
