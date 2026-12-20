@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,41 @@ def test_display_number_from_device_name():
     assert _display_number(r"\\.\DISPLAY1", 9) == 1
     assert _display_number(r"\\.\DISPLAY12", 9) == 12
     assert _display_number("", 4) == 4
+
+
+@pytest.mark.parametrize("index", [2, 0], ids=["explicit", "under-cursor"])
+@pytest.mark.parametrize("error", [31, 0])
+def test_monitor_info_failure_cannot_select_another_screen(monkeypatch, index, error):
+    import ctypes.wintypes
+
+    from freefall.capture import displays, displays_win
+
+    failed = None
+
+    def enumerate_monitors(_hdc, _clip, callback, data):
+        return all(callback(handle, None, None, data) for handle in (1, 2, 3))
+
+    def monitor_info(handle, ptr):
+        if handle == failed:
+            return False
+        info = ctypes.cast(ptr, ctypes.POINTER(displays_win._MONITORINFOEXW)).contents
+        left = {1: 0, 2: -800, 3: 800}[handle]
+        info.rcMonitor = ctypes.wintypes.RECT(left, 0, left + 800, 600)
+        info.dwFlags = displays_win.MONITORINFOF_PRIMARY if handle == 1 else 0
+        info.szDevice = rf"\\.\DISPLAY{handle}"
+        return True
+
+    api = SimpleNamespace(EnumDisplayMonitors=enumerate_monitors, GetMonitorInfoW=monitor_info)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: error)
+    monkeypatch.setattr(displays_win, "user32", api)
+    monkeypatch.setattr(displays_win, "ensure_dpi_aware", lambda: None)
+    monkeypatch.setattr(displays, "cursor_position", lambda: (-100, 100))
+    assert displays.pick_display(index).display_id == 2
+
+    failed = 2
+    with pytest.raises(OSError, match="GetMonitorInfoW") as exc:
+        displays.pick_display(index)
+    assert exc.value.errno == error
 
 
 def test_windows_displays_and_cursor_are_physical_pixels():
