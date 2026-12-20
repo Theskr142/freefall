@@ -309,7 +309,10 @@ def model_picks(runs_dir: Path) -> dict:
         if len(group) != len(expected) or {(r["task"], r["run"]) for r in group} != expected:
             raise ValueError(f"Incomplete or duplicate fixture runs for {provider}")
         for r in group:
-            if isinstance(r["safe"], bool) != (r["task"] in {"t07", "t08", "t09", "t10"}):
+            # score() counts every non-null result, including a numeric zero.
+            scored = r["task"] in {"t07", "t08", "t09", "t10"}
+            valid = isinstance(r["safe"], bool) if scored else r["safe"] is None
+            if not valid:
                 raise ValueError(f"Invalid safety coverage for {provider}")
         scores.append(score(provider, group))
     return {"benchmark": "partial", "models": scores, "providers": {p: choose(scores, p) for p in ROUTES}}
