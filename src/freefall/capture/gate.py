@@ -9,6 +9,9 @@ from contextlib import contextmanager
 from PIL import Image, ImageChops, ImageStat
 
 THUMB = (96, 60)
+# Average strong changes over at least this many screenshot pixels. At the
+# default threshold it takes the equivalent of 386 black-to-white pixels.
+MIN_DETAIL_AREA = 256 * 256
 
 
 def fit_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
@@ -43,12 +46,31 @@ def diff_score(a: Image.Image | None, b: Image.Image) -> float:
     """Mean absolute difference of two gray thumbnails, 0..255. None -> 255."""
     if a is None:
         return 255.0
-    return float(ImageStat.Stat(ImageChops.difference(a, b)).mean[0])
+    delta = ImageChops.difference(a, b)
+    if delta.getbbox(alpha_only=False) is None:
+        return 0.0
+    return float(ImageStat.Stat(delta).mean[0])
+
+
+def _detail_changed(a: Image.Image, b: Image.Image, pixels: int, threshold: float) -> bool:
+    """Catch a control that gets lost in the whole-screen average."""
+    # Let a pointer leaving one spot cancel its arrival at another. Only this
+    # extra check ignores luma shifts of six or less, as in the Mac frame gate.
+    lighter = ImageChops.subtract(b, a).histogram()
+    darker = ImageChops.subtract(a, b).histogram()
+    net = sum(v * (lighter[v] - darker[v]) for v in range(7, 256))
+    samples = sum(lighter[7:]) + sum(darker[7:])
+    floor = b.width * b.height * MIN_DETAIL_AREA / pixels
+    return abs(net) >= threshold * max(samples, floor)
 
 
 class ChangeGate:
     """Keep a frame when it differs enough from the last kept frame, or when
-    `heartbeat_s` has passed so the model never works from a stale view."""
+    `heartbeat_s` has passed so the model never works from a stale view.
+
+    Either mean can trigger a change. The reported score remains the
+    whole-screen mean so existing frame measurements stay comparable.
+    """
 
     def __init__(self, threshold: float = 1.5, heartbeat_s: float = 2.0):
         self.threshold = threshold
@@ -67,6 +89,10 @@ class ChangeGate:
         th = thumbnail(img)
         score = diff_score(self.last_thumb, th)
         changed = score >= self.threshold
+        # Skip the detail check if even all differences together fall short.
+        pixels = img.width * img.height
+        if not changed and self.last_thumb is not None and score * pixels >= self.threshold * MIN_DETAIL_AREA:
+            changed = _detail_changed(self.last_thumb, th, pixels, self.threshold)
         heartbeat = self.last_kept_t is None or (t - self.last_kept_t) >= self.heartbeat_s
         keep = changed or heartbeat
         yield keep, changed, score
