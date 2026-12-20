@@ -108,6 +108,8 @@ mod app {
             token: Option<String>,
             brain: Option<StartedBrain>,
             note: String,
+            // A brain the tray did not start, which its saved Settings miss.
+            unapplied: bool,
         },
         BrainFailed(String),
         Line(String),
@@ -134,6 +136,8 @@ mod app {
         stdin: Arc<Mutex<Option<ChildStdin>>>,
         /// What the running client does (Talk and Live toggle their buttons).
         active: Option<t::Kind>,
+        /// On a brain this tray did not start, which its saved Settings miss.
+        reused: bool,
     }
 
     /// The hidden tray window, for WM_CLOSE and WM_DESTROY (which may come
@@ -417,13 +421,24 @@ mod app {
     fn start_brain_now() -> Result<Event, String> {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], PORT).into();
         let place = owner::place(addr, &|a| owner::listener(a, std::time::Duration::from_secs(1)))?;
+        let provider = load_provider();
+        let stt = load(t::stt_path(&app_data()));
         let (addr, moved) = match place {
             Place::Use(_) => {
+                // That brain keeps its own settings: say which saved ones it misses.
+                let has_key = t::KEY_ENVS.iter().any(|env| read_key(env).is_some());
+                let notice = t::reuse_notice(&provider, &stt, has_key);
+                let mut note = String::from("Using the Freefall brain already running on this computer.");
+                if let Some(n) = &notice {
+                    note.push_str("\r\n");
+                    note.push_str(n);
+                }
                 return Ok(Event::BrainReady {
                     url: owner::url(addr),
                     token: None,
                     brain: None,
-                    note: "Using the Freefall brain already running on this computer.".into(),
+                    note,
+                    unapplied: notice.is_some(),
                 });
             }
             Place::Start { addr, moved } => (addr, moved),
@@ -435,16 +450,10 @@ mod app {
         )?;
         let token = owner::random_hex()?;
         let mut cmd = brain::command(&python, addr, &token);
-        let provider = load_provider();
-        if !provider.is_empty() {
-            cmd.arg("--app-provider").arg(&provider);
-        }
-        // Push to talk: the speech-to-text the user named (a hosted one needs
-        // its key; whisper:small and friends run here once downloaded).
-        let stt = load(t::stt_path(&app_data()));
-        if !stt.is_empty() {
-            cmd.arg("--stt").arg(&stt);
-        }
+        // The planner, and for push to talk the speech-to-text the user named
+        // (a hosted one needs its key; whisper:small and friends run here once
+        // downloaded).
+        cmd.args(t::brain_settings_args(&provider, &stt));
         for env in t::KEY_ENVS {
             if let Some(key) = read_key(env) {
                 cmd.env(env, key);
@@ -467,6 +476,7 @@ mod app {
             token: Some(token),
             brain: Some(started),
             note,
+            unapplied: false,
         })
     }
 
@@ -928,6 +938,16 @@ mod app {
         }
     }
 
+    /// The Ready line. On a brain this tray did not start, it says so: the log
+    /// names the saved Settings that brain leaves out.
+    fn set_ready(app: &mut App) {
+        if app.reused {
+            set_status(app, t::REUSED_STATUS);
+        } else {
+            set_status(app, "Ready. Esc twice stops a task.");
+        }
+    }
+
     fn set_status(app: &mut App, s: &str) {
         app.status = s.to_string();
         set_text(item(app.task, ID_STATUS), s);
@@ -1090,16 +1110,19 @@ mod app {
                 token,
                 brain,
                 note,
+                unapplied,
             } => {
                 app.url = Some(url);
                 app.token = token;
                 app.brain = brain;
+                app.reused = unapplied;
                 for l in note.split("\r\n") {
                     append_log(app.task, l);
                 }
-                set_status(app, "Ready. Esc twice stops a task.");
+                set_ready(app);
             }
             Event::BrainFailed(e) => {
+                app.reused = false;
                 append_log(app.task, &format!("The brain did not start: {e}"));
                 set_status(app, "No brain: see the log, fix Settings, then Save.");
                 show(app.task);
@@ -1140,7 +1163,7 @@ mod app {
                 append_log(app.task, &s);
                 app.active = None;
                 set_buttons(app);
-                set_status(app, "Ready. Esc twice stops a task.");
+                set_ready(app);
             }
         }
     }
@@ -1357,6 +1380,7 @@ mod app {
                     running: Arc::new(Mutex::new(None)),
                     stdin: Arc::new(Mutex::new(None)),
                     active: None,
+                    reused: false,
                 })
             });
             append_log(

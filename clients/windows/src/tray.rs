@@ -215,6 +215,48 @@ pub fn stt_path(app_data: &Path) -> PathBuf {
     app_data.join("Freefall").join("tray-stt.txt")
 }
 
+/// The saved Settings a brain this tray starts is given: the planner and the
+/// push-to-talk speech-to-text, as its arguments (the keys go in its
+/// environment). Talk asks the running brain only for `--voice`.
+pub fn brain_settings_args(provider: &str, stt: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if !provider.is_empty() {
+        args.extend(["--app-provider".to_string(), provider.to_string()]);
+    }
+    if !stt.is_empty() {
+        args.extend(["--stt".to_string(), stt.to_string()]);
+    }
+    args
+}
+
+/// The status line while the tray uses a brain it did not start.
+pub const REUSED_STATUS: &str = "Ready, on a brain this tray did not start (see the log). Esc twice stops a task.";
+
+/// What a brain the tray did not start (one already listening) leaves out
+/// of the saved Settings: the tray gives them only to a brain it starts, so
+/// on a reused brain they do nothing until it is gone and the tray starts
+/// its own. None when nothing saved is left out.
+pub fn reuse_notice(provider: &str, stt: &str, has_key: bool) -> Option<String> {
+    let mut left = Vec::new();
+    if !provider.is_empty() {
+        left.push(format!("planner {provider}"));
+    }
+    if !stt.is_empty() {
+        left.push(format!("speech-to-text {stt}"));
+    }
+    if has_key {
+        left.push("saved keys".to_string());
+    }
+    if left.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Your saved Settings ({}) do not apply to this brain: the tray gives them only to a brain it starts. \
+         To use them, close the other Freefall that started this brain, then press Save in Settings.",
+        left.join(", ")
+    ))
+}
+
 /// The named mutex that keeps one tray app per user session. It is taken
 /// before the window check, so two launches at once cannot both start.
 pub const SINGLE_INSTANCE: &str = "Local\\FreefallTray";
@@ -634,5 +676,41 @@ mod tests {
         assert_eq!(set_start_at_sign_in(&mut e, tray, true), Err("access denied".into()));
         e.run = Some(sign_in_command(tray));
         assert_eq!(forget_sign_in(&mut e, tray), Err("access denied".into()));
+    }
+
+    #[test]
+    fn a_brain_the_tray_starts_gets_the_saved_planner_and_speech_to_text() {
+        assert_eq!(
+            brain_settings_args("openrouter:x/y", "whisper:small"),
+            ["--app-provider", "openrouter:x/y", "--stt", "whisper:small"]
+        );
+        assert_eq!(brain_settings_args("", "parakeet:v3"), ["--stt", "parakeet:v3"]);
+        assert_eq!(
+            brain_settings_args("ollama:qwen3.5", ""),
+            ["--app-provider", "ollama:qwen3.5"]
+        );
+        assert!(brain_settings_args("", "").is_empty());
+        // Talk names no speech-to-text of its own: the brain's is the one used.
+        let talk = client_args("ws://b", &req(Kind::Talk, "", "dry-run", "")).unwrap();
+        assert!(!talk.iter().any(|a| a == "--stt"));
+    }
+
+    #[test]
+    fn a_reused_brain_says_which_saved_settings_it_leaves_out() {
+        let n = reuse_notice("", "whisper:small", false).unwrap();
+        assert!(n.contains("(speech-to-text whisper:small)"), "{n}");
+        assert!(
+            n.contains("do not apply to this brain") && n.contains("then press Save in Settings"),
+            "{n}"
+        );
+        let n = reuse_notice("openrouter:x/y", "parakeet:v3", true).unwrap();
+        assert!(
+            n.contains("(planner openrouter:x/y, speech-to-text parakeet:v3, saved keys)"),
+            "{n}"
+        );
+        assert!(reuse_notice("", "", true).unwrap().contains("(saved keys)"));
+        // Nothing saved: nothing is left out, and no notice.
+        assert_eq!(reuse_notice("", "", false), None);
+        assert!(REUSED_STATUS.starts_with("Ready") && REUSED_STATUS.ends_with("Esc twice stops a task."));
     }
 }

@@ -496,6 +496,16 @@ def test_the_install_check_starts_the_tray_and_quits_it():
     assert "if ($Brains.Count -ne 1)" in CHECK
     assert CHECK.index("$Brain = Get-Process") < CHECK.index("PostMessageW($TrayWindow")
     assert "if (-not $Brain.WaitForExit(15000))" in CHECK
+    # The brain the tray starts is given the saved push-to-talk
+    # speech-to-text, as the tray's Settings save it.
+    assert (
+        'pub fn stt_path(app_data: &Path) -> PathBuf {\n    app_data.join("Freefall").join("tray-stt.txt")' in TRAY_RS
+    )
+    assert '$TraySttFile = Join-Path $env:APPDATA "Freefall\\tray-stt.txt"' in CHECK
+    assert '[System.IO.File]::WriteAllText($TraySttFile, "off")' in CHECK
+    assert "if ($BrainLine -notmatch '\\s--stt off(\\s|$)')" in CHECK
+    assert CHECK.index("WriteAllText($TraySttFile") < CHECK.index("Start-Process -FilePath $TrayLink.TargetPath")
+    assert "Remove-Item -LiteralPath $TraySttFile" in CHECK
     assert CHECK.count("-ne $Tray.Id)") == 2
     assert "if (-not [FreefallCheck.User32]::PostMessageW(" in CHECK
     assert 'lpszClassName: w!("FreefallTray")' in tray

@@ -11,7 +11,8 @@
     and "Freefall (tray)" at bin\freefall-tray.exe, which is there;
   - the tray started from that entry opens its task window, starts its own
     brain from the install folder (the status line says Ready, and the
-    brain's python is the tray's child), and its Quit closes the tray and
+    brain's python is the tray's child, given the saved push-to-talk
+    speech-to-text), and its Quit closes the tray and
     that brain (nothing from the install folder keeps running);
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
@@ -176,9 +177,18 @@ try {
   $TrayIdQuit = 4
   $TrayIdStatus = 5
   $BrainExe = Join-Path $InstallDir "brain\python\python.exe"
-  $Tray = Start-Process -FilePath $TrayLink.TargetPath -WorkingDirectory $InstallDir -PassThru
+  # A push-to-talk speech-to-text saved as the tray's Settings save it
+  # ("off", which needs no key and no download): the brain the tray starts
+  # must be given it.
+  $TraySttFile = Join-Path $env:APPDATA "Freefall\tray-stt.txt"
+  if (Test-Path -LiteralPath $TraySttFile) { throw "a tray speech-to-text setting is already saved at $TraySttFile" }
   $TrayClosed = $false
   try {
+    # Written and started inside the try: the finally removes the setting
+    # even if the tray cannot start.
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TraySttFile) | Out-Null
+    [System.IO.File]::WriteAllText($TraySttFile, "off")
+    $Tray = Start-Process -FilePath $TrayLink.TargetPath -WorkingDirectory $InstallDir -PassThru
     # Each wait has one deadline on a monotonic clock: every sleep and read
     # gets at most what is left of it, and a tray that exits ends the wait.
     $Watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -221,6 +231,9 @@ try {
     }
     $Brain = Get-Process -Id $Brains[0].ProcessId
     Write-Host "tray brain: $BrainExe ($($Brain.Id))"
+    $BrainLine = [string]$Brains[0].CommandLine
+    if ($BrainLine -notmatch '\s--stt off(\s|$)') { throw "the tray's brain was not given the saved speech-to-text: $BrainLine" }
+    Write-Host "tray brain speech-to-text: off, as saved"
     $TrayWindow = [FreefallCheck.User32]::FindWindowExW([IntPtr](-3), [IntPtr]::Zero, "FreefallTray", "Freefall tray")
     if ($TrayWindow -eq [IntPtr]::Zero) { throw "the installed tray has no tray window" }
     if ((Get-WindowPid $TrayWindow) -ne $Tray.Id) { throw "the Freefall tray window is not the started tray's (pid $(Get-WindowPid $TrayWindow), expected $($Tray.Id))" }
@@ -230,6 +243,7 @@ try {
     $TrayClosed = $true
     Write-Host "tray: started from its Start menu entry, opened its task window, started its own brain, closed it and the brain on Quit"
   } finally {
+    Remove-Item -LiteralPath $TraySttFile -Force -ErrorAction SilentlyContinue
     # Whatever happened, nothing from the install folder may stay running:
     # the uninstall cannot remove files in use. A leftover after a clean
     # Quit is a failure; after an earlier failure it is only stopped.
