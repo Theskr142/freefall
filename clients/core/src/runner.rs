@@ -1302,7 +1302,7 @@ mod tests {
         }));
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false).unwrap();
         drop(c);
         frames
     }
