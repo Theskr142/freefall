@@ -139,8 +139,9 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
-    async def fake_serve(host, port, cfg):
+    async def fake_serve(host, port, cfg, *, on_ready):
         seen.append(cfg.provider)
+        on_ready(port or 8799)
 
     async def fake_run(args, cfg):
         seen.append(cfg.provider)

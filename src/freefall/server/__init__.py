@@ -18,6 +18,7 @@ import secrets
 import struct
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -285,16 +286,22 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, *, on_ready: Callable[[int], None] | None = None):
     hub = Hub(cfg, owner_token=take_owner_token())
-    path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    path = socket_path(port) if port else None
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as listener:
+        if not port:
+            # The bridge looks up the control endpoint by the port we announce.
+            port = next(iter(listener.sockets)).getsockname()[1]
+            path = socket_path(port)
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
             try:
+                if on_ready is not None:
+                    on_ready(port)
                 await asyncio.Future()
             finally:
                 # Before the control server closes: it would wait for them.
