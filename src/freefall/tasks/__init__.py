@@ -109,6 +109,18 @@ class TaskStore:
         r = self.db.execute("SELECT id, title, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         return self._row(r) if r else None
 
+    def last_finished(self, limit: int) -> list[int]:
+        """The ids of the `limit` done tasks that finished last, latest first.
+        A task's finish is its last task_done history row, whose id only
+        grows, so two finishes in one clock tick keep their order; a task
+        queued long ago that finishes now counts as the latest."""
+        rows = self.db.execute(
+            "SELECT t.id FROM tasks t LEFT JOIN history h ON h.task_id = t.id AND h.kind = 'task_done'"
+            " WHERE t.status = 'done' GROUP BY t.id ORDER BY MAX(h.id) DESC, t.updated DESC, t.id DESC LIMIT ?",
+            (limit,),
+        )
+        return [r[0] for r in rows]
+
     def active(self) -> Task | None:
         r = self.db.execute(
             "SELECT id, title, status FROM tasks WHERE status='active' ORDER BY updated DESC"
