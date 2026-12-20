@@ -278,6 +278,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
 
 
 def test_spoken_type_preserves_the_area_code(offline, whisper, monkeypatch):  # noqa: F811
+    as_brain_host(monkeypatch, "macos")
     # The fixture supplies speech. The fake recognizer supplies a formatted number.
     whisper.text = 'Type "Call (212) 555-0147" [BLANK_AUDIO]'
 
