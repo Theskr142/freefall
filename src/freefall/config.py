@@ -539,6 +539,30 @@ def _service(spec: str) -> tuple[str, ...]:
     return (vendor,)
 
 
+def _missing_link(path: Path) -> Path | None:
+    """The link that makes `path` unreachable: the nearest of `path` and the
+    folders above it that is there itself, when it is a symlink or junction
+    whose target is gone (a removed drive, an offline synced folder). None
+    when that nearest part is a real file or folder, so the path is simply
+    missing below it."""
+    import stat
+
+    for part in (path, *path.parents):
+        try:
+            info = os.lstat(part)
+        except OSError:
+            continue
+        # Junctions and their reparse tags exist on Windows only: the stat
+        # module has no IO_REPARSE_TAG_MOUNT_POINT on macOS or Linux.
+        junction = False
+        if sys.platform == "win32":
+            junction = info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        if (stat.S_ISLNK(info.st_mode) or junction) and not os.path.exists(part):
+            return part
+        return None
+    return None
+
+
 def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
     """The app's planner choice against the one the user wrote (public #1276).
     The user's model wins on the service the app chose: the app's Local
@@ -584,6 +608,17 @@ def _read_config(
     for p in paths:
         if not p.is_file():
             if path is None:
+                # No user config means the defaults, but one behind a link that
+                # points nowhere is a config that is away: loading the hosted
+                # defaults in its place would quietly drop the user's choices.
+                # A cloned repo's ./freefall.toml cannot stop Freefall this way.
+                link = _missing_link(p) if p != CWD_CONFIG else None
+                if link is not None:
+                    where = "it links" if link == p else f"{link} links"
+                    raise ConfigError(
+                        f"cannot read config {p}: {where} to a place that is not there"
+                        " (reconnect it or remove the link)"
+                    )
                 continue
             # An explicit --config that is a directory, a device or a FIFO is
             # not a config file: /dev/zero never ends (MemoryError) and a FIFO
