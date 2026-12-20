@@ -537,8 +537,23 @@ def leak_needles(root: Path = ROOT, home: str | None = None) -> list[bytes]:
 PACKAGE = "freefall"
 
 
-def _files(top: Path) -> list[Path]:
-    return [p for p in top.rglob("*") if p.is_file() and not p.is_symlink()] if top.is_dir() else []
+def _files(top: Path, *, exclude: Path | None = None) -> list[Path]:
+    def unreadable(error: OSError) -> None:
+        # An incomplete inventory could silently omit a file we built.
+        raise error
+
+    if not top.is_dir():
+        return []
+    files = []
+    for directory, dirs, names in os.walk(top, onerror=unreadable):
+        folder = Path(directory)
+        if exclude is not None and folder == exclude.parent and exclude.name in dirs:
+            dirs.remove(exclude.name)
+        for name in names:
+            path = folder / name
+            if path.is_file() and not path.is_symlink():
+                files.append(path)
+    return files
 
 
 def own_files(app: Path) -> list[Path]:
@@ -550,7 +565,8 @@ def own_files(app: Path) -> list[Path]:
     Stops when a group is missing, so a renamed folder cannot empty the check."""
     contents = app / "Contents"
     runtime = app / BRAIN_DIR / "python"
-    outside = [p for p in _files(contents) if runtime not in p.parents]
+    # Prune only the ownership walk. leaks() still reads the whole bundle.
+    outside = _files(contents, exclude=runtime)
     binaries = [p for p in outside if contents / "MacOS" in p.parents]
     sites = sorted(runtime.glob("lib/python*/site-packages"))
     package = [p for s in sites for p in _files(s / PACKAGE)]
