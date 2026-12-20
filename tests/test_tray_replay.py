@@ -1,4 +1,4 @@
-"""Synthetic records only. Never start a tray or access a desktop here."""
+"""Synthetic records and controls only. Never start a tray or access a desktop here."""
 
 import json
 import shutil
@@ -45,6 +45,45 @@ Set-StrictMode -Version Latest
             f"catch {{ $ok = $false }}\nif ($ok -ne ${str(passed).lower()}) {{ throw 'case {i}' }}\n"
             for i, (_, expected, passed) in enumerate(cases)
         ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", check, REPLAY],
+        check=True,
+        timeout=20,
+    )
+
+
+@pytest.mark.skipif(not SHELL, reason="needs PowerShell")
+def test_tray_replay_finds_a_nonempty_static_and_checks_its_text(tmp_path):
+    check = tmp_path / "question.ps1"
+    check.write_text(
+        r"""param($Helper)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. $Helper
+# Same managed string parameter as the installer. A blank icon precedes
+# the disclosure, which cannot match an empty title filter.
+Add-Type -Namespace FreefallCheck -Name User32 -MemberDefinition @"
+public static IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title) {
+    if (parent != (IntPtr)10 || cls != "Static") throw new Exception("wrong lookup");
+    if (after == IntPtr.Zero) return (IntPtr)11;
+    if (after == (IntPtr)11 && title == null) return (IntPtr)12;
+    return IntPtr.Zero;
+}
+"@
+function Read-ReplayText([IntPtr] $Window) {
+    if ($Window -eq [IntPtr]12) { return "Local only.`n`nStart?" }
+    return ""
+}
+Assert-ReplayQuestion ([IntPtr]10) "Local only. Start?"
+try {
+    Assert-ReplayQuestion ([IntPtr]10) "Some other recipients. Start?"
+    throw "unexpected disclosure accepted"
+} catch {
+    if ($_.Exception.Message -notlike "sharing disclosure differs*") { throw }
+}
+""",
         encoding="utf-8",
     )
     subprocess.run(

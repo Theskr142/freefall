@@ -20,6 +20,23 @@ function Assert-ReplayTasks([string] $Directory, [int] $Expected) {
   if ($Count -ne $Expected) { throw "expected $Expected completed dry runs, saw $Count" }
 }
 
+function Assert-ReplayQuestion([IntPtr] $Dialog, [string] $Question) {
+  # A PowerShell $null passed to a string parameter can become an empty
+  # title filter. Pass a null pointer to include controls with text, then
+  # require the exact disclosure before answering the sharing question.
+  $Body = [IntPtr]::Zero
+  $HasText = $false
+  for ($i = 0; $i -lt 4; $i++) {
+    $Body = [FreefallCheck.User32]::FindWindowExW($Dialog, $Body, "Static", [NullString]::Value)
+    if ($Body -eq [IntPtr]::Zero) { break }
+    $Text = (Read-ReplayText $Body) -replace '\s+', ' '
+    if ($Text -ceq $Question) { return }
+    if ($Text) { $HasText = $true }
+  }
+  if (!$HasText) { throw "no disclosure text found in the sharing dialog" }
+  throw "sharing disclosure differs from the expected local dry-run text"
+}
+
 function Invoke-TrayReplay {
   if ($env:RUNNER_ENVIRONMENT -ne "github-hosted" -or $env:GITHUB_REPOSITORY -ne "Theskr142/freefall" -or
       $env:GITHUB_WORKFLOW -ne "Windows build") { throw "tray replay requires the hosted fork build" }
@@ -77,15 +94,10 @@ function Invoke-TrayReplay {
     Wait-Replay "sharing question" { (Get-TaskPrompt) -ne [IntPtr]::Zero }
     $Dialog = Get-TaskPrompt
     if ($Dialog -eq [IntPtr]::Zero) { throw "sharing question disappeared" }
-    $Body = [FreefallCheck.User32]::FindWindowExW($Dialog, [IntPtr]::Zero, "Static", $null)
-    for ($i = 0; $i -lt 4 -and $Body -ne [IntPtr]::Zero; $i++) {
-      if (((Read-ReplayText $Body) -replace '\s+', ' ') -ceq $Question) { break }
-      $Body = [FreefallCheck.User32]::FindWindowExW($Dialog, $Body, "Static", $null)
-    }
-    if ($i -ge 4 -or $Body -eq [IntPtr]::Zero -or (Read-ReplayText $Dialog) -cne "Freefall" -or
-        (Get-TaskPrompt) -ne $Dialog -or !(Read-ReplayText $Log).Contains("> $Request")) {
-      throw "unexpected disclosure for $Request"
-    }
+    if ((Read-ReplayText $Dialog) -cne "Freefall") { throw "wrong dialog title for $Request" }
+    Assert-ReplayQuestion $Dialog $Question
+    if ((Get-TaskPrompt) -ne $Dialog) { throw "sharing dialog changed for $Request" }
+    if (!(Read-ReplayText $Log).Contains("> $Request")) { throw "missing request in tray log for $Request" }
     $Answer = if ($Control) { 6 } else { 7 } # IDYES for the dry-run control only, otherwise IDNO
     $Button = [FreefallCheck.User32]::GetDlgItem($Dialog, $Answer)
     if ($Button -eq [IntPtr]::Zero -or ![FreefallCheck.User32]::PostMessageW($Dialog, 0x0111, [IntPtr]$Answer, $Button)) {
