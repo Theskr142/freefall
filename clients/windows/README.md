@@ -27,14 +27,6 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
-In Background mode, if Windows reports that an element takes no text
-before an insert starts, Freefall waits up to five seconds for a newer
-frame and an updated or reconfirmed element list. If either is missing,
-the task stops. Otherwise the planner can choose a different field on
-its next turn. The client never automatically resends
-the text. An error during the write still stops the task because some
-text may already have reached the app.
-
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
@@ -74,6 +66,14 @@ Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
+
+In Background mode, if Windows reports that an element takes no text
+before an insert starts, Freefall waits up to five seconds for a newer
+frame and an updated or reconfirmed element list. If either is missing,
+the task stops. Otherwise the planner can choose a different field on
+its next turn. The client never automatically resends
+the text. An error during the write still stops the task because some
+text may already have reached the app.
 
 Drive mode needs a consent UI the headless binary does not have, so
 `freefall-windows` refuses `--mode drive` today (TODO in
