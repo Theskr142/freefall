@@ -78,13 +78,43 @@ def _wait_readable(fd: int, remaining: float) -> bool:
 
 
 def _wait_readable_windows(fd: int, remaining: float) -> bool:
-    """A pipe is not a socket, so select() cannot wait on it, but its read
-    handle is signalled when there are bytes or the other end has closed."""
+    """Whether a Windows pipe has something to read within `remaining` seconds.
+
+    A pipe is not a socket, so select() cannot wait on it. Its read handle is
+    not signalled for "bytes are here" either: WaitForSingleObject returns as
+    soon as no read is pending, so the wait reports readable, and the read
+    behind it then blocks on an empty pipe past the deadline. PeekNamedPipe
+    answers the question that matters, how many bytes are waiting, so poll it
+    until there are some or the deadline passes."""
     import ctypes
     import msvcrt
+    from ctypes import wintypes
 
-    handle = msvcrt.get_osfhandle(fd)
-    return ctypes.windll.kernel32.WaitForSingleObject(handle, max(0, int(remaining * 1000))) == 0  # WAIT_OBJECT_0
+    kernel32 = ctypes.windll.kernel32
+    peek = kernel32.PeekNamedPipe
+    peek.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    peek.restype = wintypes.BOOL
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    deadline = time.monotonic() + max(0.0, remaining)
+    while True:
+        available = wintypes.DWORD(0)
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            # Not a pipe, or a pipe with no other end left: let the read answer.
+            # A closed pipe reads as EOF, which _read_fd reports as one.
+            return True
+        if available.value:
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(_POLL_S, left))
 
 
 def _read_fd(fd: int, deadline: float, encoding: str) -> str:

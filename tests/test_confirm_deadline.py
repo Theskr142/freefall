@@ -155,6 +155,89 @@ def test_a_pipe_that_never_answers_expires(monkeypatch):
         os.close(write_fd)
 
 
+def windows_pipe(monkeypatch, waiting: list[int]):
+    """A Windows pipe as the wait sees it: a handle, and PeekNamedPipe reporting
+    how many bytes are waiting (the last answer repeats once the list runs out)."""
+    import ctypes as real_ctypes
+
+    def peek(handle, buffer, size, read, available, left):
+        available._obj.value = waiting.pop(0) if len(waiting) > 1 else waiting[0]
+        return 1
+
+    kernel32 = types.SimpleNamespace(PeekNamedPipe=peek)
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+
+
+def test_the_windows_pipe_wait_reads_the_bytes_that_are_waiting(monkeypatch):
+    """The wait polls PeekNamedPipe's byte count, so an empty pipe is not
+    reported readable: nothing reads and blocks on it before there are bytes."""
+    windows_pipe(monkeypatch, [0, 0, 7])
+    started = time.monotonic()
+    assert terminal._wait_readable_windows(0, 1.0) is True
+    assert time.monotonic() - started < 1.0
+
+
+def test_the_windows_pipe_wait_gives_up_at_the_deadline(monkeypatch):
+    """A pipe that stays empty is not readable, and the wait returns at the
+    deadline rather than holding it."""
+    windows_pipe(monkeypatch, [0])
+    started = time.monotonic()
+    assert terminal._wait_readable_windows(0, 0.2) is False
+    took = time.monotonic() - started
+    assert 0.15 <= took < 2.0, f"waited {took:.2f} s for a 0.2 s deadline"
+
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="a redirected stdin on Windows needs Windows")
+
+
+@windows_only
+def test_a_redirected_windows_stdin_that_never_writes_expires():
+    """The wait asks the pipe how many bytes are waiting, not whether its handle
+    is signalled: a pipe the parent keeps open and never writes to must expire
+    at the deadline instead of blocking the read behind it. This runs the prompt
+    in a child process whose stdin is that pipe, which is what a redirected
+    stdin looks like on Windows."""
+    script = (
+        "import time\n"
+        "from freefall.safety import terminal\n"
+        "started = time.monotonic()\n"
+        "try:\n"
+        "    terminal.ask_line('Approve? ', timeout=0.5)\n"
+        "except TimeoutError:\n"
+        "    print('expired %.2f' % (time.monotonic() - started))\n"
+        "else:\n"
+        "    print('answered')\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,  # kept open and never written to, so the pipe never answers
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    read = {}
+
+    def collect() -> None:
+        read["out"] = proc.stdout.read()
+        read["err"] = proc.stderr.read()
+        proc.wait()
+
+    reader = threading.Thread(target=collect, daemon=True)
+    reader.start()
+    finished = reader.join(timeout=20) is None
+    if not finished:
+        proc.kill()
+        reader.join(timeout=5)
+    try:
+        assert finished, "the prompt never returned: a pipe that never wrote blocked the read"
+        assert read["out"].startswith("expired "), (read["out"], read["err"])
+        took = float(read["out"].split()[1])
+        assert took < 5.0, f"the prompt took {took:.2f} s with a 0.5 s deadline"
+    finally:
+        proc.stdin.close()
+
+
 @posix_only
 def test_a_redirected_windows_stream_that_never_answers_expires(monkeypatch):
     """Windows has no select on a pipe, so the wait goes on the handle itself.
