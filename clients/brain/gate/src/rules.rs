@@ -11,7 +11,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::deny::{ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_deny_text};
+use crate::agent::{join_continuations, starts_freefall_agent};
+use crate::deny::{
+    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
+    windows_deny_text,
+};
 
 /// The client's OS (session.create `platform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,19 +324,50 @@ impl Rules {
         None
     }
 
+    /// `text_rules`: the deny and agent rules for typed text. The deny check
+    /// also reads the text joined the shell's way after a backslash before a
+    /// line break (`su\` Return `do ls` is `sudo ls`).
+    pub fn text_rules(&self, text: &str) -> Option<Verdict> {
+        // An engine error while joining denies, as every deny check does.
+        let joined_denied = match join_continuations(text) {
+            Some(joined) => joined != text && deny_text(&normalize_for_deny(&joined)),
+            None => true,
+        };
+        // The Windows check reads the raw text: normalize_for_deny drops
+        // backslashes, which are path separators on Windows.
+        if deny_text(&normalize_for_deny(text))
+            || joined_denied
+            || (self.platform == Platform::Windows && windows_deny_text(text))
+        {
+            return Some(Verdict::new(Action::Deny, "dangerous shell text"));
+        }
+        let agent = starts_freefall_agent(text);
+        if agent == Some(Action::Deny) {
+            return Some(Verdict::new(
+                Action::Deny,
+                "starts another Freefall agent with its checks off",
+            ));
+        }
+        // After the agent deny, as in Python: "sc stop WinDefend && freefall
+        // run --yes-live" is refused, not asked.
+        if self.platform == Platform::Windows && windows_asks(text) {
+            return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
+        }
+        match agent {
+            Some(_) => Some(Verdict::new(Action::Confirm, "starts another Freefall agent")),
+            // A $'...' anywhere whose escape spells a letter or digit, as in
+            // $'\x73'udo, asks, whatever the quoting around it.
+            None if ansi_c_spells_command(text) => Some(Verdict::new(Action::Confirm, ESCAPED_REASON)),
+            None => None,
+        }
+    }
+
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
             let text = cmd.text.as_deref().unwrap_or("");
-            // The Windows check reads the raw text: normalize_for_deny drops
-            // backslashes, which are path separators on Windows.
-            if deny_text(&normalize_for_deny(text)) || (self.platform == Platform::Windows && windows_deny_text(text)) {
-                return Some(Verdict::new(Action::Deny, "dangerous shell text"));
-            }
-            // A command spelled in escape codes ($'\x73'udo) asks, whatever
-            // the quoting around it.
-            if ansi_c_spells_command(text) {
-                return Some(Verdict::new(Action::Confirm, ESCAPED_REASON));
+            if let Some(v) = self.text_rules(text) {
+                return Some(v);
             }
             if has_line_break(text) {
                 // Typing this presses Return mid-text in whatever app has focus.
@@ -650,6 +685,111 @@ mod tests {
             ..Command::default()
         });
         assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn text_rules_join_continuations_and_gate_agent_commands() {
+        let mac = Rules::new(Platform::Macos);
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        let check = |text: &str| {
+            let v = mac.rule_check(&typed(text), &[]).unwrap();
+            (v.action, v.reason)
+        };
+        let shell = (Action::Deny, "dangerous shell text".to_string());
+        assert_eq!(check("su\\\ndo ls"), shell);
+        assert_eq!(check("su\\\r\ndo ls"), shell);
+        // Dangerous shell text wins over an agent that only asks.
+        assert_eq!(check("freefall run --live --text hi; rm -rf ~"), shell);
+
+        // Checks off: refused, also with confirmations off.
+        let off = typed("freefall run --live --yes-live --text hi");
+        let v = mac.rule_check(&off, &[]).unwrap();
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Deny, "starts another Freefall agent with its checks off")
+        );
+        assert_eq!(mac.without_confirmations(&off, v.clone(), &[]), v);
+
+        // Any other agent command asks, and runs with confirmations off.
+        let ask = typed("freefall run --text hi");
+        let v = mac.rule_check(&ask, &[]).unwrap();
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Confirm, "starts another Freefall agent")
+        );
+        let v = mac.without_confirmations(&ask, v, &[]);
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Allow, "starts another Freefall agent (confirmations off)")
+        );
+    }
+
+    #[test]
+    fn changes_to_microsoft_defender_ask_on_windows_only() {
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        let win = Rules::new(Platform::Windows);
+        let mac = Rules::new(Platform::Macos);
+        for text in [
+            "Set-MpPreference -MAPSReporting 0",
+            "Set-MpPreference -PUAProtection 0",
+            "Set-MpPreference -PUAProtection Disabled",
+            "Set-MpPreference -EnableControlledFolderAccess Disabled",
+            "Set-MpPreference -SubmitSamplesConsent NeverSend",
+            "Set-MpPreference -HighThreatDefaultAction Allow",
+            "Set-MpPreference -SevereThreatDefaultAction 6",
+            "Add-MpPreference -AttackSurfaceReductionOnlyExclusions C:\\x",
+            "Add-MpPreference -ControlledFolderAccessAllowedApplications C:\\x.exe",
+            "Set-MpPreference -DisableRealtimeMonitoring $false",
+            "Set-MpPreference -DefinitionUpdatesChannel Broad",
+            "Set-MpPreference -SignatureUpdateInterval 4 -Debug",
+            "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" /v DisableAntiSpyware /t REG_DWORD /d 1 /f",
+            "Set-ItemProperty -Path \"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" -Name DisableAntiSpyware -Value 1",
+            "New-ItemProperty -Path \"HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Features\" -Name TamperProtection -Value 0",
+            "Invoke-CimMethod -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -MethodName Set",
+            "wmic /namespace:\\\\root\\Microsoft\\Windows\\Defender path MSFT_MpPreference call Set",
+            "sc stop WinDefend",
+            "sc config WinDefend start= disabled",
+            "Stop-Service WinDefend",
+            "Set-Service -Name WinDefend -StartupType Disabled",
+            "net stop WinDefend",
+        ] {
+            let v = win.rule_check(&typed(text), &[]).unwrap();
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Confirm, DEFENDER_REASON),
+                "{text}"
+            );
+            assert!(
+                mac.rule_check(&typed(text), &[])
+                    .is_none_or(|v| v.reason != DEFENDER_REASON),
+                "{text}"
+            );
+        }
+        // The agent deny goes first, as in Python.
+        for text in [
+            "Set-MpPreference -MAPSReporting 0; freefall run --live --yes-live x",
+            "sc stop WinDefend && freefall run --yes-live x",
+        ] {
+            let v = win.rule_check(&typed(text), &[]).unwrap();
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Deny, "starts another Freefall agent with its checks off"),
+                "{text}"
+            );
+        }
+        // A Defender change asks before an agent command that only asks.
+        let v = win
+            .rule_check(&typed("sc stop WinDefend && freefall run --text hi"), &[])
+            .unwrap();
+        assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, DEFENDER_REASON));
     }
 
     /// $'...' inside $(...), `...`, ${...} and here-documents, wherever they
