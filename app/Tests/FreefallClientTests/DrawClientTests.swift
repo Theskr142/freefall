@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -147,6 +148,101 @@ import Testing
         let text = "Sends to the whole team."
         let body = DrawMetrics.textSize(text, font: DrawMetrics.cardFont, width: DrawMetrics.cardWidth - 36).height
         #expect(DrawMetrics.cardSize(text, icon: nil).height == body + 22 + DrawMetrics.cardHeader)
+    }
+
+    @Test func aFinishedStrokeStaysQuietButStillReportsMoves() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: .zero, points: [.zero, CGPoint(x: 30, y: 20)])
+        let ink = DrawItem(spec: DrawSpec(shape: .pen, id: "mark", keep: true), place: place, start: 1, drawTime: 2, window: 42)
+        try store.add(ink)
+        store.tick(1)
+        store.tick(2)
+        #expect(ink.progress(at: store.now) == 0.5)
+        store.tick(3)
+        #expect(ink.progress(at: store.now) == 1)
+
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        store.move(window: 42, dx: 5, dy: 0, at: 4)
+        var changes = 0
+        let observation = store.objectWillChange.sink { _ in changes += 1 }
+        defer { observation.cancel() }
+        for i in 1...120 { store.tick(4 + Double(i) / 60) }
+        #expect(changes == 0)
+        #expect(events == [DrawEvent(kind: .moved, ids: ["mark"], byUser: false)])
+        store.hover = ink.id
+        #expect(changes > 0)
+    }
+
+    @Test func animationPublishesTimeButOnlyExpiryChangesTheBoard() throws {
+        let store = DrawingStore()
+        let line = DrawItem(spec: DrawSpec(shape: .stroke), place: DrawPlacement(rect: .zero), start: 0, drawTime: 2)
+        try store.add(line)
+        var boards = 0
+        let observation = store.$board.dropFirst().sink { _ in boards += 1 }
+        defer { observation.cancel() }
+        store.tick(0)
+        store.tick(1)
+        #expect(line.progress(at: store.now) == 0.5)
+        store.tick(line.until + DrawItem.fadeOut / 2)
+        #expect(abs(line.opacity(at: store.now) - 0.5) < 1e-9)
+        #expect(boards == 0)
+        store.tick((line.until + DrawItem.fadeOut).nextUp)
+        #expect(boards == 1)
+        #expect(store.items.isEmpty)
+    }
+
+    @Test func anInstantShapeStillFadesInAndExpiresAfterItsLastFrame() throws {
+        let store = DrawingStore()
+        let box = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: .zero), start: 0, life: 2, drawTime: 0)
+        try store.add(box)
+        store.tick(0)
+        store.tick(DrawItem.fadeIn / 2)
+        #expect(box.opacity(at: store.now) == 0.5)
+        store.tick(1)
+        store.tick(1.5)
+        #expect(store.now == 1)
+        store.tick(box.until + DrawItem.fadeOut / 2)
+        #expect(abs(box.opacity(at: store.now) - 0.5) < 1e-9)
+        let end = box.until + DrawItem.fadeOut
+        store.tick(end)
+        #expect(store.items.count == 1)
+        store.tick(end.nextUp)
+        #expect(store.items.isEmpty)
+    }
+
+    @Test func cardsKeepReceivingFramesForPointerPlacement() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: .zero)
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true), place: place, start: 0))
+        for shape in [DrawShape.card, .answer] {
+            let card = DrawItem(spec: DrawSpec(shape: shape, text: "Next"), place: place, start: 0)
+            try store.add(card)
+            store.tick(1)
+            store.tick(2)
+            #expect(store.now == 2)
+            store.dismiss(id: card.id)
+        }
+    }
+
+    @Test func aDelayedStrokeCanStartBesideASettledBox() throws {
+        let store = DrawingStore()
+        let place = DrawPlacement(rect: .zero)
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true), place: place, start: 0))
+        store.tick(1)
+        let stroke = DrawItem(spec: DrawSpec(shape: .stroke), place: place, start: 3, drawTime: 2)
+        try store.add(stroke)
+        store.tick(2)
+        store.tick(4)
+        #expect(stroke.progress(at: store.now) == 0.5)
+        store.tick(5)
+        store.tick(6)
+        #expect(store.now == 5)
+        store.tick(4)
+        #expect(stroke.progress(at: store.now) == 0.5)
+        store.tick(100)
+        #expect(store.items.count == 1)
+        #expect(store.items.first?.spec.shape == .box)
     }
 
     @Test func movedIsSentOncePerDrawingAfterItSettles() throws {

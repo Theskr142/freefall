@@ -5,6 +5,7 @@ import SwiftUI
 /// Every drawing on screen (docs/draw.md). Main thread only.
 public final class DrawingStore: ObservableObject {
     @Published public private(set) var board = DrawBoard()
+    /// Time used to render the drawings. A fully drawn shape can hold its frame.
     @Published public private(set) var now: Double = 0
     /// The drawing under the pointer (shows its close button).
     @Published public var hover: String?
@@ -119,13 +120,21 @@ public final class DrawingStore: ObservableObject {
         if items.contains(where: { $0.name == nil }) { onEvent?(DrawEvent(kind: .moved, byUser: false)) }
     }
 
-    /// One frame: advance the clock, drop faded drawings.
+    /// One frame: settle moves, advance animations and drop faded drawings.
     func tick(_ t: Double) {
         settleMoves(at: t)
-        guard !board.items.isEmpty else { return }
-        let before = board.items.count
-        board.expire(at: t)
-        if board.items.count != before {
+        let items = board.items
+        guard !items.isEmpty else { return }
+        // Publish the final stroke and fade-in frame before resting. Cards
+        // still need frames because their placement depends on the pointer.
+        let previous = now
+        if t >= previous, items.allSatisfy({
+            !$0.isCard && previous - $0.start >= max($0.drawTime, DrawItem.fadeIn) && t < $0.until
+        }) { return }
+        // Even a no-op mutating call publishes the board. An animation only
+        // needs the new time until there is actually something to remove.
+        if items.contains(where: { $0.gone(at: t) }) {
+            board.expire(at: t)
             let ids = Set(board.items.map(\.id))
             for k in Array(elements.keys) where !ids.contains(k) { elements[k] = nil }
             for k in Array(cardFrames.keys) where !ids.contains(k) { cardFrames[k] = nil }
