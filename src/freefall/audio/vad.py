@@ -24,7 +24,17 @@ def rms_dbfs(pcm: bytes) -> float:
     s.frombytes(pcm[: len(pcm) // 2 * 2])
     if not s:
         return -120.0
-    acc = sum(x * x for x in s) / len(s)
+    if hasattr(math, "sumprod"):
+        # Short integer sums are faster on loud PCM on Windows. Divide only once
+        # so the final partial block has the same weight per sample.
+        block_size = 80
+        energy = 0
+        for i in range(0, len(s), block_size):
+            block = s[i : i + block_size]
+            energy += math.sumprod(block, block)
+    else:  # Python 3.11
+        energy = sum(x * x for x in s)
+    acc = energy / len(s)
     if acc <= 0:
         return -120.0
     return 20 * math.log10(math.sqrt(acc) / 32768.0)
