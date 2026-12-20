@@ -339,7 +339,10 @@ class Bench:
         if planner.startswith("fake:fixture"):
             from .providers.fake import FakeProvider
 
-            session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
+            def fixture_provider(spec, config=None, platform=None):
+                return FakeProvider("fixture", script=self.planner_scripts)
+
+            session_mod.get_provider = fixture_provider
         self.cfg.provider = planner
         await self.fixture_up()
         tag = mode if client == "headless" else f"{mode}-{client}"

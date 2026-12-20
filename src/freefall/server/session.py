@@ -1010,7 +1010,7 @@ class Session:
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or get_provider(provider or cfg.provider, cfg, self.platform),
             decider=decision,
             ring=self.ring,
             executor=sink,

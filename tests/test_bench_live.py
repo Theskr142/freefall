@@ -2,10 +2,11 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from brain_host import as_brain_host
 from freefall import bench_live
 from freefall.audio.sources import write_wav
 from freefall.commands import Command, parse_all
@@ -227,6 +228,34 @@ def test_overlay_client_runs_the_same_client_with_the_companion():
     assert bench.client_args("overlay") == headless + ["--overlay"]
     with pytest.raises(ValueError, match="unknown client"):
         bench.client_args("app")
+
+
+def test_fixture_planner_accepts_the_session_platform(monkeypatch, tmp_path):
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "windows")
+    bench = make_bench(tmp_path)
+    bench.cfg.decider = "fake"
+    bench.planner_scripts = ['done "fixture result"\n']
+    session = Session(bench.cfg)
+    session.platform = "windows"
+    proc = Mock(returncode=None, wait=AsyncMock())
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock())
+    monkeypatch.setattr(bench, "client_up", AsyncMock(return_value=(proc, session, Mock())))
+
+    async def check_planner(s):
+        provider = s.brain(planning=True).provider
+        assert provider.scripts == bench.planner_scripts
+        raise bench_live.GuardTripped("offline test")
+
+    monkeypatch.setattr(bench_live, "assert_private", check_planner)
+    try:
+        result = asyncio.run(
+            bench.run_one("planner", 1, b"", 24000, (0, 0), live_provider="", planner="fake:fixture", timeout_s=1)
+        )
+        assert result.guard_tripped == "offline test"
+    finally:
+        session.tasks.close()
 
 
 def test_bench_runs_each_client_and_writes_the_summary(monkeypatch, tmp_path):

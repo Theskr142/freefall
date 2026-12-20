@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..platforms import resolve_platform
 from ._http import sse_json
 from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
@@ -155,6 +156,7 @@ def action_to_lines(
     *,
     width: int,
     height: int,
+    platform: str | None = None,
     require_confirmation_blocks: bool = True,
 ) -> list[str]:
     """Convert one Gemini Computer Use function call into Freefall command lines.
@@ -260,7 +262,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press ctrl+a" if sys.platform == "win32" else "press cmd+a")
+            lines.append("press cmd+a" if resolve_platform(platform) == "macos" else "press ctrl+a")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:
@@ -424,6 +426,7 @@ class GeminiComputerUseProvider:
         base_url: str = DEFAULT_BASE_URL,
         *,
         environment: str = DEFAULT_ENVIRONMENT,
+        platform: str | None = None,
         default_width: int = 1280,
         default_height: int = 800,
         excluded_predefined_functions: Sequence[str] = (),
@@ -436,6 +439,7 @@ class GeminiComputerUseProvider:
         self._key = api_key
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.environment = environment
+        self.platform = platform
         self.default_width = default_width
         self.default_height = default_height
         self.excluded_predefined_functions = tuple(excluded_predefined_functions)
@@ -527,6 +531,7 @@ class GeminiComputerUseProvider:
                                     fc.get("args"),
                                     width=width,
                                     height=height,
+                                    platform=self.platform,
                                     require_confirmation_blocks=self.require_confirmation_blocks,
                                 )
                                 for line in lines:
@@ -561,9 +566,10 @@ class GeminiComputerUseProvider:
             return
 
 
-def create(model: str, config: Any) -> GeminiComputerUseProvider:
+def create(model: str, config: Any, *, platform: str | None = None) -> GeminiComputerUseProvider:
     return GeminiComputerUseProvider(
         model=model or DEFAULT_MODEL,
+        platform=platform,
         api_key=config.api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
     )

@@ -54,7 +54,7 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     raise ValueError(f"{module.__name__} has no create() or *{suffix} class")
 
 
-def get_provider(spec: str, config: Config | None = None) -> Provider:
+def get_provider(spec: str, config: Config | None = None, platform: str | None = None) -> Provider:
     config = config or Config()
     vendor, model = split_spec(spec)
     mod_name = VENDORS.get(vendor)
@@ -67,4 +67,6 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     except ModuleNotFoundError as exc:
         raise ConfigError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
+    if mod_name == "gemini_computer_use" and platform is not None:
+        extra["platform"] = platform
     return instantiate(module, "Provider", model, config, **extra)
