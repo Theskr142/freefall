@@ -371,6 +371,12 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     assert!(brain.idle(), "nothing sent after the guard tripped");
     assert_eq!(*h.grabs.borrow(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "type \"hello\"", "seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["error"], json!("stale_target"));
 }
 
 #[test]
