@@ -544,6 +544,18 @@ def load_config(
     """Built-in defaults, then the config files, the environment and
     `overrides`. `app_provider` is the planner the app chose (`serve
     --app-provider`): see `_app_provider`."""
+    cfg = _read_config(path, overrides, app_provider)
+    # Expand the winning values once, regardless of which source set them.
+    cfg.data_dir = os.path.expanduser(cfg.data_dir)
+    cfg.runs_dir = os.path.expanduser(cfg.runs_dir)
+    return cfg
+
+
+def _read_config(
+    path: str | Path | None,
+    overrides: dict[str, Any] | None,
+    app_provider: str | None,
+) -> Config:
     cfg = Config()
     named: set[str] = set()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS

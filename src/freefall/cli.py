@@ -1524,7 +1524,8 @@ def cmd_replay(args) -> int:
             safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
             print(safe, file=file)
 
-    path = Path(args.run)
+    # A quoted path can reach the command with a literal leading tilde.
+    path = Path(os.path.expanduser(args.run))
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
         return 1
