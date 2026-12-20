@@ -5,6 +5,10 @@ rem Windows client in its default mode, dry-run: nothing is clicked or typed.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
+rem This is an interactive shortcut. Never ignore CLI flags and start
+rem a different task with the default provider. Also reject an empty "".
+if not "%~1"=="" goto unsupported_args
+if not "%1"=="" goto unsupported_args
 title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
@@ -58,6 +62,17 @@ echo The brain did not answer within a minute. Open the "Freefall brain"
 echo window on the taskbar to see why.
 pause
 exit /b 1
+
+:unsupported_args
+echo freefall.cmd is the interactive Start menu launcher. It takes no arguments.
+echo The run and doctor commands require the Python CLI.
+echo For the MSI offline demo, use two new terminals and a free port:
+echo   freefall-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted
+echo Wait for brain listening on 8799 with provider=fake:demo decider=local.
+echo If that command exits or reports an error, stop. Otherwise run:
+echo   freefall-windows.exe --brain ws://127.0.0.1:8799/v1/session --fake --mode dry-run --text hi
+echo Press Ctrl+C in the first terminal to stop the demo.
+exit /b 2
 
 :other_freefall
 echo Freefall is already running: its brain serves only the Freefall that

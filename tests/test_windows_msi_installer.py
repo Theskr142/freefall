@@ -198,6 +198,17 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         assert needle in CHECK, needle
 
 
+def test_start_menu_arguments_stop_before_any_probe():
+    # The menu entry must never silently start an interactive task with a
+    # different provider when someone pastes the Python CLI example (#2555).
+    assert START.index('if not "%~1"=="" goto unsupported_args') < START.index('if not exist "%CLIENT%"')
+    usage = START.split("\n:unsupported_args\n", 1)[1].split("exit /b 2", 1)
+    assert len(usage) == 2
+    assert "freefall-brain.cmd" in usage[0] and "--provider fake:demo --decider local" in usage[0]
+    assert "freefall-windows.exe" in usage[0] and "--fake --mode dry-run --text hi" in usage[0]
+    assert "%" not in usage[0] and "pause" not in usage[0]
+
+
 def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert START.isascii()
     lines = [ln.strip() for ln in START.splitlines() if not ln.strip().lower().startswith(("rem", "echo"))]
@@ -254,7 +265,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     script = script.replace(token_call, "echo 0000000000000000000000000000000000000000000000000000000000000000")
     assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script and 'start "' not in script
 
-    def run(codes, default=0, *, client=True, brain=True, python=True, env=None):
+    def run(codes, default=0, *, client=True, brain=True, python=True, env=None, args=()):
         here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
         (here / "bin").mkdir(parents=True)
         (here / "freefall.cmd").write_text(script, encoding="ascii")
@@ -272,7 +283,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
             (here / "brain/python/python.exe").write_bytes(b"MZ")
         # stdin from nul: timeout and pause return at once.
         done = subprocess.run(
-            ["cmd.exe", "/d", "/c", "call", str(here / "freefall.cmd")],
+            ["cmd.exe", "/d", "/c", "call", str(here / "freefall.cmd"), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -285,6 +296,17 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         if started.exists():
             assert started.read_text().split() == ["0" * 64, "ws://127.0.0.1:8765/v1/session"]
         return done.returncode, done.stdout, probes, started.exists()
+
+    for args in (
+        ["run", "--provider", "fake:demo", "--decider", "local", "--text", "private words"],
+        ["doctor"],
+        ["--help"],
+        [""],
+    ):
+        code, out, probes, started = run([0], args=args)
+        assert code == 2 and probes == 0 and not started
+        assert "freefall-brain.cmd" in out and "freefall-windows.exe" in out
+        assert "TASK-PROMPT" not in out and "private words" not in out
 
     def stopped(result, *named):
         code, out, _, started = result
