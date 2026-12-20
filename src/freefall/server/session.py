@@ -741,11 +741,7 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            live = self.live
-            was_overrun = live is not None and live.audio_overrun
             self.media(msg)
-            if live is not None and live.audio_overrun and not was_overrun:
-                await self.emit("error", code="audio", message="Live lost audio. Check before retrying.")
             return
         event = json.loads(msg)
         d = event["data"]

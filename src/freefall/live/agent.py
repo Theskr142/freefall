@@ -299,6 +299,7 @@ class LiveAgent:
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.audio_overrun = False
+        self.audio_warning = asyncio.Event()
         self.act_lock = asyncio.Lock()
         # Bumped when an act or draw line is denied. A call queued behind the
         # denied one (waiting on act_lock) sees it change and does not run.
@@ -324,6 +325,7 @@ class LiveAgent:
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
+            asyncio.create_task(self._audio_warnings()),
         ]
 
     async def close(self) -> None:
@@ -354,10 +356,20 @@ class LiveAgent:
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
-            self.audio_overrun = True
             self.metrics.dropped_audio_chunks += 1
+            if not self.audio_overrun:
+                self.audio_overrun = True
+                self.audio_warning.set()
 
     # ------------------------------------------------------------------- pumps
+    async def _audio_warnings(self) -> None:
+        # A slow client must still be able to send live.stop. Coalesce pending
+        # warnings and cancel the writer with the other pumps on shutdown.
+        while True:
+            await self.audio_warning.wait()
+            self.audio_warning.clear()
+            await self.s.emit("error", code="audio", message="Live lost audio. Check before retrying.")
+
     async def _audio(self) -> None:
         while True:
             pcm = await self.audio_q.get()
