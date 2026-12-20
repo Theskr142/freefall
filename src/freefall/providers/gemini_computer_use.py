@@ -540,9 +540,15 @@ class GeminiComputerUseProvider:
                                     yield line + "\n"
                                 continue
                             text = part.get("text")
-                            if isinstance(text, str) and text:
+                            if not isinstance(text, str) or not text:
+                                continue
+                            if "\n" not in text:
                                 text_buffer.append(text)
-                                if "\n" in text:
+                                continue
+                            # A single part may finish one line and begin the next.
+                            for fragment in text.splitlines(keepends=True):
+                                text_buffer.append(fragment)
+                                if fragment.endswith("\n"):
                                     pending = flush_text_buffer()
                                     if pending is not None:
                                         self.timing.mark_token()
