@@ -28,6 +28,7 @@ from freefall.clock import SessionClock
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
+from coarse_clock import as_windows_clock
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import AX_FOCUS_FAILED, SafetyGate
 from freefall.safety.killswitch import KillSwitch
@@ -156,7 +157,7 @@ def test_the_recheck_gets_the_same_plan_keywords():
     first, again = gate.calls
     assert again.pop("allow_fast") is False
     assert len(planned) == 1 and first == again == planned[0]
-    assert set(first) == {"targets", "held"}
+    assert set(first) == {"targets", "held", "app"}
 
 
 # ------------------------------------------------ the normal path
@@ -243,19 +244,23 @@ def test_the_kill_switch_or_a_mouse_takeover_during_the_prompt_still_skips(reaso
     assert ks.stopped if stop else brain.interrupted.is_set()
 
 
+@pytest.mark.parametrize("clock", ["fine", "windows"])
 @pytest.mark.parametrize("keycode", sorted(RETURN_KEYCODES))
-def test_the_return_that_lands_just_after_the_prompt_closes_is_absorbed(keycode):
+def test_the_return_that_lands_just_after_the_prompt_closes_is_absorbed(keycode, clock, monkeypatch):
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
     # The monitor's callback for the Return that answered can run after the
     # prompt returned: a moment later it is still the answer. Past the grace
     # (and with no prompt at all) it is a takeover again.
+    # Each key carries the time it was pressed (`at`, as the CLI monitor
+    # stamps it), so how long the run takes to get here does not matter.
     holder = {}
     brain, gate, sink, _ = build(risk=4, confirm=answer_with(holder))
     holder["brain"] = brain
     dispatch(brain, "click 10 10")
-    brain.interrupt("user key_down", keycode)
+    brain.interrupt("user key_down", keycode, at=brain._answered_t + ANSWER_GRACE_S / 2)
     assert not brain.interrupted.is_set() and brain.takeovers == 0
-    brain._answered_t -= ANSWER_GRACE_S
-    brain.interrupt("user key_down", keycode)
+    brain.interrupt("user key_down", keycode, at=brain._answered_t + 2 * ANSWER_GRACE_S)
     assert brain.interrupted.is_set() and brain.takeovers == 1
     fresh, *_ = build()
     fresh.interrupt("user key_down", keycode)
@@ -271,6 +276,51 @@ def test_any_other_key_just_after_the_prompt_closes_is_a_takeover(keycode):
     dispatch(brain, "click 10 10")
     assert time.monotonic() - brain._answered_t < ANSWER_GRACE_S
     brain.interrupt("user key_down", keycode)
+    assert brain.interrupted.is_set() and brain.takeovers == 1
+
+
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_key_is_judged_by_when_it_was_pressed_not_when_the_loop_handles_it(clock, monkeypatch):
+    # The monitor stamps each key on its own thread (cli.watch_user_input);
+    # the loop can handle it long after the prompt closed.
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
+
+    async def confirm(cmd, verdict):
+        await asyncio.sleep(0.05)  # the user reads the prompt and types y, Return
+        return True
+
+    brain, gate, sink, _ = build(risk=4, confirm=confirm)
+    before = time.monotonic() - 1.0
+    dispatch(brain, "click 10 10")
+    asked, answered = brain._asked_t, brain._answered_t
+    assert before < asked < answered
+    late = answered + 2 * ANSWER_GRACE_S  # the loop gets to the keys only now
+    monkeypatch.setattr(time, "monotonic", lambda: late)
+    brain.interrupt("user key_down", 16, at=asked)  # "y", typed while the prompt was open
+    brain.interrupt("user key_down", min(RETURN_KEYCODES), at=answered + 0.02)  # its late Return
+    assert not brain.interrupted.is_set() and brain.takeovers == 0
+    brain.interrupt("user key_down", 16, at=before)  # pressed before the prompt opened
+    assert brain.interrupted.is_set() and brain.takeovers == 1
+
+
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_key_pressed_before_the_prompt_opened_is_a_takeover_even_while_it_is_open(clock, monkeypatch):
+    # The loop is busy and handles a key pressed before the confirmation
+    # opened only once the prompt is up: it was not the answer.
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
+    holder = {}
+    before = time.monotonic() - 1.0
+
+    async def confirm(cmd, verdict):
+        holder["brain"].interrupt("user key_down", 0, at=before)
+        holder["brain"].interrupt("user key_down", 16)  # "y", pressed now: the answer
+        return True
+
+    brain, gate, sink, _ = build(risk=4, confirm=confirm)
+    holder["brain"] = brain
+    dispatch(brain, "click 10 10")
     assert brain.interrupted.is_set() and brain.takeovers == 1
 
 
@@ -373,11 +423,19 @@ def test_a_skipped_click_is_not_the_turns_click_for_the_no_change_done_check():
     assert not any("No visible screen change" in f for f in brain.feedback)
 
 
-def test_a_skipped_click_does_not_move_the_click_time():
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_skipped_click_does_not_move_the_click_time(clock, monkeypatch):
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
     brain, gate, sink, _ = build()
     first = dispatch(brain, "click 10 10")
     changes = brain._changes_at_mutation
     assert brain._last_dispatch_t == first.dispatched_t
+    # On a 15.6 ms clock both clicks often read the same time, and then the
+    # checks below could not tell them apart. The click that ran is put one
+    # second in the past, so the skipped click's time differs from it on
+    # any clock and moving the click time to it would show.
+    first.dispatched_t = brain._last_dispatch_t = first.dispatched_t - 1.0
     gate.hook = lambda kw: stop_on(brain, "interrupt")
     skipped = dispatch(brain, "click 20 20")
     assert skipped.extra["skipped"] == "interrupted" and skipped.dispatched_t > first.dispatched_t
@@ -424,6 +482,9 @@ class LabelSession:
 
     def validate_mode(self, mode):
         pass
+
+    def frame_hold(self, frame=None):
+        return None
 
     async def label(self, value):
         if self.on_label is not None:
