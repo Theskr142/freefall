@@ -126,6 +126,57 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+_DRAW_TARGET_ID = re.compile(r"t\d+(?![\w-])")
+
+
+def _draw_ref(line: str) -> re.Match[str] | None:
+    """Match a point in the leading geometry. Text and drawing ids can
+    contain the same spellings as Live targets."""
+    pos = line.find("@")
+    if pos < 1 or not line.startswith(("@t", '@"', "@'"), pos):
+        return None
+    if not (line[pos - 1].isspace() or line[pos - 1] in "(,"):
+        return None
+    verb_match = _VERB.match(line)
+    if not verb_match:
+        return None
+    # Only a verb and numbers can precede a point, never a label or options.
+    head = line[verb_match.start(1) : pos].lower().replace("(", " ").replace(",", " ").split()
+    if head[0] == "ink":
+        head = head[1:]
+    if not head:
+        return None
+    verb = draw.DRAW_ALIASES.get(head[0], head[0])
+    coords = head[1:]
+    if verb == "answer:":
+        verb = "answer"
+    elif verb == "answer" and coords == [":"]:
+        coords = []
+    if verb not in draw.SHAPES or (coords and any(draw._number(t) is None for t in coords)):
+        return None
+
+    if line.startswith("@t", pos):
+        token = _DRAW_TARGET_ID.match(line, pos + 1)
+        if not token:
+            return None
+        if (verb == "erase" or (verb == "stroke" and len(coords) >= 4)) and isinstance(parse_line(line), Command):
+            return None  # erase @id, or a complete stroke followed by its id
+    else:
+        token = draw._TOKEN.match(line, pos + 1)
+        if not token or not draw._quoted(token[0]) or len(token[0]) <= 2:
+            return None
+    if verb == "answer":
+        # The parser also accepts unquoted prose. A positioned answer
+        # always has a quoted caption after the point.
+        if not line[token.end() :].lstrip(" ,\t").startswith(('"', "'", "“", "„", "‘")):
+            return None
+    if verb == "step":
+        return token if len(coords) == 1 else None
+    if verb == "stroke":
+        return token if len(coords) % 2 == 0 and len(coords) < 2 * draw.MAX_STROKE_POINTS else None
+    if not coords or (len(coords) == 2 and verb in {"line", "arrow"}):
+        return token
+    return None
 
 
 @dataclass
@@ -749,7 +800,9 @@ class LiveAgent:
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
-        draw limits, the client's checks. @"target" becomes its centre."""
+        draw limits, the client's checks. Resolve @"target" and @tN only at
+        a point. A complete stroke can end with a drawing ID like @t1, so
+        use a quoted target to append a point in that position."""
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -758,14 +811,15 @@ class LiveAgent:
         ready: list[str] = []
         for line in lines[:12]:
             line = line.strip()
-            while m := REF.search(line):
-                desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+            while m := _draw_ref(line):
+                by_id = m[0].startswith("t")
+                target = m[0] if by_id else draw.unquote(m[0])
+                f = self.refs.get(target) if by_id else await self.resolver.find(target)
                 if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
-                if desc:
+                    return {"ok": False, "error": f"could not find {target!r} on screen"}
+                if not by_id:
                     self._ref(f)
-                line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
+                line = line[: m.start() - 1] + f"{f.x} {f.y}" + line[m.end() :]
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
             if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
                 reason = p.reason if isinstance(p, Rejected) else "not a draw line"
