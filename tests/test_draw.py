@@ -279,6 +279,95 @@ def test_repeated_draw_feedback_is_dropped():
     assert s.draw_notes == [draw.feedback_line("moved", ["save"], "client")]
 
 
+def test_the_last_pause_or_resume_line_is_the_drawing_state():
+    from types import SimpleNamespace
+
+    from freefall.brain.loop import Brain
+
+    paused, resumed = draw.feedback_line("paused"), draw.feedback_line("resumed")
+    cleared = draw.feedback_line("cleared")
+    # During a task: off, on, off ends paused, once, after other news.
+    b = SimpleNamespace(feedback=["Clicked."], draw_budget=draw.DrawBudget())
+    for kind in ("paused", "cleared", "resumed", "paused"):
+        Brain.draw_event(b, kind)
+    assert b.feedback == ["Clicked.", cleared, paused]
+    # A resume keeps the pause it ends: the model hears both, on last.
+    for kind in ("resumed", "resumed"):
+        Brain.draw_event(b, kind)
+    assert b.feedback == ["Clicked.", cleared, paused, resumed]
+
+
+def test_the_next_task_gets_the_latest_drawing_state():
+    from types import SimpleNamespace
+
+    from freefall.server.session import Session
+
+    paused, resumed = draw.feedback_line("paused"), draw.feedback_line("resumed")
+    cleared = draw.feedback_line("cleared")
+    s = SimpleNamespace(planning=None, draw_notes=[])
+    for kind in ("paused", "resumed", "paused"):
+        Session.draw_event(s, {"kind": kind})
+    assert s.draw_notes == [paused]
+    for kind in ("resumed", "cleared", "paused", "paused"):
+        Session.draw_event(s, {"kind": kind})
+    assert s.draw_notes == [cleared, paused]
+    Session.draw_event(s, {"kind": "resumed"})
+    assert s.draw_notes == [cleared, paused, resumed]
+
+
+@pytest.mark.parametrize(
+    "before, during, expected",
+    [
+        (("resumed", "paused", "resumed"), ("paused",), ("paused",)),
+        (("paused", "resumed"), ("paused",), ("paused",)),
+        (("paused",), ("resumed",), ("paused", "resumed")),
+        (("paused", "resumed"), (), ("paused", "resumed")),
+    ],
+)
+def test_planner_retry_gets_the_latest_drawing_state(before, during, expected):
+    from freefall.providers.base import ProviderError
+    from test_brain import _live
+    from test_unreadable_reply_retry import Planner
+
+    brain, _, _, _ = _live("", max_turns=1, early_done_threshold=None)
+    brain.provider = Planner(ProviderError("HTTP 503", status=503), 'done "ok"\n')
+    brain.feedback.append("Other event")
+    for kind in before:
+        brain.draw_event(kind)
+
+    async def during_retry(_):
+        for kind in during:
+            brain.draw_event(kind)
+
+    brain._blip_sleep = during_retry
+    asyncio.run(brain.run("draw"))
+    assert len(brain.provider.calls) == 2
+    retry = brain.provider.calls[1]["messages"][1].content
+    feedback = next(line for line in retry.splitlines() if line.startswith("Feedback: "))
+    assert feedback.startswith("Feedback: Other event | ")
+    assert feedback.endswith(" | ".join(draw.feedback_line(kind) for kind in expected))
+
+
+def test_controls_other_draw_news_is_still_kept_once_in_order():
+    from types import SimpleNamespace
+
+    from freefall.brain.loop import Brain
+    from freefall.server.session import Session
+
+    b = SimpleNamespace(feedback=[], draw_budget=draw.DrawBudget())
+    for kind, ids in (("cleared", None), ("dismissed", ["a"]), ("cleared", None), ("paused", None)):
+        Brain.draw_event(b, kind, ids)
+    assert b.feedback == [
+        draw.feedback_line("cleared"),
+        draw.feedback_line("dismissed", ["a"]),
+        draw.feedback_line("paused"),
+    ]
+    s = SimpleNamespace(planning=None, draw_notes=[])
+    for i in range(6):  # the newest four
+        Session.draw_event(s, {"kind": "dismissed", "ids": [f"d{i}"]})
+    assert s.draw_notes == [draw.feedback_line("dismissed", [f"d{i}"]) for i in range(2, 6)]
+
+
 def test_a_pause_frees_the_kept_slots_the_client_wiped():
     """The macOS client clears its board when drawing is paused and reports
     only `paused`: the next kept drawing after a resume must not be refused."""
