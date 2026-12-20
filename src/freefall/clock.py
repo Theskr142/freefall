@@ -21,6 +21,8 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass, field
 
+from .console import pad, truncate
+
 CLOCKS = ("observation", "transport", "inference", "dispatch", "app_response", "feedback")
 
 
@@ -107,9 +109,10 @@ class ActionTiming:
 
     def table_row(self) -> str:
         c = self.clocks()
-        cells = "".join(f"{'-' if c[k] is None else f'{c[k]:.0f}':>7}" for k in _TABLE_COLUMNS)
-        cmd = self.command if len(self.command) <= 34 else self.command[:31] + "..."
-        return f"{self.turn}.{self.index:<3}  {cmd:<34}{cells}"
+        cells = "".join(pad("-" if c[k] is None else f"{c[k]:.0f}", 7, ">") for k in _TABLE_COLUMNS)
+        # Truncate by display width so wide commands cannot shift the timing columns.
+        cmd = pad(truncate(self.command, 34), 34)
+        return pad(f"{self.turn}.{self.index}", 5) + "  " + cmd + cells
 
 
 _TABLE_COLUMNS = {
@@ -125,5 +128,5 @@ _TABLE_COLUMNS = {
 
 
 def timing_header() -> str:
-    head = f"{'#':>5}  {'command':<34}" + "".join(f"{s:>7}" for s in _TABLE_COLUMNS.values())
+    head = pad("#", 5, ">") + "  " + pad("command", 34) + "".join(pad(s, 7, ">") for s in _TABLE_COLUMNS.values())
     return head + "\n" + "-" * len(head)

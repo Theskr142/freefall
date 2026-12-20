@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
@@ -6,6 +7,28 @@ from io import BytesIO, TextIOWrapper
 import pytest
 
 from freefall.cli import main
+from freefall.telemetry import read_run
+from test_routines import app
+
+
+def test_replay_instant_commands_without_their_arguments(tmp_path, monkeypatch, capsys):
+    async def run():
+        async with app(tmp_path, monkeypatch) as client:
+            await client.ask("type private words")
+            client.reply = {"ok": False, "error": "private failure"}
+            await client.ask("scroll down")
+            return client.session.telemetry.path, client.data("clock.report")
+
+    path, reports = asyncio.run(run())
+    events = read_run(path)
+    timings = [e for e in events if e["type"] == "timing"]
+    assert [e["command"] for e in timings] == ["type", "scroll"]
+    assert [e["clocks"]["dispatch"] for e in timings] == [r["disp"] for r in reports]
+    assert all(e["clocks"][k] is None for e in timings for k in ("transport", "inference", "line"))
+    assert "private" not in path.read_text(encoding="utf-8")
+    assert main(["replay", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "done: type" in output and "stopped: scroll" in output and "disp" in output
 
 
 def test_replay_selects_latest_app_session_by_modification_time(tmp_path, capsys):
@@ -92,6 +115,23 @@ def test_replay_releases_hidden_context_and_timing_metadata_while_reading(tmp_pa
     assert "screen context" not in output and "extra details" not in output
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "turn", "turn": 1, "frame_seq": 7, "t": "unknown"},
+        {"type": "timing", "turn": 1, "index": 1, "command": None},
+    ],
+)
+def test_replay_reports_corrupt_tail_before_formatting_errors(tmp_path, capsys, record):
+    path = tmp_path / "corrupt.jsonl"
+    path.write_text('{"type":"session"}\n' + json.dumps(record) + '\n{"type":\n', encoding="utf-8")
+
+    assert main(["replay", str(path)]) == 1
+    captured = capsys.readouterr()
+    assert "cannot replay" in captured.err and "line 3" in captured.err
+    assert not captured.out
+
+
 def test_replay_recognizes_complete_records_even_if_none_are_printed(tmp_path, capsys):
     path = tmp_path / "interrupted.jsonl"
     path.write_bytes(b'{"type":"decision"}\n{"type":')
@@ -99,3 +139,20 @@ def test_replay_recognizes_complete_records_even_if_none_are_printed(tmp_path, c
     captured = capsys.readouterr()
     assert captured.out == f"replay {path}\n"
     assert "warning:" in captured.err and "line 2" in captured.err
+
+
+def test_replay_preserves_run_done_summary_output(tmp_path, capsys):
+    path = tmp_path / "summaries.jsonl"
+    records = [
+        {"type": "run_done", "t": 1, "status": "done", "summary": "finished", "error": "unused"},
+        {"type": "run_done", "t": 2, "status": "error", "summary": "", "error": "timeout"},
+        {"type": "run_done", "t": 3, "status": "stopped", "summary": ""},
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    assert main(["replay", str(path)]) == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "[  1.000] done: finished",
+        "[  2.000] error: ",
+        "[  3.000] stopped: ",
+    ]
