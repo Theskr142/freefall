@@ -22,10 +22,11 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
@@ -44,6 +45,9 @@ const _: () = {
     assert!(UIA_HelpTextPropertyId.0 == property::HELP_TEXT);
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
     assert!(UIA_IsOffscreenPropertyId.0 == property::IS_OFFSCREEN);
+    assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
+    assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
+    assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
 };
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -66,6 +70,18 @@ impl uia::Cached for CachedElement {
             .unwrap_or(true) // unknown: treat as secret
     }
 
+    fn is_dialog(&self) -> bool {
+        // SAFETY: as above; cached reads only, as `read` does for UiaElement.
+        unsafe {
+            uia::dialog_like(
+                self.0.CachedControlType().map(|c| c.0).unwrap_or(0),
+                &self.0.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                cached_bool(&self.0, property::IS_DIALOG),
+                cached_bool(&self.0, property::WINDOW_IS_MODAL),
+            )
+        }
+    }
+
     fn rect(&self) -> [i64; 4] {
         // SAFETY: as above.
         let r = unsafe { self.0.CachedBoundingRectangle() }.unwrap_or_default();
@@ -83,6 +99,16 @@ impl uia::Cached for CachedElement {
         let n = list.as_ref().and_then(|l| unsafe { l.Length() }.ok()).unwrap_or(0);
         (0..n).filter_map(move |i| unsafe { list.as_ref()?.GetElement(i) }.ok().map(CachedElement))
     }
+}
+
+/// A cached boolean property; false when it is not cached, not supported or
+/// not a boolean.
+unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false)
 }
 
 pub struct WinAx {
@@ -104,6 +130,10 @@ impl WinAx {
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
+            }
+            for id in property::DIALOG {
+                // An older system refuses IsDialog: the others still tell a dialog.
+                let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
             cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
             cache
@@ -135,6 +165,9 @@ impl WinAx {
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
+                class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                is_dialog: cached_bool(e, property::IS_DIALOG),
+                is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect,
                 ..Default::default()
@@ -195,8 +228,15 @@ impl Accessibility for WinAx {
         }
         // Only the target's own top-level windows: no other process is read.
         let mut budget = uia::Budget::default();
+        // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
         let windows = probe::windows();
-        for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
+        let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
+            .into_iter()
+            .rev()
+            .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
+            .collect();
+        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -209,7 +249,8 @@ impl Accessibility for WinAx {
                 Err(_) => continue, // closed between the list and the read
             };
             let mut read = |e: &CachedElement, under_password| self.read(e, under_password);
-            if let Some(mut e) = uia::read_subtree(&CachedElement(root), false, 0, None, &mut budget, &mut read) {
+            if let Some(mut e) = uia::read_subtree(&CachedElement(root), false, false, 0, None, &mut budget, &mut read)
+            {
                 map_rects(&mut e, region, frame);
                 self.last.push(e);
             }

@@ -64,6 +64,12 @@ pub mod property {
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
     pub const IS_OFFSCREEN: i32 = 30022;
+    pub const CLASS_NAME: i32 = 30012;
+    /// WindowPattern.IsModal.
+    pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// Windows 10 1809 and later; added to the cache request when the
+    /// system knows it (an older one refuses the id).
+    pub const IS_DIALOG: i32 = 30174;
 
     pub const CACHED: [i32; 9] = [
         BOUNDING_RECTANGLE,
@@ -76,6 +82,27 @@ pub mod property {
         IS_PASSWORD,
         IS_OFFSCREEN,
     ];
+
+    /// Cached too, each only when the system accepts it: they tell a dialog
+    /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
+    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+}
+
+/// The window class of a classic Win32 dialog box (MessageBox, the common
+/// dialogs, DialogBox).
+pub const DIALOG_CLASS: &str = "#32770";
+
+/// A dialog or alert: UIA's IsDialog (set by apps and browsers for
+/// role="dialog" and role="alertdialog"), a modal window (WindowPattern
+/// IsModal), or a classic Win32 dialog box window. Its name and text are the
+/// `dialog` of every element in it.
+pub fn is_dialog(e: &UiaElement) -> bool {
+    dialog_like(e.control_type, &e.class_name, e.is_dialog, e.is_modal)
+}
+
+/// `is_dialog` from the cached properties it reads, for `Cached::is_dialog`.
+pub fn dialog_like(control_type: i32, class_name: &str, is_dialog: bool, is_modal: bool) -> bool {
+    is_dialog || is_modal || (control_type == control::WINDOW && class_name == DIALOG_CLASS)
 }
 
 /// Longest field value put in an element table.
@@ -123,6 +150,12 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// UIA_ClassNamePropertyId.
+    pub class_name: String,
+    /// UIA_IsDialogPropertyId.
+    pub is_dialog: bool,
+    /// UIA_WindowIsModalPropertyId.
+    pub is_modal: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -153,6 +186,9 @@ pub trait Cached: Sized {
     fn is_offscreen(&self) -> Option<bool>;
     /// UIA_IsPasswordPropertyId; unknown is a secret.
     fn is_password(&self) -> bool;
+    /// A dialog by `dialog_like`: what is under it is read whatever its view,
+    /// since its text becomes the `dialog` of every element in it.
+    fn is_dialog(&self) -> bool;
     /// BoundingRectangle as `[left, top, width, height]` in screen pixels.
     fn rect(&self) -> [i64; 4];
     fn children(&self) -> impl Iterator<Item = Self>;
@@ -201,10 +237,13 @@ fn narrow(view: Option<[i64; 4]>, rect: [i64; 4]) -> Option<[i64; 4]> {
 /// An element out of view is looked at all the same, and kept when something
 /// under it is in view (a page section scrolled away that holds a pinned
 /// bar). A window's root is always kept, and an element that cannot say
-/// whether it is offscreen is read as before.
+/// whether it is offscreen is read as before. So is all that is under a
+/// dialog (`under_dialog`): a warning scrolled out of the dialog's view is
+/// still part of the dialog text the gate reads for its OK button.
 pub fn read_subtree<E: Cached>(
     e: &E,
     under_password: bool,
+    under_dialog: bool,
     depth: usize,
     view: Option<[i64; 4]>,
     budget: &mut Budget,
@@ -212,19 +251,20 @@ pub fn read_subtree<E: Cached>(
 ) -> Option<UiaElement> {
     budget.seen += 1;
     let rect = e.rect();
-    let in_view = depth == 0 || e.is_offscreen() != Some(true) || shown(rect, view);
+    let in_view = depth == 0 || under_dialog || e.is_offscreen() != Some(true) || shown(rect, view);
     // A visible descendant needs its ancestors too. Reserve this slot
     // before walking the children and return it if the branch is dropped.
     budget.kept += 1;
     let mut children = Vec::new();
     if depth < MAX_DEPTH && !budget.spent() {
         let under = under_password || e.is_password();
+        let dialog = under_dialog || e.is_dialog();
         let view = if in_view { narrow(view, rect) } else { view };
         for c in e.children() {
             if budget.spent() {
                 break;
             }
-            children.extend(read_subtree(&c, under, depth + 1, view, budget, read));
+            children.extend(read_subtree(&c, under, dialog, depth + 1, view, budget, read));
         }
     }
     if !in_view && children.is_empty() {
@@ -258,6 +298,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
+        dialog: !e.is_password && is_dialog(e),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -443,6 +484,62 @@ mod tests {
     }
 
     #[test]
+    fn a_button_in_a_dialog_carries_its_text() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        type Mark = fn(&mut UiaElement);
+        let dialogs: [(&str, Mark); 4] = [
+            ("IsDialog", |d| d.is_dialog = true),
+            ("modal window", |d| d.is_modal = true),
+            ("Win32 dialog box", |d| d.class_name = DIALOG_CLASS.into()),
+            ("pane with IsDialog (a web dialog)", |d| {
+                d.control_type = 50033; // Pane
+                d.is_dialog = true;
+            }),
+        ];
+        for (what, mark) in dialogs {
+            let mut d = el(control::WINDOW, "Delete report?", [50, 50, 300, 200]);
+            mark(&mut d);
+            d.children = vec![
+                el(control::TEXT, "This cannot be undone.", [60, 60, 200, 20]),
+                el(control::BUTTON, "OK", [60, 150, 50, 20]),
+            ];
+            let mut main = el(control::WINDOW, "Reports", [0, 0, 400, 300]);
+            main.children = vec![el(control::BUTTON, "New", [10, 10, 50, 20]), d];
+            let (table, _) = element_table(&[to_ax(&main, &start)], me, [400, 300]);
+            let dialog = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                dialog("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{what}"
+            );
+            assert_eq!(dialog("New"), None, "{what}: outside the dialog");
+        }
+        // An ordinary window, and a pane that only has the dialog class name, are not dialogs.
+        let mut pane = el(50033, "x", [0, 0, 1, 1]);
+        pane.class_name = DIALOG_CLASS.into();
+        assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
     fn rects_map_into_the_frame() {
         // A 2560-wide region shown in a 1280-wide frame, offset by its origin.
         assert_eq!(
@@ -610,7 +707,7 @@ mod tests {
         assert!(!reads_value(control::DOCUMENT, false, false), "documents can be huge");
         assert_eq!(clip_value(&"x".repeat(500)).len(), MAX_VALUE_CHARS);
         assert!(
-            !property::CACHED.contains(&30045),
+            !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
     }
@@ -659,6 +756,7 @@ mod tests {
         name: String,
         offscreen: Option<bool>,
         password: bool,
+        dialog: bool,
         rect: [i64; 4],
         children: Vec<Fake>,
     }
@@ -669,6 +767,9 @@ mod tests {
         }
         fn is_password(&self) -> bool {
             self.password
+        }
+        fn is_dialog(&self) -> bool {
+            self.dialog
         }
         fn rect(&self) -> [i64; 4] {
             self.rect
@@ -702,20 +803,29 @@ mod tests {
     /// are under a password field.
     fn read_fake(root: &Fake) -> (UiaElement, Budget, Vec<String>) {
         let (mut budget, mut under) = (Budget::default(), Vec::new());
-        let e = read_subtree(&root, false, 0, None, &mut budget, &mut |e: &&Fake, under_password| {
-            if under_password {
-                under.push(e.name.clone());
-            }
-            UiaElement {
-                control_type: e.control_type,
-                name: e.name.clone(),
-                is_enabled: true,
-                is_password: e.password,
-                process_id: 10,
-                rect: e.rect,
-                ..Default::default()
-            }
-        })
+        let e = read_subtree(
+            &root,
+            false,
+            false,
+            0,
+            None,
+            &mut budget,
+            &mut |e: &&Fake, under_password| {
+                if under_password {
+                    under.push(e.name.clone());
+                }
+                UiaElement {
+                    control_type: e.control_type,
+                    name: e.name.clone(),
+                    is_enabled: true,
+                    is_password: e.password,
+                    is_dialog: e.dialog,
+                    process_id: 10,
+                    rect: e.rect,
+                    ..Default::default()
+                }
+            },
+        )
         .expect("a window's root is always kept");
         (e, budget, under)
     }
@@ -962,6 +1072,67 @@ mod tests {
             assert!(e.children.is_empty());
             assert_eq!(budget, Budget { kept: 1, seen: 2 });
         }
+        // One that cannot say is kept even with its box out of view: only
+        // an element that says it is offscreen is checked against the box.
+        let unknown = Fake {
+            offscreen: None,
+            ..fake(control::BUTTON, "Cannot say, above", [10, -40, 80, 30], vec![])
+        };
+        let (e, budget, _) = read_fake(&fake(control::WINDOW, "Window", [0, 0, 400, 300], vec![unknown]));
+        let names: Vec<&str> = e.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Cannot say, above"]);
+        assert_eq!(budget, Budget { kept: 2, seen: 2 });
+    }
+
+    #[test]
+    fn a_dialog_keeps_a_warning_scrolled_out_of_its_view_in_its_text() {
+        // A web confirm (a pane UIA calls a dialog): its warning is scrolled
+        // above the body, OK is in view. Main read all of it, so OK carried
+        // the warning and the gate asked before OK; it still must. Also when
+        // the dialog node itself is called offscreen and has no box.
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        for (offscreen, rect) in [(Some(false), [50, 50, 300, 200]), (Some(true), [0, 0, 0, 0])] {
+            let body = fake(
+                GROUP,
+                "",
+                [60, 80, 280, 100],
+                vec![
+                    out(fake(
+                        control::TEXT,
+                        "Delete 12 reports permanently.",
+                        [60, 20, 200, 20],
+                        vec![],
+                    )),
+                    fake(control::TEXT, "Press OK to go on.", [60, 90, 200, 20], vec![]),
+                ],
+            );
+            let ok = fake(control::BUTTON, "OK", [60, 150, 50, 20], vec![]);
+            let dialog = Fake {
+                offscreen,
+                dialog: true,
+                ..fake(50033, "Confirm", rect, vec![body, ok]) // Pane
+            };
+            let (e, _, _) = read_fake(&fake(control::WINDOW, "Reports", [0, 0, 400, 300], vec![dialog]));
+            let (table, _) = element_table(&[to_ax(&e, &|_| Some(99))], me, [400, 300]);
+            let ok = table.iter().find(|r| r.title.as_deref() == Some("OK")).unwrap();
+            assert_eq!(
+                ok.dialog.as_deref(),
+                Some("Confirm Delete 12 reports permanently. Press OK to go on."),
+                "dialog offscreen {offscreen:?}"
+            );
+        }
+        // Outside a dialog the same scrolled text is still not read.
+        let body = fake(
+            GROUP,
+            "",
+            [60, 80, 280, 100],
+            vec![out(fake(control::TEXT, "Scrolled away", [60, 20, 200, 20], vec![]))],
+        );
+        let (e, _, _) = read_fake(&fake(control::WINDOW, "Reports", [0, 0, 400, 300], vec![body]));
+        assert!(e.children.iter().all(|c| c.children.is_empty()));
     }
 
     #[test]
