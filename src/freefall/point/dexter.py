@@ -183,6 +183,7 @@ class DexterPointer:
         guard: Callable[[bytes], None] | None = None,
         draw_cursor: bool = True,
         package_version: str = "freefall",
+        platform: str = "macos",
         connect: Callable | None = None,
         max_presses: int = 2,
         max_scrolls: int = 10,
@@ -195,6 +196,7 @@ class DexterPointer:
         self.guard = guard
         self.draw_cursor = draw_cursor
         self.package_version = package_version
+        self.platform = platform
         self._connect = connect
 
     # ------------------------------------------------------------ frames
@@ -295,7 +297,7 @@ class DexterPointer:
                 pass
 
     async def _session(self, ws, instruction, frames, frame, img, dispatch, should_stop, t_start) -> PointResult:
-        await ws.send(wire.config(self.package_version))
+        await ws.send(wire.config(self.package_version, platform=self.platform))
         _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
         if not cfg.image_on_every_capture or cfg.combine != "play_steps":
             raise PointerError("this dexter-server does not serve a step model")

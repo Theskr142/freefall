@@ -68,9 +68,9 @@ def pack(kind: str, **fields: Any) -> bytes:
     return msgpack.packb({"type": kind, **fields}, use_bin_type=True)
 
 
-def config(package_version: str) -> bytes:
+def config(package_version: str, *, platform: str = "macos") -> bytes:
     return pack(
-        "config", protocol_version=PROTOCOL_VERSION, package_version=package_version, platform="macos", features=[]
+        "config", protocol_version=PROTOCOL_VERSION, package_version=package_version, platform=platform, features=[]
     )
 
 
