@@ -211,16 +211,27 @@ def test_manifest_schema_is_strict(raw):
 
 # ---------------------------------------------------------------- download
 def test_download_verifies_and_writes_only_into_folder(gh, feed_dir, key, tmp_path):
+    from unittest.mock import patch
+
     priv, keys = key
     release(feed_dir, "0.3.0", priv)
     out_dir = tmp_path / "profile" / "updates"
     before = set(tmp_path.rglob("*"))
     seen = []
-    out = update.download("0.2.0", out_dir, "macos-arm64", feed(gh, keys), progress=lambda g, t: seen.append(g))
+    with patch.object(Path, "mkdir", autospec=True, side_effect=Path.mkdir) as mkdir:
+        out = update.download("0.2.0", out_dir, "macos-arm64", feed(gh, keys), progress=lambda g, t: seen.append(g))
     assert out["status"] == "downloaded"
     assert Path(out["path"]) == out_dir / "Freefall-macOS.dmg"
     assert Path(out["path"]).read_bytes() == DMG
     assert seen[-1] == len(DMG)
+    # mkdir can retry after creating a parent. Check every request for the
+    # destination itself, even where stat cannot report the mode.
+    modes = set()
+    for call in mkdir.call_args_list:
+        path, *args = call.args
+        if path == out_dir:
+            modes.add(args[0] if args else call.kwargs.get("mode"))
+    assert modes == {0o700}
     if sys.platform != "win32":  # POSIX modes; Windows reports 0o777 for any folder
         assert oct(out_dir.stat().st_mode & 0o777) == "0o700"
     new = set(tmp_path.rglob("*")) - before
