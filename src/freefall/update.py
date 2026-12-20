@@ -318,7 +318,11 @@ class Manifest:
 
 
 def parse_manifest(raw: bytes) -> Manifest:
-    """Schema 1 exactly (shared with the release workflow). Anything else is refused."""
+    """Schema 1 exactly (shared with the release workflow). Anything else is
+    refused, except an asset for a platform this build does not know: a
+    newer release may add a platform, and refusing its manifest would stop
+    updates for every platform this build serves. That entry is skipped;
+    the signature covers the whole manifest all the same."""
     bad = "The update's manifest is not valid, so the update was refused"
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -338,7 +342,9 @@ def parse_manifest(raw: bytes) -> Manifest:
         raise UpdateError(f"{bad} (assets).")
     assets = {}
     for plat, a in data["assets"].items():
-        if plat not in ASSET_KEYS or not isinstance(a, dict) or set(a) != ASSET_KEYS[plat]:
+        if plat not in ASSET_KEYS:
+            continue  # another build's platform: not this build's to read
+        if not isinstance(a, dict) or set(a) != ASSET_KEYS[plat]:
             raise UpdateError(f"{bad} (asset {plat!r}).")
         name, digest, size = a["name"], a["sha256"], a["size"]
         if not isinstance(name, str) or not ASSET_NAME.fullmatch(name) or ".." in name:

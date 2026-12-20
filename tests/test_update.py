@@ -200,13 +200,69 @@ def _m(**changes):
         _m(assets={"macos-arm64": {"name": "a.dmg", "sha256": "0" * 64, "size": 1, "team_id": None, "url": "x"}}),
         _m(assets={"macos-arm64": {"name": "a.dmg", "sha256": "0" * 64, "size": 0, "team_id": None}}),
         _m(assets={"macos-arm64": {"name": "a.dmg", "sha256": "0" * 64, "size": 1, "team_id": "bad"}}),
-        _m(assets={"plan9": {"name": "a", "sha256": "0" * 64, "size": 1}}),
+        _m(assets={"macos-arm64": {"name": "a.dmg", "sha256": "0" * 64, "size": 1}}),  # team_id missing
+        _m(assets={"macos-arm64": "Freefall-macOS.dmg"}),
         b"not json",
     ],
 )
 def test_manifest_schema_is_strict(raw):
     with pytest.raises(UpdateError, match="manifest is not valid"):
         update.parse_manifest(raw)
+
+
+# A release that adds a platform this build does not know (an Intel Mac DMG,
+# say) must not stop updates for the platforms it does know: older installs
+# read the newer manifest. Only that platform's entry is skipped.
+NEW_PLATFORM = {"name": "Freefall-macOS-intel.dmg", "sha256": "0" * 64, "size": 1, "team_id": None}
+
+
+def _with_new_platform(entry=NEW_PLATFORM, version="0.3.0"):
+    m = manifest_for(version, {"macos-arm64": DMG})
+    m["assets"]["macos-x86_64"] = entry
+    return m
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [NEW_PLATFORM, {"name": "x", "url": "https://example.com", "arch": "riscv"}, "a string", None, []],
+)
+def test_an_unknown_platform_is_skipped_and_the_known_ones_are_read(entry):
+    m = update.parse_manifest(json.dumps(_with_new_platform(entry)).encode())
+    assert set(m.assets) == {"macos-arm64"}
+    assert m.assets["macos-arm64"].sha256 == hashlib.sha256(DMG).hexdigest()
+
+
+def test_a_signed_release_that_adds_a_platform_still_updates_this_one(gh, feed_dir, key):
+    priv, keys = key
+    raw = (json.dumps(_with_new_platform()) + "\n").encode()
+    release(feed_dir, "0.3.0", priv, manifest=raw)
+    out = update.check("0.2.0", "macos-arm64", feed(gh, keys))
+    assert out["status"] == "available" and out["version"] == "0.3.0"
+    assert out["asset"]["name"] == "Freefall-macOS.dmg"
+
+
+def test_a_platform_only_a_newer_build_knows_is_no_build_here(gh, feed_dir, key):
+    priv, keys = key
+    raw = (json.dumps(_with_new_platform()) + "\n").encode()
+    release(feed_dir, "0.3.0", priv, manifest=raw)
+    assert update.check("0.2.0", "macos-x86_64", feed(gh, keys))["status"] == "no_build"
+
+
+def test_control_the_new_platforms_entry_is_still_signed(gh, feed_dir, key):
+    """Skipped, not unchecked: changing it after signing breaks the signature."""
+    priv, keys = key
+    raw = (json.dumps(_with_new_platform()) + "\n").encode()
+    d = release(feed_dir, "0.3.0", priv, manifest=raw)
+    (d / "freefall-update.json").write_bytes(raw.replace(b"Freefall-macOS-intel.dmg", b"Freefall-macOS-evil.dmg"))
+    with pytest.raises(UpdateError, match="not signed"):
+        update.check("0.2.0", "macos-arm64", feed(gh, keys))
+
+
+def test_control_a_known_platforms_bad_entry_is_still_refused_next_to_a_new_one():
+    m = _with_new_platform()
+    m["assets"]["macos-arm64"]["sha256"] = "not hex"
+    with pytest.raises(UpdateError, match="manifest is not valid"):
+        update.parse_manifest(json.dumps(m).encode())
 
 
 # ---------------------------------------------------------------- download
