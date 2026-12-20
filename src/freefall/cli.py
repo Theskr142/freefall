@@ -1310,6 +1310,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
+    from .decide.local import LocalDecider
 
     if split_spec(cfg.stt)[0] == "off":
         # public #1220: refuse before recording anything.
@@ -1366,6 +1367,17 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         require_wake_word=require_wake_word,
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
+
+    # The CLI consumes intents and finals only. The built-in local decider
+    # scores intent_complete at 0.5, so a partial can never start this task.
+    if type(decider) is LocalDecider and pipe.act_threshold > 0.5:
+        from .audio import local_speech
+
+        pipe.partial_every_s = float("inf")
+        # Without partials, load the on-device model when speech starts.
+        if isinstance(stt, local_speech.LocalTranscription):
+            pipe.warm_stt = stt.warm
+
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
     if require_wake_word:
         out('Start each request with "Freefall". The check happens after transcription.')
