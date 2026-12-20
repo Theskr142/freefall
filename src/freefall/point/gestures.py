@@ -59,7 +59,8 @@ def classify(
 ) -> Gesture:
     """The gesture one step's rows perform, given whether left (`held`) and
     right (`right_held`) were down at the end of the step before.
-    `double_held`: the left button is still down from a double click."""
+    `double_held`: the left button is still down from a double click or a
+    cancelled hold. Neither should start another press."""
     x, y = rows[-1][0], rows[-1][1]
     left = [r[2] > button_threshold for r in rows]
     right = [r[3] > button_threshold for r in rows]
@@ -72,7 +73,7 @@ def classify(
     if scroll:
         ticks = int(scroll) or (1 if scroll > 0 else -1)
         return Gesture("scroll", x, y, ticks, **buttons)
-    # A left button still down from a double click is that double click.
+    # Count only new presses after a double click or a cancelled hold.
     presses = _presses(left, held or double_held)
     if presses >= 2:
         return Gesture("double", x, y, **buttons)
@@ -106,7 +107,7 @@ class Lane:
     cursor: tuple[int, int] | None = None  # last commanded point, frame px
     hold_from: tuple[int, int] | None = None
     right_held: bool = False  # the right button was down at the end of the last step
-    double_held: bool = False  # the left button is still down from a double click
+    double_held: bool = False  # still down from a double click or a cancelled hold
     sent: list[str] = field(default_factory=list)
 
     @property
@@ -117,10 +118,11 @@ class Lane:
         x, y = to_px(g.x, g.y, self.capture)
         out: list[str] = []
         self.right_held = g.right_down
-        # Stays set while that press stays down through steps that do not use
-        # the left button; a new press inside a scroll or right step clears it.
+        # A scroll or right click drops a pending hold. Remember its press
+        # until it comes up, even if that happens inside the cancelling step.
+        dropped = self.held and g.kind in ("scroll", "right") and g.left_kept
         keeps = self.double_held and g.kind in ("move", "scroll", "right") and g.left_kept
-        self.double_held = (g.kind == "double" and g.left_down) or keeps
+        self.double_held = (g.kind == "double" and g.left_down) or dropped or keeps
         if g.kind == "hold":
             if self.hold_from is None:
                 self.hold_from = to_px(*g.at, self.capture) if g.at else (x, y)
