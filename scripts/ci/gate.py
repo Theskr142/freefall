@@ -127,6 +127,62 @@ JOB_KEY = re.compile(r"^  ([A-Za-z_][\w-]*)\s*:(?:\s*(?:#.*)?)$")
 READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
 
 
+# The fork's longest matrix leg takes 45 minutes. Only admit these two
+# additional forms when their bounds are visible without evaluating YAML.
+MAX_FORK_TIMEOUT = 45
+MATRIX_TIMEOUT = re.compile(
+    r"    timeout-minutes:\s*\$\{\{\s*matrix\.platform\s*==\s*'Windows'\s*&&\s*([1-9][0-9]?)\s*\|\|\s*([1-9][0-9]?)\s*\}\}\s*"
+)
+LOCAL_CALL = re.compile(r"    uses:\s*\./\.github/workflows/([A-Za-z0-9_-]+\.ya?ml)\s*")
+
+
+def local_job_timeouts(path: Path) -> bool:
+    """Only direct, local calls to jobs with explicit literal timeouts."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    lines = [s for s in path.read_text(encoding="utf-8").splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    if "  workflow_call:" not in lines or lines.count("jobs:") != 1:
+        return False
+    # Require the same plain job layout as the gate. Reject unfamiliar
+    # headers instead of silently missing an unbounded second job.
+    jobs: dict[str, list[str]] = {}
+    job = ""
+    for line in lines[lines.index("jobs:") + 1 :]:
+        if TOP_KEY.match(line):
+            break
+        header = JOB_KEY.fullmatch(line)
+        if header:
+            job = header.group(1)
+            if job in jobs:
+                return False
+            jobs[job] = []
+        elif not job or not line.startswith("    ") or re.match(r"^    uses\s*:", line):
+            return False
+        elif line.startswith("    timeout-minutes:"):
+            jobs[job].append(line)
+    for timeouts in jobs.values():
+        if len(timeouts) != 1:
+            return False
+        literal = re.fullmatch(r"    timeout-minutes:\s*([1-9][0-9]?)(?:\s+#.*)?\s*", timeouts[0])
+        if not literal or int(literal[1]) > MAX_FORK_TIMEOUT:
+            return False
+    return bool(jobs)
+
+
+def has_timeout(path: Path, body: list[str]) -> bool:
+    calls = [line for line in body if re.match(r"^    uses\s*:", line)]
+    timeouts = [line for line in body if line.startswith("    timeout-minutes:")]
+    if calls:
+        call = LOCAL_CALL.fullmatch(calls[0])
+        return len(calls) == 1 and not timeouts and call is not None and local_job_timeouts(path.with_name(call[1]))
+    if len(timeouts) != 1:
+        return False
+    if re.fullmatch(r"    timeout-minutes:\s*[0-9]+(?:\s+#.*)?\s*", timeouts[0]):
+        return True
+    choice = MATRIX_TIMEOUT.fullmatch(timeouts[0])
+    return choice is not None and max(int(choice[1]), int(choice[2])) <= MAX_FORK_TIMEOUT
+
+
 def workflow_problems(path: Path) -> list[str]:
     rel = path.relative_to(ROOT)
     lines = path.read_text().splitlines()
@@ -167,7 +223,7 @@ def workflow_problems(path: Path) -> list[str]:
         if not (READ_ONLY.match(head) and (body == [] or all(re.fullmatch(r"[\w-]+:\s*(read|none)", b) for b in body))):
             problems.append(f"{rel}: top-level permissions must be read-only: {' '.join([head.strip(), *body])}")
     for name, body in jobs.items():
-        if not any(re.match(r"^    timeout-minutes:\s*\d+", l) for l in body):
+        if not has_timeout(path, body):
             problems.append(f"{rel}: job {name} has no timeout-minutes")
     return problems
 

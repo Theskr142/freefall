@@ -82,6 +82,61 @@ def test_local_actions_need_no_pin(gate, tmp_path):
     )
 
 
+def test_fork_jobs_have_bounded_timeouts(gate):
+    for name in ("fork-pr-checks.yml", "fork-reports.yml"):
+        assert gate.workflow_problems(ROOT / ".github" / "workflows" / name) == []
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        "matrix.platform == 'Windows' && 45 || inputs.minutes",
+        "matrix.platform == 'Windows' && inputs.minutes || 30",
+        "matrix.platform == 'Windows' && 46 || 30",
+        "matrix.platform == 'Windows' && 45 || 46",
+        "matrix.platform == 'Windows' && 0 || 30",
+        "matrix.platform == 'Windows' && 45 || 30 + 1",
+        "inputs.minutes || matrix.platform == 'Windows' && 45 || 30",
+    ],
+)
+def test_unbounded_timeout_expression_is_refused(gate, tmp_path, choice):
+    text = GOOD.replace("timeout-minutes: 5", "timeout-minutes: ${{ " + choice + " }}")
+    assert any("job a has no timeout-minutes" in p for p in problems_of(gate, tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    ("call", "second", "allowed"),
+    [
+        ("./.github/workflows/local.yml", "    timeout-minutes: 20", True),
+        ("./.github/workflows/local.yml", "", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: 46", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: 0", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: 20#suffix", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: 20\n    timeout-minutes: 10", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: 20\n  'third':\n    runs-on: ubuntu-latest", False),
+        ("./.github/workflows/local.yml", "    timeout-minutes: ${{ inputs.minutes }}", False),
+        ("./.github/workflows/local.yml", "    uses: ./.github/workflows/local.yml", False),
+        ("./.github/workflows/missing.yml", "    timeout-minutes: 20", False),
+        ("owner/repo/.github/workflows/local.yml@" + "a" * 40, "    timeout-minutes: 20", False),
+    ],
+)
+def test_only_local_calls_with_every_job_bounded_pass(gate, tmp_path, call, second, allowed):
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    (folder / "local.yml").write_text(
+        GOOD.replace("pull_request:", "workflow_call:")
+        + "  b:  # another job\n    runs-on: ubuntu-latest\n"
+        + second
+        + "\n"
+    )
+    caller = GOOD.split("    runs-on:")[0] + f"    uses: {call}\n"
+    problems = problems_of(gate, tmp_path, caller)
+    if allowed:
+        assert problems == []
+    else:
+        assert any("job a has no timeout-minutes" in p for p in problems), problems
+
+
 def test_the_repo_workflows_pass_the_policy(gate):
     assert gate.workflows() == []
 
