@@ -556,7 +556,7 @@ def parse_line(
 # --------------------------------------------------------------- coordinates
 # How a model writes X and Y. "pixels": screenshot pixels (the grammar's
 # native space). "norm1000": a 0-1000 grid over the screenshot, x then y,
-# used by Gemini and Qwen3-VL. Lines in "norm1000" are
+# used by Gemini, Qwen3-VL, Qwen3.5 to 3.8 and Holo3. Lines in "norm1000" are
 # validated on the grid, then converted to the frame's pixels (the whole
 # display or the app crop, whichever the frame is) and rewritten, so the
 # safety gate, the logs and the client only ever see pixels.
@@ -708,9 +708,11 @@ def coordinate_space(provider, override: str | None = None) -> str:
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.lower()
-    # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
-    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
+    # Qwen3-VL, Qwen3.5 to Qwen3.8 and Holo3 (H Company's Qwen3.5 fine-tune,
+    # e.g. holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels. Qwen's
+    # vision guide does not cover Omni models: qwen3.5-omni ids match the
+    # Qwen3.5 part, and 3.6 to 3.8 Omni ids get pixels.
     name = model.rsplit("/", 1)[-1]
-    if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
+    if re.match(r"(?:qwen3-vl|qwen3\.5|qwen3\.[6-8](?!-omni)|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS
