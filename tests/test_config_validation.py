@@ -84,15 +84,34 @@ def test_nonfinite_fps_is_rejected_before_run_starts(tmp_path, monkeypatch, caps
 
     assert cli.main(args) == 2
     err = capsys.readouterr().err
-    assert "fps" in err and "finite" in err and "Traceback" not in err
+    setting = "FREEFALL_FPS" if source == "env" else "fps"
+    assert setting in err and "finite" in err and "Traceback" not in err
 
 
 def test_fps_validation_respects_override_order(tmp_path, monkeypatch):
     path = write(tmp_path, "fps = inf\n")
     monkeypatch.setenv("FREEFALL_FPS", "3.5")
     assert load_config(path).fps == 3.5
-    monkeypatch.setenv("FREEFALL_FPS", "nan")
     assert load_config(path, overrides={"fps": 2}).fps == 2.0
+    monkeypatch.delenv("FREEFALL_FPS")
+    assert load_config(path, overrides={"fps": 2}).fps == 2.0
+
+
+def test_invalid_fps_environment_is_rejected_even_with_an_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEFALL_FPS", "nan")
+    with pytest.raises(ConfigError, match="FREEFALL_FPS must be a finite number"):
+        load_config(write(tmp_path, ""), overrides={"fps": 2})
+
+
+def test_env_list_ignores_spaces_around_commas(tmp_path, monkeypatch):
+    """A space after a comma is how people write lists. The second id was
+    stored as " com.two", which never matches the real bundle id, so that
+    app stayed in the screenshot."""
+    monkeypatch.setenv("FREEFALL_EXCLUDE_BUNDLE_IDS", "com.one, com.two, , com.three")
+    monkeypatch.setenv("FREEFALL_ALLOWED_PROVIDERS", "openai, anthropic")
+    cfg = load_config(write(tmp_path, ""))
+    assert cfg.exclude_bundle_ids == ["com.one", "com.two", "com.three"]
+    assert cfg.allowed_providers == ["openai", "anthropic"]
 
 
 def test_valid_values_still_load(tmp_path):
