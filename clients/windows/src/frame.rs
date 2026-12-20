@@ -45,8 +45,14 @@ impl Bgra {
 
     /// Rows of a mapped staging texture (`row_pitch` bytes apart, padded).
     pub fn from_rows(width: u32, height: u32, row_pitch: usize, src: &[u8]) -> Result<Bgra, String> {
-        let row = width as usize * 4;
-        if row_pitch < row || src.len() < row_pitch * (height as usize).saturating_sub(1) + row {
+        let row = (width as usize)
+            .checked_mul(4)
+            .ok_or("capture: invalid texture readback layout")?;
+        let required_len = row_pitch
+            .checked_mul((height as usize).saturating_sub(1))
+            .and_then(|offset| offset.checked_add(row))
+            .ok_or("capture: invalid texture readback layout")?;
+        if row_pitch < row || src.len() < required_len {
             return Err("capture: short texture readback".into());
         }
         let mut data = Vec::with_capacity(row * height as usize);
@@ -464,6 +470,30 @@ mod tests {
         assert_eq!(b.data, (1..=16).collect::<Vec<u8>>());
         assert!(Bgra::from_rows(2, 2, 4, &rows).is_err());
         assert!(Bgra::from_rows(2, 3, 16, &rows).is_err());
+    }
+
+    #[test]
+    fn readback_rejects_overflowing_required_size() {
+        assert!(Bgra::from_rows(1, 2, usize::MAX, &[0, 0, 0]).is_err());
+        assert!(Bgra::from_rows(1, 3, usize::MAX, &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn readback_preserves_zero_and_ordinary_dimensions() {
+        let empty = Bgra::from_rows(0, 0, 0, &[]).unwrap();
+        assert_eq!((empty.width, empty.height, empty.data), (0, 0, Vec::new()));
+
+        let zero_width = Bgra::from_rows(0, 2, 0, &[]).unwrap();
+        assert_eq!(
+            (zero_width.width, zero_width.height, zero_width.data),
+            (0, 2, Vec::new())
+        );
+
+        let ordinary = Bgra::from_rows(1, 1, 4, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            (ordinary.width, ordinary.height, ordinary.data),
+            (1, 1, vec![1, 2, 3, 4])
+        );
     }
 
     #[test]
