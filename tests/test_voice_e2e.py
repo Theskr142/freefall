@@ -205,6 +205,9 @@ def wire(cfg, body, monkeypatch):
 
     planner = FakeProvider("scripted", SCRIPT)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_a, **_k: planner)
+    # The scripted task succeeds. A local decider cannot tell from the blank fixture frame.
+    monkeypatch.setattr(cfg, "decider", "fake")
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 1.0}')
     buf = io.BytesIO()
     Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
 

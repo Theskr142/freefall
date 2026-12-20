@@ -46,6 +46,8 @@ def planner(monkeypatch, turns, seen):
     monkeypatch.setenv(
         "OPENROUTER_API_KEY", "test-key"
     )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
+    # Verify a scripted done without ending a recovery turn early.
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 0.7}')
 
 
 async def refuse(ws, c, error):
@@ -144,6 +146,25 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     result = asyncio.run(run())
     assert lines == [*sent, 'open "Safari"', 'done "opened Safari"']
     assert result.status == "done" and result.summary == "opened Safari"
+
+
+def test_local_screen_check_reports_an_inconclusive_task_to_the_client(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['done "selected"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.decider = "local"
+            await send(ws, "input.text.append", text="select the row")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            error = await until(ws, "error", code="unverified")
+            assert "inconclusive" in error["message"]
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == 1
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):
