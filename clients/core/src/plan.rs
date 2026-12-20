@@ -90,10 +90,14 @@ impl fmt::Display for PlannedEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
     keys: Vec<String>,
-    buttons: Vec<Button>,
-    /// Where the last posted move went, and where the first held button went
-    /// down (global points): a stop lets go there.
+    buttons: Vec<HeldButton>,
+    /// Where the last posted move went (global points).
     pointer: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct HeldButton {
+    button: Button,
     pressed_at: Option<(f64, f64)>,
 }
 
@@ -122,18 +126,13 @@ impl Held {
             PlannedEvent::KeyDown { key } if !self.keys.contains(key) => self.keys.push(key.clone()),
             PlannedEvent::KeyUp { key } => self.keys.retain(|k| k != key),
             PlannedEvent::MouseMove { x, y } => self.pointer = Some((*x, *y)),
-            PlannedEvent::MouseDown { button } if !self.buttons.contains(button) => {
-                if self.buttons.is_empty() {
-                    self.pressed_at = self.pointer;
-                }
-                self.buttons.push(*button)
+            PlannedEvent::MouseDown { button } if !self.buttons.iter().any(|b| b.button == *button) => {
+                self.buttons.push(HeldButton {
+                    button: *button,
+                    pressed_at: self.pointer,
+                });
             }
-            PlannedEvent::MouseUp { button } => {
-                self.buttons.retain(|b| b != button);
-                if self.buttons.is_empty() {
-                    self.pressed_at = None;
-                }
-            }
+            PlannedEvent::MouseUp { button } => self.buttons.retain(|b| b.button != *button),
             _ => {}
         }
     }
@@ -149,7 +148,7 @@ impl Held {
         self.keys
             .iter()
             .cloned()
-            .chain(self.buttons.iter().map(|b| button_name(*b).to_string()))
+            .chain(self.buttons.iter().map(|b| button_name(b.button).to_string()))
             .collect()
     }
     /// Events that let go of everything: buttons up first, then keys up in
@@ -157,26 +156,26 @@ impl Held {
     pub fn release_events(&self) -> Vec<PlannedEvent> {
         self.buttons
             .iter()
-            .map(|b| PlannedEvent::MouseUp { button: *b })
+            .map(|b| PlannedEvent::MouseUp { button: b.button })
             .chain(self.keys.iter().rev().map(|k| PlannedEvent::KeyUp { key: k.clone() }))
             .collect()
     }
     /// What a stop (Esc twice, takeover, a failed post, exit) lets go with:
-    /// a held button first moves back to where it went down, since a button
-    /// fires where it is released, then everything goes up as in
+    /// move back to where the oldest button still held went down, since a
+    /// button fires where it is released, then let everything up as in
     /// `release_events`. A `release all` line uses `release_events`: it ends
     /// a drag where the pointer is.
     pub fn let_go_events(&self) -> Vec<PlannedEvent> {
-        let back = match self.pressed_at {
-            Some((x, y)) if !self.buttons.is_empty() => Some(PlannedEvent::MouseMove { x, y }),
-            _ => None,
-        };
+        let back = self
+            .buttons
+            .first()
+            .and_then(|b| b.pressed_at)
+            .map(|(x, y)| PlannedEvent::MouseMove { x, y });
         back.into_iter().chain(self.release_events()).collect()
     }
     pub fn clear(&mut self) {
         self.keys.clear();
         self.buttons.clear();
-        self.pressed_at = None;
     }
 }
 
@@ -280,6 +279,62 @@ mod tests {
         assert_eq!(h.release_events(), [PlannedEvent::MouseUp { button: Button::Left }]);
         h.apply(&PlannedEvent::MouseUp { button: Button::Left });
         assert!(h.let_go_events().is_empty());
+    }
+
+    #[test]
+    fn a_stop_uses_the_first_button_still_held() {
+        use PlannedEvent::{MouseMove, MouseUp};
+
+        let mut h = Held::default();
+        let run = |h: &mut Held, line| {
+            for e in plan(&parse(line).unwrap(), &MAP).unwrap() {
+                h.apply(&e);
+            }
+        };
+        for line in [
+            "move 10 72",
+            "hold mouse",
+            "move 70 74",
+            "hold mouse right",
+            "move 80 90",
+        ] {
+            run(&mut h, line);
+        }
+        let (x, y) = MAP.to_global(10, 72).unwrap();
+        assert_eq!(
+            h.let_go_events(),
+            [
+                MouseMove { x, y },
+                MouseUp { button: Button::Left },
+                MouseUp { button: Button::Right }
+            ]
+        );
+
+        run(&mut h, "release mouse");
+        assert_eq!(h.names(), ["mouse_right"]);
+        assert_eq!(h.release_events(), [MouseUp { button: Button::Right }]);
+        let (x, y) = MAP.to_global(70, 74).unwrap();
+        let stop = [MouseMove { x, y }, MouseUp { button: Button::Right }];
+        assert_eq!(h.let_go_events(), stop);
+        run(&mut h, "hold mouse right"); // Repeating the hold must not change its origin.
+        assert_eq!(h.let_go_events(), stop);
+    }
+
+    #[test]
+    fn a_hold_before_the_first_move_has_no_return_point() {
+        let mut h = Held::default();
+        h.apply(&PlannedEvent::MouseDown { button: Button::Left });
+        h.apply(&PlannedEvent::MouseMove { x: 10.0, y: 20.0 });
+        h.apply(&PlannedEvent::MouseDown { button: Button::Middle });
+        assert_eq!(h.let_go_events(), h.release_events());
+        h.apply(&PlannedEvent::MouseUp { button: Button::Left });
+        assert_eq!(
+            h.let_go_events(),
+            [
+                PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+                PlannedEvent::MouseUp { button: Button::Middle }
+            ]
+        );
     }
 
     #[test]
