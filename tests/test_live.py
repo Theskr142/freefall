@@ -570,6 +570,68 @@ def test_live_agent_end_to_end_with_fake_backend():
     assert seen and any(t.get("vad") == "end" for t in trace)
 
 
+@pytest.fixture
+def check_agent():
+    from freefall.decide import Answer
+
+    session = Session(Config(provider="fake:scripted", decider="fake"))
+    session.clock.now = lambda: 1.0
+    verifier = Mock(decide=AsyncMock(return_value=[Answer("check", "predicate", probability=0.9)]))
+    yield LiveAgent(session, FakeLiveBackend(), None, verifier)
+    session.tasks.close()
+
+
+@pytest.mark.parametrize("frame_t", [0.5, 1.1, 1.15])
+def test_live_check_does_not_verify_a_stale_frame_on_timeout(check_agent, frame_t):
+    async def run():
+        agent = check_agent
+        ring = agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, frame_t))
+        agent.last_act_t = 1.0
+        # Exercise the real predicate without waiting through the timeout.
+        wait_for = ring.wait_for
+        ring.wait_for = lambda predicate, timeout: wait_for(predicate, timeout=0)
+        result = await agent.tool_check()
+        assert not result["ok"] and "answer" not in result
+        agent.decider.decide.assert_not_awaited()
+        assert agent.metrics.decisions == 0
+
+        fresh = ring.push(Frame(jpeg(16, 16), 16, 16, 1.25, changed=False))
+        assert (await agent.tool_check())["answer"] == "yes"
+        assert agent.decider.decide.await_args.kwargs["images"] == [fresh]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("check_first", [False, True])
+def test_live_check_uses_the_newest_frame_when_it_overlaps_an_action(check_agent, check_first):
+    async def run():
+        agent = check_agent
+        ring = agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, 0.5))
+
+        async def act(lines):
+            await asyncio.sleep(0)  # Let the paired check start before the acknowledgement.
+            return ["press enter (ok)"]
+
+        agent.s.live_act = act
+
+        async def press():
+            assert (await agent.tool_act(["press enter"]))["ok"]
+            ring.push(Frame(jpeg(16, 16), 16, 16, 1.2))
+            return ring.push(Frame(jpeg(16, 16), 16, 16, 1.3))
+
+        if check_first:
+            agent.last_act_t = 0.5  # A check waiting on a prior action must not block the next one.
+            result, newest = await asyncio.gather(agent.tool_check(), press())
+        else:
+            newest, result = await asyncio.gather(press(), agent.tool_check())
+        assert result["answer"] == "yes"
+        assert agent.decider.decide.await_args.kwargs["images"] == [newest]
+
+    asyncio.run(run())
+
+
 def test_act_rejects_raw_coordinates_and_unknown_refs():
     async def run():
         s, _ = local_session()
