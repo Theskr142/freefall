@@ -87,6 +87,30 @@ pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, Stri
     })
 }
 
+fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    let x1 = a[0].max(b[0]);
+    let y1 = a[1].max(b[1]);
+    let x2 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y2 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
+}
+
+/// The parts of a window visible inside the Private capture mask, in global pixels.
+pub fn window_clips(window: [f64; 4], keep: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let mut clips = Vec::new();
+    for &mask in keep {
+        if let Some(part) = intersect(window, mask) {
+            // The window's own mask normally covers it. Painting the same
+            // pixels again through overlapping masks cannot change the result.
+            if part == window {
+                return vec![window];
+            }
+            clips.push(part);
+        }
+    }
+    clips
+}
+
 /// One captured window of the target: its pixels and where they sit
 /// (global pixels, top-left), and the parts of it the plan keeps.
 pub struct Layer<'a> {
@@ -411,6 +435,45 @@ mod tests {
         let c = crop(&d, [-4.0, 0.0], [-1.0, 1.0, 1.0, 1.0]).unwrap();
         assert_eq!((c.width, c.height, c.data[0]), (1, 1, 77));
         assert!(crop(&d, [0.0, 0.0], [10.0, 10.0, 5.0, 5.0]).is_err());
+    }
+
+    #[test]
+    fn overlapping_masks_paint_a_whole_window_once() {
+        let window = [-6.0, 3.0, 8.0, 4.0];
+        let partial = [-4.0, 3.0, 5.0, 4.0];
+        assert_eq!(window_clips(window, &[partial, window, partial]), vec![window]);
+    }
+
+    #[test]
+    fn window_clips_keep_disjoint_parts_separate() {
+        let window = [-4.0, 2.0, 10.0, 4.0];
+        let masks = [[-5.0, 1.0, 3.0, 4.0], [2.0, 3.0, 9.0, 3.0], [6.0, 2.0, 1.0, 4.0]];
+        assert_eq!(
+            window_clips(window, &masks),
+            vec![[-4.0, 2.0, 2.0, 3.0], [2.0, 3.0, 4.0, 3.0]]
+        );
+        assert!(window_clips(window, &masks[2..]).is_empty());
+    }
+
+    #[test]
+    fn disjoint_clips_use_the_same_window_origin_and_leave_the_gap_black() {
+        let mut image = Bgra::black(7, 1);
+        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+            pixel[0] = (i + 1) as u8;
+        }
+        let region = [-4.0, 0.0, 7.0, 1.0];
+        let clips = window_clips(region, &[[-5.0, 0.0, 3.0, 1.0], [1.0, 0.0, 3.0, 1.0]]);
+        let layers: Vec<_> = clips
+            .into_iter()
+            .map(|keep| Layer {
+                image: &image,
+                origin: [-4.0, 0.0],
+                keep,
+            })
+            .collect();
+        let out = composite(region, &layers);
+        let blue: Vec<_> = out.data.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(blue, [1, 2, 0, 0, 0, 6, 7]);
     }
 
     #[test]

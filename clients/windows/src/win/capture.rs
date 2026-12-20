@@ -355,14 +355,6 @@ impl WinCapture {
     }
 }
 
-fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
-    let x1 = a[0].max(b[0]);
-    let y1 = a[1].max(b[1]);
-    let x2 = (a[0] + a[2]).min(b[0] + b[2]);
-    let y2 = (a[1] + a[3]).min(b[1] + b[3]);
-    (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
-}
-
 impl Capture for WinCapture {
     fn refresh(&mut self) {
         self.refresh_layout();
@@ -419,49 +411,49 @@ impl WinCapture {
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
         let windows = probe::windows();
         let order = winlist::paint_order(&windows, target);
-        let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
+        let mut wanted = Vec::new();
         for (hwnd, rect) in order {
             // The app the window belongs to (a Store app frame: the app, not the frame host).
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
                 return Err("capture: a window changed owner".into());
             }
-            for k in keep {
-                if let Some(part) = intersect(rect, *k) {
-                    wanted.push((hwnd, rect, part));
-                }
+            let clips = frame::window_clips(rect, keep);
+            if !clips.is_empty() {
+                wanted.push((hwnd, [rect[0], rect[1]], clips));
             }
         }
         if wanted.is_empty() {
             return Err("capture: no window of the target app on screen".into());
         }
         // Close streams of windows that are gone; the monitor streams stay.
-        let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+        self.streams
+            .retain(|k, _| *k < 0 || wanted.iter().any(|(hwnd, ..)| hwnd == k));
+        // Refresh once per window. All clips in this grab use the same pixels.
+        for &(hwnd, ..) in &wanted {
+            self.window_image(hwnd)?;
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
                 self.streams.remove(&hwnd);
-                continue;
             }
-            images.push((img, rect, part));
         }
-        if images.is_empty() {
+        // All stream mutations are finished. Borrow the verified images in
+        // paint order instead of cloning a full BGRA buffer for each clip.
+        let mut layers = Vec::new();
+        for (hwnd, origin, clips) in wanted {
+            let Some(image) = self.streams.get(&hwnd).and_then(|s| s.last.as_ref()) else {
+                continue; // the owner changed after the read
+            };
+            for keep in clips {
+                layers.push(Layer { image, origin, keep });
+            }
+        }
+        if layers.is_empty() {
             return Err("capture: no window of the target app on screen".into());
         }
-        let layers: Vec<Layer> = images
-            .iter()
-            .map(|(image, rect, part)| Layer {
-                image,
-                origin: [rect[0], rect[1]],
-                keep: *part,
-            })
-            .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
     }
