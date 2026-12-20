@@ -158,6 +158,17 @@ def test_deepseek_stream(mock, monkeypatch):
     assert (p.timing.input_tokens, p.timing.output_tokens) == (7, 2)
 
 
+def test_deepseek_v4_pro_is_text_only(mock, monkeypatch):
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "ready"}}]}]))
+    cfg = cfg_with(monkeypatch, DEEPSEEK_API_KEY="d")
+    pro = get_provider("deepseek:deepseek-v4-pro", cfg)
+    assert collect(pro, images=()) == ["ready"]
+    body = json.loads(seen[0].content)
+    assert body["model"] == "deepseek-v4-pro" and body["messages"][-1]["content"] == "do it"
+    assert get_provider("deepseek:deepseek-flash", cfg).supports_images is True
+    assert pro.supports_images is False
+
+
 def test_deepseek_needs_its_key(mock, monkeypatch):
     seen = mock(lambda r: sse([]))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
