@@ -2,6 +2,7 @@
 that app, stay capped, can be turned off, and never weaken safety."""
 
 import asyncio
+import codecs
 import json
 import sys
 
@@ -108,6 +109,30 @@ def test_a_hand_edited_file_is_trimmed_to_the_caps(store):
     notes = store.all()
     assert len(notes) == MAX_APPS
     assert notes["App 0"] == ["a", "d", "e", "f", "g"]
+
+
+def test_notes_saved_by_windows_powershell(store):
+    store.path.parent.mkdir(parents=True)
+    apps = {"Mail": ["Répondre en français"], "Chat": ["Reply in the thread"]}
+    data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False).encode("utf-8")
+    store.path.write_bytes(codecs.BOM_UTF8 + data + b"\r\n")
+
+    assert store.for_app("Mail.exe") == ("Mail", apps["Mail"])
+    assert store.for_app("Calendar") is None
+    store.add("mail", MAIL_NOTE)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    assert saved["apps"] == {"Mail": [*apps["Mail"], MAIL_NOTE], "Chat": apps["Chat"]}
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"apps":{"Mail":["\xff"]}}', codecs.BOM_UTF8 + b'{"apps":{}}'])
+def test_invalid_notes_after_a_utf8_bom_are_never_overwritten(store, body):
+    store.path.parent.mkdir(parents=True)
+    original = codecs.BOM_UTF8 + body
+    store.path.write_bytes(original)
+    assert store.for_app("Mail") is None
+    with pytest.raises(AppNotesError, match="cannot read"):
+        store.add("Mail", MAIL_NOTE)
+    assert store.path.read_bytes() == original
 
 
 def test_a_broken_file_means_no_notes_and_is_never_overwritten(store):
