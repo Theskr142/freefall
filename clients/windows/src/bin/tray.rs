@@ -1242,7 +1242,10 @@ mod app {
                 }
                 if !added && !t::icon_retry(tries) {
                     with_app(|a| {
-                        append_log(a.task, "The notification area did not take the icon; this window stays open.");
+                        append_log(
+                            a.task,
+                            "The notification area did not take the icon; this window stays open.",
+                        );
                         append_log(a.task, "The icon comes back when Explorer restarts.");
                         show(a.task);
                     });

@@ -150,11 +150,7 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     if !private.is_empty() {
         args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
     }
-    args.extend([
-        "--seconds".into(),
-        seconds.to_string(),
-        "--yes".into(),
-    ]);
+    args.extend(["--seconds".into(), seconds.to_string(), "--yes".into()]);
     Ok(args)
 }
 
@@ -626,7 +622,7 @@ mod tests {
     fn only_this_trays_entry_is_taken_away() {
         let tray = Path::new(TRAY);
         // Another copy of the tray (an older build in another folder) keeps its entry.
-        let other = "\"C:\\Users\\me\\AppData\\Local\\Programs\\Freefall\\freefall-tray.exe\"";
+        let other = "\"C:\\Other Build\\Freefall\\freefall-tray.exe\"";
         let mut e = FakeEntry {
             run: Some(other.into()),
             approved: Some(vec![3]),
