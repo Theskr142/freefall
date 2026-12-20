@@ -115,21 +115,22 @@ class ComparisonBudget(unittest.TestCase):
                 self.assertFalse(pilot.safety(Path("candidate"))[1])
                 run.assert_called_once()
 
-    def test_full_windows_runs_get_the_same_bounded_budget(self):
+    def test_full_runs_get_the_same_bounded_budget_on_every_platform(self):
         def slow_suite(command, *, timeout, **kwargs):
             if timeout < 601:
                 raise subprocess.TimeoutExpired(command, timeout)
             Path(command[2]).write_text('{"test_ok": "passed"}')
             return subprocess.CompletedProcess(command, 0)
 
-        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run", side_effect=slow_suite) as run:
-            for side in ("base", "candidate"):
-                self.assertEqual(pilot.tests(Path(side), ["tests", "--deselect=abc"]), {"test_ok": "passed"})
-            self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [1200, 1200])
+        for platform in ("linux", "win32"):
+            with patch.object(sys, "platform", platform), patch.object(subprocess, "run", side_effect=slow_suite) as run:
+                for side in ("base", "candidate"):
+                    self.assertEqual(pilot.tests(Path(side), ["tests", "--deselect=abc"]), {"test_ok": "passed"})
+                self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [1200, 1200])
 
     def test_timeout_blocks_comparison_without_disclosing_output(self):
-        for platform, selection, seconds in (("linux", ["tests"], 600), ("win32", ["test.py::test_one"], 600),
-                                             ("win32", ["tests"], 1200)):
+        for platform, selection, seconds in (("linux", ["tests"], 1200), ("linux", ["test.py::test_one"], 600),
+                                             ("win32", ["test.py::test_one"], 600), ("win32", ["tests"], 1200)):
             for side in ("base", "candidate"):
                 failure = subprocess.TimeoutExpired("hidden command", seconds, output="hidden text")
                 with patch.object(sys, "platform", platform), patch.object(subprocess, "run", side_effect=failure) as run:

@@ -60,10 +60,10 @@ def run(root, *args, allowed=(0,), timeout=600):
 def tests(root, selection, *, conditional=False):
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / "outcomes.json"
-        # Collection and execution share one process. Windows can take over ten minutes per tree.
+        # Collection and execution share one process. A full tree can take over ten minutes on any hosted runner.
         selection = list(selection)
         full = selection[:1] == ["tests"]
-        budget = 1200 if sys.platform == "win32" and full else 600
+        budget = 1200 if full else 600
         side = root.name if root.name in {"base", "candidate"} else "snapshot"
         start = time.monotonic()
         try:
