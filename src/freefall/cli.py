@@ -778,10 +778,24 @@ def _port_open(host: str, port: int) -> bool:
 
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
+    capture_fix = None
+    if sys.platform == "win32" and (cfg.exclude_bundle_ids or args.capture_backend == "sck"):
+        # Windows refuses both settings before creating any backend, so asking
+        # make_backend gives the refusal a run would give without capturing.
+        from .capture.backends import CaptureError, make_backend
+
+        try:
+            make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        except CaptureError as exc:
+            capture_fix = str(exc)
+            if cfg.exclude_bundle_ids:
+                capture_fix += " Remove exclude_bundle_ids from the config file or FREEFALL_EXCLUDE_BUNDLE_IDS, or drop --exclude-app."
     print(f"freefall {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
     perms = _perm_checks()
     for name, status, why in perms:
+        if name == "Screen capture" and capture_fix:
+            status, why = "unsupported", "see the capture settings under To fix"
         print_report(why, first=f"  {name:<17} {status:<14} ", rest=" " * 32)
     app_lines, app_fixes, has_app = ([], [], False) if sys.platform != "darwin" else app_status.check()
     if app_lines:
@@ -867,6 +881,8 @@ def cmd_doctor(args) -> int:
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
+    if capture_fix:
+        fixes.append(capture_fix)
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
