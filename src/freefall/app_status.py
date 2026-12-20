@@ -26,11 +26,13 @@ def status_path(home: Path | None = None) -> Path:
     return (home or Path.home()) / STATUS_FILE
 
 
+def _places(home: Path) -> list[Path]:
+    return [place if place.is_absolute() else home / place for place in APP_PLACES]
+
+
 def installed_app(home: Path | None = None) -> Path | None:
     """Freefall.app in /Applications or ~/Applications, else None."""
-    home = home or Path.home()
-    for place in APP_PLACES:
-        path = place if place.is_absolute() else home / place
+    for path in _places(home or Path.home()):
         if path.is_dir():
             return path
     return None
@@ -120,5 +122,11 @@ def check(home: Path | None = None, now: float | None = None) -> tuple[list[str]
     """(lines, fixes, the app is installed or has recorded a check)."""
     app = installed_app(home)
     status = read_status(status_path(home))
+    recorded = status.get("app_path") if status else None
+    if app is None and isinstance(recorded, str) and recorded and Path(recorded) in _places(home or Path.home()):
+        # The app was moved to the Trash after its last check, and
+        # Application Support keeps the file: this Mac has no app now.
+        lines, fixes = report(None, None, now)
+        return [*lines, f"  Its last recorded check came from {recorded}, which is no longer there."], fixes, False
     lines, fixes = report(status, app, now)
     return lines, fixes, app is not None or status is not None
