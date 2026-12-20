@@ -607,6 +607,8 @@ Replace the example URL with your gateway URL; for a gateway on another host, us
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported, and not tested; Freefall says so plainly instead of failing. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 
+**Why does Windows say the cursor is outside all active displays?** If the display layout changes, the CLI can lose track of which screen is under the cursor. It stops before capturing a different screen. Move the pointer onto the screen you want and retry, or use `--display N` to choose a screen by its position in the current `freefall doctor` list. The main screen is `--display 1`.
+
 ## Roadmap
 
 - Signed and notarized app downloads, so you do not need to build the app yourself.
