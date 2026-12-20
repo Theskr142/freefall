@@ -74,6 +74,42 @@ def test_mandatory_reasoning_retries_once_at_low_effort_with_headroom():
     assert third["reasoning"] == {"effort": "low", "exclude": True}
 
 
+def test_overlapping_streams_each_retry_their_own_reasoning_refusal():
+    p = provider()
+    seen = {"first": [], "second": []}
+
+    async def go():
+        both_sent = asyncio.Barrier(2)
+
+        async def handle(request):
+            body = json.loads(request.content)
+            name = body["messages"][0]["content"]
+            seen[name].append((body["reasoning"], body["max_tokens"]))
+            if body["reasoning"] == {"enabled": False}:
+                # Neither stream learns the requirement until both have sent their first request.
+                await both_sent.wait()
+                return httpx.Response(400, json=MANDATORY)
+            return sse(name)
+
+        async def collect(name):
+            return [chunk async for chunk in p.stream([Message("user", name)], max_tokens=600)]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with patch("freefall.providers._http.client", return_value=client):
+                return await asyncio.wait_for(asyncio.gather(collect("first"), collect("second")), timeout=5)
+
+    assert asyncio.run(go()) == [["first"], ["second"]]
+    for requests in seen.values():
+        assert requests == [({"enabled": False}, 600), ({"effort": "low", "exclude": True}, 600 + REASONING_HEADROOM)]
+
+
+def test_refusal_when_already_using_low_effort_is_not_retried():
+    p = provider()
+    p.reasoning_required = True
+    with pytest.raises(ProviderError):
+        run(p, [httpx.Response(400, json=MANDATORY), sse("unexpected retry")])
+
+
 def test_other_400s_are_not_retried():
     other = {"error": {"message": "max_tokens is too large", "code": 400}}
     with pytest.raises(ProviderError):
