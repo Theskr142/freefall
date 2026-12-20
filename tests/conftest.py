@@ -17,7 +17,6 @@ ISSUE = "issue #63"
 POSIX_UID = "the ChatGPT plan provider calls os.getuid, so it cannot run on Windows"
 POSIX_MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
 TMP_PATH = "hard-codes /tmp, which Windows does not have"
-LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     # tests/test_chatgpt_provider.py
@@ -45,7 +44,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     # tests/test_data_dir.py
     "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": POSIX_MODES,
     "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": POSIX_MODES,
-    "tests/test_data_dir.py::test_cli_then_brain_works_on_a_fresh_home": "Path.home() on Windows ignores the HOME the test sets",
     "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": POSIX_MODES,
     # tests/test_elements.py
     "tests/test_elements.py::test_denied_element_text_never_reaches_the_client": TMP_PATH,
@@ -54,15 +52,8 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_elements.py::test_planner_gets_the_table_and_acts_by_id": TMP_PATH,
     "tests/test_elements.py::test_stale_element_result_replans_on_a_newer_frame": TMP_PATH,
     "tests/test_elements.py::test_tables_only_from_a_target_app_client": TMP_PATH,
-    # tests/test_instant.py
-    "tests/test_instant.py::test_again_repeats_the_last_scroll_and_click_uses_the_pointer": LOOPBACK,
-    "tests/test_instant.py::test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network": LOOPBACK,
-    "tests/test_instant.py::test_instant_runs_through_gate_and_mode": LOOPBACK,
-    "tests/test_instant.py::test_spoken_click_lands_at_the_pointer_from_push_to_talk": LOOPBACK,
     # tests/test_safety_tasks_capture.py
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
-    # tests/test_windows_control.py
-    "tests/test_windows_control.py::test_windows_serve_and_bridge_end_to_end": "known gap: times out on the hosted Windows runner; needs a real Windows machine",
 }
 
 
@@ -89,9 +80,41 @@ GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_c
 
 
 @pytest.fixture(autouse=True)
+def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Push to talk falls back to a speech model downloaded on this computer:
+    tests never see the real models folder, or a developer's downloaded model
+    would answer where the test expects an error. Tests that need one set
+    FREEFALL_MODELS_DIR themselves."""
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path_factory.mktemp("speech-models")))
+
+
+@pytest.fixture(autouse=True)
+def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """A live brain takes the acting lock (safety/acting.py): each test gets
+    its own, never the one in the real home folder."""
+    from freefall.safety import acting
+
+    path = tmp_path_factory.mktemp("acting") / acting.FILE_NAME
+    monkeypatch.setattr(acting, "lock_path", lambda: path)
+
+
+@pytest.fixture(autouse=True)
+def _no_installed_freefall_app(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """`freefall doctor` looks for Freefall.app and its readiness.json: each test
+    sees an empty home and no /Applications copy, never this computer's."""
+    from freefall import app_status
+
+    home = tmp_path_factory.mktemp("app-home")
+    monkeypatch.setattr(app_status, "APP_PLACES", (home / "Applications/Freefall.app",))
+    real_check = app_status.check
+    monkeypatch.setattr(app_status, "check", lambda home_=None, now=None: real_check(home_ or home, now))
+
+
+@pytest.fixture(autouse=True)
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 
+    from freefall.safety import gate
     from freefall.safety.gate import SafetyGate
 
     gate_test = request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS)
@@ -99,8 +122,37 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         brain_host.as_brain_host(monkeypatch, "macos")
     problems: list[str] = []
     original = SafetyGate.__init__
+    original_combo = SafetyGate._combo
+
+    def always_asks(keys: set[str], confirm: list[set[str]], send: list[set[str]]) -> str | None:
+        if any(c <= keys for c in confirm):
+            return "deletes"
+        return "sends" if any(c <= keys for c in send) else None
+
+    def combo(self, keys: set[str]):
+        # A gate without a platform takes the OS running the test. When a key
+        # combo is a delete or send shortcut on one OS and not on the other
+        # (Cmd+Return sends on a Mac; on Windows cmd is the Windows key), the
+        # test passes on one runner and fails on the other, so it must name
+        # the platform and the brain host. A test that pins the brain's OS
+        # (as_brain_host, or its own sys for the key module) runs the same
+        # everywhere.
+        if getattr(self, "_test_platformless", False) and not brain_host.pinned():
+            mac = always_asks(keys, gate.CONFIRM_COMBOS, gate.SEND_COMBOS)
+            pc = always_asks(
+                keys,
+                gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS,
+                gate.WINDOWS_SEND_COMBOS + gate.WINDOWS_SYSTEM_COMBOS,
+            )
+            if mac != pc:
+                problems.append(
+                    f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "
+                    "and not the other: pass platform= and call brain_host.as_brain_host(monkeypatch, platform)"
+                )
+        return original_combo(self, keys)
 
     def checked(self, *args, platform=None, **kw):
+        self._test_platformless = platform is None
         if platform is None:
             if gate_test:
                 problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
@@ -118,6 +170,7 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         original(self, *args, platform=platform, **kw)
 
     monkeypatch.setattr(SafetyGate, "__init__", checked)
+    monkeypatch.setattr(SafetyGate, "_combo", combo)
     yield
     if problems:
         pytest.fail("this test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))
