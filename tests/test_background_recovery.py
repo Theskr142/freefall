@@ -14,6 +14,7 @@ No TCP, model or OS input: real WebSocket frames against a fake planner.
 """
 
 import asyncio
+import math
 
 import pytest
 
@@ -101,7 +102,11 @@ def test_recovery_waits_only_for_posted_input(monkeypatch, turns):
     # click. Neither should wait for the refused open, even on a later turn.
     clicks = [t.dispatched_t for t in brain.timings if t.command == "click 10 10"]
     assert [t for t, _ in waits] == clicks * 2
-    assert [at for _, at in waits if at is not None] == [42.0] * len(clicks)
+    # Fork-only, with #2168: its app-response clock waits from the float just
+    # below the post time. The settle waits still use the post time exactly.
+    app_response_at = math.nextafter(42.0, -math.inf)
+    assert [at for _, at in waits if at == app_response_at] == [app_response_at] * len(clicks)
+    assert [at for _, at in waits if at not in (None, app_response_at)] == [42.0] * len(clicks)
     # The stale-plan watcher still needs the last click across turn boundaries.
     assert brain._last_dispatch_t == (clicks[-1] if clicks else None)
     if 'done "opened"' in lines:
