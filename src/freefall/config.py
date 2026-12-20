@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
+import re
 import sys
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -643,3 +644,20 @@ def split_spec(spec: str) -> tuple[str, str]:
     if not sep:
         return vendor.strip().lower(), ""
     return vendor.strip().lower(), rest.strip()
+
+
+_LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}$")
+
+
+def normalize_language(code: str | None) -> str:
+    """ "es", "ES", "pt-BR", "pt_BR" -> "es", "es", "pt", "pt". "" or "auto" -> "".
+
+    Whisper takes the bare ISO 639-1 code; the region only matters to the
+    planner, which reads the same language either way."""
+    raw = (code or "").strip().lower().replace("_", "-")
+    if raw in {"", "auto", "detect"}:
+        return ""
+    base = raw.split("-", 1)[0]
+    if not _LANGUAGE_CODE.match(base):
+        raise ValueError(f"unknown language {code!r}: use an ISO 639-1 code such as es, fr or pt-BR, or auto")
+    return base

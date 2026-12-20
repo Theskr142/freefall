@@ -23,14 +23,13 @@ import base64
 import io
 import ipaddress
 import math
-import re
 import time
 import wave
 from typing import Protocol
 
 import httpx
 
-from ..config import Config, split_spec
+from ..config import Config, normalize_language, split_spec
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
@@ -57,21 +56,6 @@ LANGUAGES = {
     "tr": "Turkish",
     "uk": "Ukrainian",
 }
-_CODE = re.compile(r"^[a-z]{2,3}$")
-
-
-def normalize_language(code: str | None) -> str:
-    """ "es", "ES", "pt-BR", "pt_BR" -> "es", "es", "pt", "pt". "" or "auto" -> "".
-
-    Whisper takes the bare ISO 639-1 code; the region only matters to the
-    planner, which reads the same language either way."""
-    raw = (code or "").strip().lower().replace("_", "-")
-    if raw in {"", "auto", "detect"}:
-        return ""
-    base = raw.split("-", 1)[0]
-    if not _CODE.match(base):
-        raise ValueError(f"unknown language {code!r}: use an ISO 639-1 code such as es, fr or pt-BR, or auto")
-    return base
 
 
 def language_name(code: str | None) -> str:
