@@ -445,6 +445,71 @@ def test_instant_click_rejects_a_crop_that_moves_during_task_update():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "late,sent",
+    [
+        (None, True),
+        (dict(display=7, scale=2), True),
+        (dict(display=8, scale=2), False),
+        (dict(display=7, scale=2, region=[100, 50, 64, 48]), False),
+        ("then-frame-18", False),
+    ],
+    ids=["no-meta", "same-display", "other-display", "window-crop", "other-display-then-newer-frame"],
+)
+def test_instant_click_rejects_first_metadata_that_remaps_its_frame(late, sent):
+    """Frame 17 arrives without metadata, so it maps through the session's
+    first display (7), and an instant click is mapped on it. While the task
+    update goes out, frame 17's first metadata arrives and updates it in
+    place. Naming another display or a window crop means the pixel was
+    computed for another place on the desktop."""
+
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.request = AsyncMock(return_value={"ok": True})
+        publish = s.publish_tasks
+        delivered = []
+
+        async def meta(seq, **data):
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=seq, **data))))
+
+        async def publish_tasks(*args, **kwargs):
+            if s.current and late is not None and not delivered:
+                delivered.append(late)
+                if late == "then-frame-18":
+                    await meta(17, display=8, scale=2)
+                    s.media(frame(18))
+                    await meta(18, display=8, scale=2)
+                else:
+                    await meta(17, **late)
+            await publish(*args, **kwargs)
+
+        s.publish_tasks = publish_tasks
+        try:
+            displays = [
+                dict(id=7, origin=[100, 50], width_pt=64, height_pt=48),
+                dict(id=8, origin=[164, 50], width_pt=64, height_pt=48),
+            ]
+            await s.create(dict(mode="dry-run", capture="screen", displays=displays))
+            s.media(frame(17))
+            data = dict(text="click", pointer=dict(x=110, y=60))
+            await s.receive(json.dumps(dict(type="input.text.append", data=data)))
+            await s.job
+            if sent:
+                s.request.assert_awaited_once()
+                cmd = s.request.await_args.kwargs["cmds"][0]
+                assert cmd["frame_seq"] == 17 and cmd["target"]["display"] == 7
+            else:
+                s.request.assert_not_awaited()
+                assert (await s.call("tasks"))[0]["state"] == "stopped"
+                events = [json.loads(call.args[0]) for call in s.ws.send.await_args_list]
+                error = next(e["data"] for e in events if e["type"] == "error")
+                assert error["code"] == "instant" and "screen changed" in error["message"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_region_freshness():
     s = Session(Config())
     s.media(frame())

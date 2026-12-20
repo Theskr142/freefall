@@ -604,6 +604,26 @@ class Session:
         ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
         return ready is not None
 
+    # (frame, mapping) the running instant line's pointer was mapped with.
+    planned_mapping = None
+
+    @staticmethod
+    def frame_mapping(frame):
+        """How a global point maps into `frame`'s pixels: through the window
+        crop the frame names, else through its display (as
+        instant.pointer_in_frame does)."""
+        region = frame.meta.get("region")
+        if isinstance(region, list) and len(region) == 4 and all(isinstance(v, (int, float)) for v in region):
+            return ("region", tuple(region))
+        return ("display", frame.meta.get("display"))
+
+    def remapped(self, frame):
+        """True when the running instant line's pointer was mapped into
+        `frame` and the frame's own metadata, which arrives after the JPEG and
+        updates it in place, now maps it to another display or crop."""
+        planned = self.planned_mapping
+        return planned is not None and planned[0] is frame and self.frame_mapping(frame) != planned[1]
+
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
@@ -1373,6 +1393,8 @@ class Session:
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
+                if point is not None:
+                    self.planned_mapping = (frame, self.frame_mapping(frame))
                 lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
                 # A newer frame can arrive during the update. Keep the frame
@@ -1431,6 +1453,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            self.planned_mapping = None
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)

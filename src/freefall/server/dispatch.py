@@ -283,6 +283,13 @@ class WireSink(Executor):
             pending = latest if frame.meta.get("meta_received") else frame
             if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
                 return True
+        remapped = getattr(s, "remapped", None)  # stand-in sessions map no pointer
+        if remapped is not None and remapped(frame):
+            # The frame's first metadata arrived after the server mapped the
+            # pointer into it, and it names another display or crop. The
+            # metadata updates the frame in place, so stale() compares the
+            # frame with itself and cannot see it.
+            return True
         return stale(cmd, frame, latest, s.clock.now())
 
     async def execute(self, cmd, frame):
