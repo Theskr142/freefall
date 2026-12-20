@@ -180,11 +180,26 @@ impl Capture for RecordingCapture {
     }
 }
 
+fn secure_fields(nodes: &[AxNode], target: TargetBinding) -> usize {
+    let mut count = 0;
+    for n in nodes {
+        if n.owner == Some(target) && n.role == "field" && n.secure {
+            assert!(n.value.is_none(), "password field retained a value");
+            assert!(n.children.is_empty(), "password field retained children");
+            count += 1;
+        }
+        count += secure_fields(&n.children, target);
+    }
+    count
+}
+
 fn values(nodes: &[AxNode], out: &mut Vec<String>) {
     for n in nodes {
         out.extend(n.value.clone());
         out.extend(n.title.clone());
         out.extend(n.label.clone());
+        out.extend(n.placeholder.clone());
+        out.extend(n.id.clone());
         values(&n.children, out);
     }
 }
@@ -244,19 +259,25 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     let (owner, w, h) = *frames.borrow().last().unwrap();
     assert_eq!(owner, Some(target), "Private-mode frames come from the target only");
     let tree = trees.borrow().last().unwrap().clone();
+    // A missing password control would also leave just one field in the table.
+    assert_eq!(
+        secure_fields(&tree, target),
+        1,
+        "expected the fixture's password field before filtering"
+    );
     let (table, _) = privacy::element_table(&tree, target, [w, h]);
     let field = table
         .iter()
         .find(|e| e.role == "field")
-        .unwrap_or_else(|| panic!("no field in {table:?}"));
+        .expect("no editable field in the fixture table");
     let button = table
         .iter()
         .find(|e| e.title.as_deref() == Some("Press me"))
-        .unwrap_or_else(|| panic!("no button in {table:?}"));
+        .expect("no button in the fixture table");
     assert_eq!(
         table.iter().filter(|e| e.role == "field").count(),
         1,
-        "the password field is never listed: {table:?}"
+        "the password field is never listed"
     );
     std::fs::write(
         &script,
@@ -309,7 +330,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     }
     assert!(
         !seen.iter().any(|v| v.contains(SECRET)),
-        "the password field was read: {seen:?}"
+        "the fixture password appeared in the accessibility tree"
     );
     assert!(reads.borrow().iter().all(|r| *r == target));
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
