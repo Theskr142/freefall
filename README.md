@@ -5,6 +5,7 @@ Each report covers the commit shown and links to its job logs.
 | Pull request | Commit | Python comparison |
 |---|---|---|
 | [#2623](https://github.com/walidboulanouar/freefall/pull/2623) | 8308b70b | [No new test failures](./2623/README.md) |
+| [#2621](https://github.com/walidboulanouar/freefall/pull/2621) | bb92e04f | [No new test failures](./2621/README.md) |
 | [#2609](https://github.com/walidboulanouar/freefall/pull/2609) | 6785821f | [Review needed](./2609/README.md) |
 | [#2607](https://github.com/walidboulanouar/freefall/pull/2607) | 54edf6f4 | [No new test failures](./2607/README.md) |
 | [#2605](https://github.com/walidboulanouar/freefall/pull/2605) | 9b88399e | [No new test failures](./2605/README.md) |

@@ -595,9 +595,9 @@
   },
   "2621": {
     "base": "67d375713405aab12cea4bc5eadab121d822af71",
-    "head": "654af5bcd3e3f191b9be4dfbb8d174a94525cd4f",
-    "run": 50686290257,
-    "verdict": "Review needed"
+    "head": "bb92e04fbda05c1fcfcad4ef3c392cfa64242efe",
+    "run": 50694182368,
+    "verdict": "No new test failures"
   },
   "2623": {
     "base": "67d375713405aab12cea4bc5eadab121d822af71",
