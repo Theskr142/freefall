@@ -4,6 +4,7 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
+| [#2621](https://github.com/walidboulanouar/freefall/pull/2621) | 654af5bc | [Awaiting checks](./2621/README.md) |
 | [#2609](https://github.com/walidboulanouar/freefall/pull/2609) | 6785821f | [Review needed](./2609/README.md) |
 | [#2607](https://github.com/walidboulanouar/freefall/pull/2607) | 54edf6f4 | [No new test failures](./2607/README.md) |
 | [#2605](https://github.com/walidboulanouar/freefall/pull/2605) | 9b88399e | [No new test failures](./2605/README.md) |
@@ -75,6 +76,7 @@ Each report covers the commit shown and links to its job logs.
 | [#1587](https://github.com/walidboulanouar/freefall/pull/1587) | c57300fc | [No new test failures](./1587/README.md) |
 | [#1585](https://github.com/walidboulanouar/freefall/pull/1585) | fb819096 | [No new test failures](./1585/README.md) |
 | [#1580](https://github.com/walidboulanouar/freefall/pull/1580) | 837d7385 | [No new test failures](./1580/README.md) |
+| [#1471](https://github.com/walidboulanouar/freefall/pull/1471) | 2c2ee742 | [Awaiting checks](./1471/README.md) |
 | [#1464](https://github.com/walidboulanouar/freefall/pull/1464) | a93f42e3 | [Review needed](./1464/README.md) |
 | [#1458](https://github.com/walidboulanouar/freefall/pull/1458) | ea176c77 | [No new test failures](./1458/README.md) |
 | [#1451](https://github.com/walidboulanouar/freefall/pull/1451) | 8cb135a1 | [Review needed](./1451/README.md) |
@@ -234,6 +236,7 @@ Each report covers the commit shown and links to its job logs.
 | [#329](https://github.com/walidboulanouar/freefall/pull/329) | 456292aa | [No new test failures](./329/README.md) |
 | [#327](https://github.com/walidboulanouar/freefall/pull/327) | 8012ba6e | [No new test failures](./327/README.md) |
 | [#326](https://github.com/walidboulanouar/freefall/pull/326) | c8df8b41 | [No new test failures](./326/README.md) |
+| [#324](https://github.com/walidboulanouar/freefall/pull/324) | ed93e746 | [Awaiting checks](./324/README.md) |
 | [#323](https://github.com/walidboulanouar/freefall/pull/323) | fb576df4 | [No new test failures](./323/README.md) |
 | [#320](https://github.com/walidboulanouar/freefall/pull/320) | d9c696d0 | [No new test failures](./320/README.md) |
 | [#317](https://github.com/walidboulanouar/freefall/pull/317) | 1a538688 | [No new test failures](./317/README.md) |
