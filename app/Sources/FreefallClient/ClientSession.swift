@@ -242,6 +242,13 @@ public final class ClientSession {
     /// Swap the voice (Settings > Voice changed): stops the old one first.
     public func setSpeech(_ settings: SpeechSettings?, key: () -> String?) {
         speaker?.stop()
+        // A rate change only affects the next utterance. Keep the synthesizer
+        // for the same local voice. Always re-evaluate cloud keys and fallback.
+        if let settings, settings.enabled, settings.engine == .system,
+           let local = speaker as? SystemSpeech, local.voice?.identifier == settings.voice {
+            local.setRate(settings.rate)
+            return
+        }
         speaker = settings.flatMap { Speech.make($0, openAIKey: key) }
         if let cloud = speaker as? OpenAISpeech {
             cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
