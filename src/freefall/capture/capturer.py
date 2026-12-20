@@ -13,6 +13,12 @@ from ..types import DisplayGeometry, Frame
 from .gate import ChangeGate, encode_jpeg
 from .ring import FrameRing
 
+# A grab that neither returns nor raises leaves the last frame standing in for
+# the screen while the planner keeps acting on it. ScreenCaptureKit gives up
+# after 5 s (backends._wait), but mss has no timeout of its own. Past this
+# bound a stalled capture counts as lost, like a failed one.
+GRAB_STALL_S = 6.0
+
 
 class Capturer:
     """Grabs the chosen display at up to `fps`, keeps changed (or heartbeat)
@@ -46,6 +52,9 @@ class Capturer:
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
+        self._busy_since: float | None = None  # monotonic start of the capture in flight
+        self._lost = False
+        self._lost_lock = threading.Lock()
 
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
@@ -83,10 +92,33 @@ class Capturer:
             self.on_frame(frame)
         return frame
 
+    def _report_lost(self) -> None:
+        """Call on_capture_lost once, from whichever thread notices first."""
+        with self._lost_lock:
+            if self._lost or self._stop.is_set():
+                return
+            self._lost = True
+        self.on_capture_lost()
+
+    def _watch(self) -> None:
+        """Report a capture that has been in flight longer than GRAB_STALL_S."""
+        bound = GRAB_STALL_S
+        while not self._stop.wait(min(0.25, bound / 4)) and not self._lost:
+            since = self._busy_since
+            # As for a failed grab: before the first frame nothing stale is shown.
+            if since is not None and time.monotonic() - since > bound and self.ring.newest() is not None:
+                self.stats["errors"] += 1
+                self.last_error = f"screen capture stalled for more than {bound:g} s"
+                self._report_lost()
+                return
+
     def _run(self) -> None:
         period = 1.0 / max(self.fps, 0.1)
+        if self.on_capture_lost is not None:
+            threading.Thread(target=self._watch, name="freefall-capture-watch", daemon=True).start()
         while not self._stop.is_set():
             start = time.monotonic()
+            self._busy_since = start
             try:
                 self.capture_once()
             except Exception as exc:
@@ -94,8 +126,12 @@ class Capturer:
                 self.last_error = str(exc)
                 # Before the first frame there is no stale observation to act on.
                 if self.on_capture_lost is not None and not self._stop.is_set() and self.ring.newest() is not None:
-                    self.on_capture_lost()
+                    self._report_lost()
                     break
+            finally:
+                self._busy_since = None
+            if self._lost:  # the watchdog reported this capture as stalled
+                break
             elapsed = time.monotonic() - start
             self._stop.wait(max(0.0, period - elapsed))
 
