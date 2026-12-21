@@ -973,6 +973,11 @@ async def _run_planner(brain, task_text: str, stop: asyncio.Event):
 _USER_STOP = "Esc pressed twice"
 
 
+# In continuous voice the user also stops by saying "stop", and Ctrl+C ends
+# the voice session with "voice session closed" before it cancels the request.
+_CONTINUOUS_USER_STOPS = frozenset({_USER_STOP, "spoken stop", "voice session closed"})
+
+
 def _ended_unstarted(result) -> bool:
     """The run ended before the planner's first reply, with nothing dispatched:
     no first frame, or the first model call failed."""
@@ -1176,8 +1181,21 @@ async def _run_async(args, cfg: Config) -> int:
         deadline = asyncio.get_running_loop().call_later(cfg.max_seconds, killswitch.trigger, "voice task timed out")
         try:
             result = await brain.run(text)
+        except asyncio.CancelledError:
+            # The voice session ends a request still planning by cancelling it.
+            if killswitch.reason in _CONTINUOUS_USER_STOPS:
+                try:
+                    _close_request(tasks, task.id)
+                except Exception as close_exc:
+                    out(f"warning: could not close task {task.id}: {close_exc}")
+            raise
         finally:
             deadline.cancel()
+        # As for a single run: a request the user stopped, or one that never
+        # started, is closed, so a later run is not told it is pending.
+        user_stop = result.status == "stopped" and killswitch.reason in _CONTINUOUS_USER_STOPS
+        if user_stop or _ended_unstarted(result):
+            _close_request(tasks, task.id)
         if killswitch.stopped:
             return False
         out(f"result #{task.id}: {result.status} {result.summary or result.error or ''}".rstrip())

@@ -110,9 +110,12 @@ def test_continuous_requests_while_planning(monkeypatch, tmp_path, outcome, fast
         store = TaskStore(tmp_path / "tasks.sqlite")
         try:
             assert [t.title for t in store.list()] == expected
-            assert len(store.list("done")) == (3 if outcome == "done" else 0)
+            # A request whose first model call failed never started: it is
+            # closed, as a single run's is. Any other failure stays available.
+            closed = {"done": [(1,), (2,), (3,)], "error": [(1,)]}.get(outcome, [])
+            assert len(store.list("done")) == len(closed)
             rows = store.db.execute("SELECT task_id FROM history WHERE kind='task_done' ORDER BY id").fetchall()
-            assert rows == ([(1,), (2,), (3,)] if outcome == "done" else [])
+            assert rows == closed
         finally:
             store.close()
 
