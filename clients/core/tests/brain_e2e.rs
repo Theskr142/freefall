@@ -280,6 +280,57 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
 }
 
 #[test]
+fn the_runner_fails_when_the_input_monitor_is_lost() {
+    use freefall_client_core::safety::{MONITOR_LOST, MONITOR_LOST_TAG, UserEvent, UserEventKind};
+    let Some(b) = brain() else { return };
+    let args: Vec<String> = [
+        "--fake",
+        "--brain",
+        &b.url,
+        "--text",
+        "show me a dry run",
+        "--seconds",
+        "20",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let a = freefall_client_core::runner::parse_args(&args).unwrap();
+    // The hooks are lost on the monitor's second poll (what Windows posts).
+    let mut polls = 0;
+    let lost = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: MONITOR_LOST_TAG,
+        t,
+    };
+    let hooks = freefall_client_core::runner::RunHooks {
+        target: freefall_client_core::runner::FAKE_TARGET,
+        consent: None,
+        owner_token: None,
+        user_events: Box::new(move || {
+            polls += 1;
+            if polls == 2 {
+                vec![lost(1.0), lost(1.01)]
+            } else {
+                vec![]
+            }
+        }),
+        ..freefall_client_core::runner::RunHooks::fake()
+    };
+    // Stopped everything, and failed: the binaries exit 1 with this on stderr.
+    let mut out = Vec::new();
+    let r = freefall_client_core::runner::run_with_output(
+        "freefall-test/0.1",
+        &a,
+        fakes::backends(None).0,
+        hooks,
+        |line| out.push(line),
+    );
+    assert_eq!(r, Err(MONITOR_LOST.to_string()), "{out:?}");
+    assert!(out.iter().any(|l| *l == format!("stopped: {MONITOR_LOST}")), "{out:?}");
+}
+
+#[test]
 fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(Some(APP));
