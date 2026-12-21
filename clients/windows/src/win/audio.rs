@@ -8,6 +8,7 @@
 //! [`open_mic`] then), and Windows shows its microphone-in-use icon while
 //! it is open.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -24,6 +25,8 @@ const BUFFER_HNS: i64 = 2_000_000; // 200 ms
 const TICK: Duration = Duration::from_millis(10);
 /// How long a stream may take to start.
 const START_WAIT: Duration = Duration::from_secs(5);
+/// How long after the speaker failed it is opened again.
+const REOPEN_WAIT: Duration = Duration::from_millis(500);
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -178,6 +181,25 @@ fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>) -> Result<Ch
     }
 }
 
+/// Runs `stream` until it ends. Once it was on (it sets the flag), a failure
+/// opens it again after `pause`: headphones that are unplugged or lose their
+/// connection leave the voice on the next default device. One that never
+/// started returns its error.
+fn keep_on(
+    stream: impl Fn(&Cell<bool>) -> Result<(), String>,
+    stop: &AtomicBool,
+    pause: Duration,
+) -> Result<(), String> {
+    let on = Cell::new(false);
+    loop {
+        let ended = stream(&on);
+        if ended.is_ok() || !on.get() || stop.load(Ordering::SeqCst) {
+            return ended;
+        }
+        std::thread::sleep(pause);
+    }
+}
+
 /// The default speaker as an [`AudioSink`] for the Live model's voice
 /// (PCM16 24 kHz mono bytes), played as it arrives. On [`Sound::Hush`] only
 /// the 200 ms Windows already holds still plays.
@@ -189,7 +211,7 @@ pub fn open_speaker() -> Result<AudioSink, String> {
         let (queue, stop) = (queue.clone(), stop.clone());
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let run = || -> Result<(), String> {
+            let run = |on: &Cell<bool>| -> Result<(), String> {
                 let client = client(eRender, "speaker")?;
                 let render: IAudioRenderClient = client.GetService().map_err(|e| explain("speaker", e))?;
                 let size = client.GetBufferSize().map_err(|e| explain("speaker", e))?;
@@ -197,6 +219,8 @@ pub fn open_speaker() -> Result<AudioSink, String> {
                     return Ok(()); // the opener gave up waiting: never start playback
                 }
                 client.Start().map_err(|e| explain("speaker", e))?;
+                on.set(true);
+                queue.lock().unwrap().clear(); // said while no device was there: too late now
                 let _ = ready.send(Ok(()));
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(TICK);
@@ -221,7 +245,7 @@ pub fn open_speaker() -> Result<AudioSink, String> {
                 let _ = client.Stop();
                 Ok(())
             };
-            if let Err(e) = run() {
+            if let Err(e) = keep_on(run, &stop, REOPEN_WAIT) {
                 let _ = ready.send(Err(e));
             }
             CoUninitialize();
@@ -309,6 +333,43 @@ mod tests {
         assert!(say(0x8889_0004).contains("No device"));
         assert!(say(0x8007_0005).contains("Let desktop apps access your microphone"));
         assert!(say(0x8000_4005).starts_with("microphone: "), "any other error is named");
+    }
+
+    #[test]
+    fn a_speaker_that_fails_once_it_was_on_is_opened_again() {
+        let stop = AtomicBool::new(false);
+        let opened = Cell::new(0);
+        // On, unplugged, no device yet, then the next one until the end.
+        let run = |on: &Cell<bool>| {
+            opened.set(opened.get() + 1);
+            match opened.get() {
+                1 => {
+                    on.set(true);
+                    Err("unplugged".to_string())
+                }
+                2 => Err("no device".to_string()),
+                _ => Ok(()),
+            }
+        };
+        assert_eq!(keep_on(run, &stop, Duration::ZERO), Ok(()));
+        assert_eq!(opened.get(), 3);
+        // The run is over: it is not opened again.
+        opened.set(0);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(keep_on(run, &stop, Duration::ZERO), Err("unplugged".to_string()));
+        assert_eq!(opened.get(), 1);
+    }
+
+    #[test]
+    fn a_speaker_that_never_starts_says_why_at_once() {
+        let opened = Cell::new(0);
+        let run = |_: &Cell<bool>| {
+            opened.set(opened.get() + 1);
+            Err("no device".to_string())
+        };
+        let ended = keep_on(run, &AtomicBool::new(false), Duration::ZERO);
+        assert_eq!(ended, Err("no device".to_string()));
+        assert_eq!(opened.get(), 1);
     }
 
     #[test]
