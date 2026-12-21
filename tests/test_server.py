@@ -118,6 +118,68 @@ def test_streaming_and_audio(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        HEADER.pack(2, 0, 2) + b"x",
+        HEADER.pack(2, float("nan"), 2) + b"xx",
+        b"\x02\x00",
+    ],
+    ids=["odd_pcm", "bad_time", "short_header"],
+)
+def test_rejected_recording_never_transcribes_a_fragment(monkeypatch, bad):
+    calls = []
+
+    async def transcribe(self, pcm, rate):
+        calls.append(pcm)
+        return "search"
+
+    monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early = "on"
+            # One press, with valid audio both before and after the fault.
+            await ws.send(HEADER.pack(2, 0, 1) + b"head")
+            await ws.send(bad)
+            await until(ws, "error", code="bad_event")
+            assert s.early is None and not s.audio
+            await ws.send(HEADER.pack(2, 0, 3) + b"tail")
+            await send(ws, "input.audio.end")
+            error = await until(ws, "error", code="audio")
+            assert "Invalid audio" in error["message"] and len(error["message"]) <= 40  # macOS overlay
+            assert not calls and not s.audio and not s.tasks.list()
+
+            await ws.send(HEADER.pack(2, 0, 4) + b"next")
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", title="search")
+            assert calls == [b"next"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reset", ["escape", "live"])
+def test_rejected_recording_can_be_abandoned_before_release(reset):
+    async def run():
+        async with client() as (ws, s):
+            await ws.send(HEADER.pack(2, 0, 1) + b"x")
+            await until(ws, "error", code="bad_event")
+            if reset == "escape":
+                await send(ws, "computer.input.nack", scope="escape", cmd_ids=[])
+                await until(ws, "computer.label.updated", label="Paused")
+            else:
+                s.cfg.grounder = ""
+                await send(ws, "live.start", provider="fake:fixture")
+                await until(ws, "live.state", on=True)
+                await send(ws, "live.stop")
+                await until(ws, "live.state", on=False)
+            await ws.send(HEADER.pack(2, 0, 2) + b"\x00\x10\x00\xf0" * 40)
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", title="search")
+
+    asyncio.run(run())
+
+
 def test_nack_stops_pending_and_requires_fresh_frame():
     async def run():
         async with client() as (ws, s):

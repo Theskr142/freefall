@@ -314,6 +314,7 @@ class Session:
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
+        self.audio_invalid = False
         self.job = None
         # The planner or instant job whose task is done and that is only
         # sending its last updates (see FINISHING_JOB_WAIT_S).
@@ -575,21 +576,26 @@ class Session:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
     def media(self, msg):
-        kind, ts, seq = HEADER.unpack_from(msg)
-        if not math.isfinite(ts) or ts < 0:
-            raise ValueError("invalid timestamp")
-        payload = msg[HEADER.size :]
-        if kind == 2 and self.live is not None:
-            if len(payload) % 2:
+        # Even a truncated header can identify audio by its first byte.
+        push_to_talk = self.live is None and msg[:1] == b"\x02"
+        if push_to_talk and (self.audio_invalid or self.audio_overflow):
+            return  # discard the rest of this press until input.audio.end
+        try:
+            kind, ts, seq = HEADER.unpack_from(msg)
+            if not math.isfinite(ts) or ts < 0:
+                raise ValueError("invalid timestamp")
+            payload = msg[HEADER.size :]
+            if kind == 2 and len(payload) % 2:
                 raise ValueError("invalid PCM16")
+        except (ValueError, struct.error):
+            if push_to_talk:
+                self.drop_audio()
+                self.audio_invalid = True
+            raise
+        if kind == 2 and self.live is not None:
             self.live.feed_audio(payload)
             return
         if kind == 2:
-            if len(payload) % 2:
-                self.drop_audio()
-                raise ValueError("invalid PCM16")
-            if self.audio_overflow:
-                return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
@@ -844,6 +850,10 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "input.audio.end" if self.audio_invalid:
+                # The client enters Thinking on release. Say why nothing started.
+                self.audio_invalid = False
+                await self.emit("error", code="audio", message="Invalid audio. Please try again.")
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
@@ -1685,6 +1695,7 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
+        self.audio_invalid = False
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
@@ -1857,6 +1868,7 @@ class Session:
                 tools = []
                 self.drop_audio()
                 self.audio_overflow = False
+                self.audio_invalid = False
                 if self.live is not None:
                     # Live act/draw/delegate tools, not the one calling stop (the
                     # Live `task stop` tool runs this and must finish it).
