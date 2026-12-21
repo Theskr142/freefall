@@ -57,6 +57,7 @@ import asyncio
 import bisect
 import math
 import re
+import sys
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -2344,13 +2345,35 @@ class SafetyGate:
         return v
 
 
+# A confirmation nobody answers must not hold the run open, and the deadline
+# belongs to the prompt itself: cancelling the wait left the read on the
+# terminal, where it ate the answer typed for the next prompt and kept the
+# process from exiting. The prompt gives up after this long; the line is
+# refused, and it says so.
+CONFIRM_TIMEOUT_S = 60.0
+
+
+def _refusal_note(text: str) -> None:
+    """Say why a confirmation did not run, where the person who answered can
+    see it. A windowed process may have no stderr at all."""
+    if sys.stderr is None:
+        return
+    print(text, file=sys.stderr)
+
+
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
     prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
     try:
-        async with asyncio.timeout(60):
-            # Keys typed before the prompt opened are discarded; a failed
-            # discard raises, so it counts as no.
-            answer = await asyncio.to_thread(ask_line, prompt)
-    except Exception:
+        # Keys typed before the prompt opened are discarded; a failed discard
+        # raises, so it counts as no.
+        answer = await asyncio.to_thread(ask_line, prompt, CONFIRM_TIMEOUT_S)
+    except TimeoutError:
+        _refusal_note(f"[confirm] no answer in {CONFIRM_TIMEOUT_S:.0f}s: not run")
+        return False
+    except EOFError:
+        _refusal_note("[confirm] the terminal closed before an answer: not run")
+        return False
+    except Exception as exc:  # the flush failed: never read keys typed earlier
+        _refusal_note(f"[confirm] could not clear the keys typed before the prompt ({exc}): not run")
         return False
     return answer.strip().lower() in {"y", "yes"}
