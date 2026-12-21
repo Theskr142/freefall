@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use freefall_client_core::voice::{AudioSink, AudioSource, Chunk, RATE};
+use freefall_client_core::voice::{AudioSink, AudioSource, Chunk, RATE, Sound};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 
@@ -172,7 +172,8 @@ pub fn open_mic() -> Result<AudioSource, String> {
 }
 
 /// The default speaker as an [`AudioSink`] for the Live model's voice
-/// (PCM16 24 kHz mono bytes), played as it arrives.
+/// (PCM16 24 kHz mono bytes), played as it arrives. On [`Sound::Hush`] only
+/// the 200 ms Windows already holds still plays.
 pub fn open_speaker() -> Result<AudioSink, String> {
     let queue: Arc<Mutex<VecDeque<i16>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -225,13 +226,18 @@ pub fn open_speaker() -> Result<AudioSink, String> {
         START_WAIT,
         "speaker: Windows did not start playback within 5 s",
     )?;
-    Ok(Box::new(move |pcm: &[u8]| {
+    Ok(Box::new(move |sound: Sound<'_>| {
         let _keep = &guard;
-        queue
-            .lock()
-            .unwrap()
-            .extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        put(&mut queue.lock().unwrap(), sound);
     }))
+}
+
+/// What the speaker thread plays next.
+fn put(queue: &mut VecDeque<i16>, sound: Sound<'_>) {
+    match sound {
+        Sound::Play(pcm) => queue.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]))),
+        Sound::Hush => queue.clear(),
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +271,18 @@ mod tests {
         assert_eq!(err.as_deref(), Some("late"));
         assert!(stop.load(Ordering::SeqCst), "the stop is set before the opener returns");
         assert!(thread.join().unwrap(), "the late thread sees the stop when it starts");
+    }
+
+    #[test]
+    fn hush_drops_the_queued_voice_and_keeps_the_next_reply() {
+        let mut queue = VecDeque::new();
+        put(&mut queue, Sound::Play(&[1, 0, 2, 0]));
+        put(&mut queue, Sound::Play(&[3, 0]));
+        assert_eq!(queue, [1, 2, 3]);
+        put(&mut queue, Sound::Hush);
+        assert!(queue.is_empty());
+        put(&mut queue, Sound::Play(&[4, 0]));
+        assert_eq!(queue, [4]);
     }
 
     #[test]

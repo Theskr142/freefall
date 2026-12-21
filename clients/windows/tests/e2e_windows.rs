@@ -464,6 +464,8 @@ fn the_microphone_delivers_24_khz_mono_in_real_time() {
 /// The default speaker takes the Live model's voice (a near-silent tone here).
 #[test]
 fn the_speaker_plays_24_khz_mono() {
+    use freefall_client_core::voice::{Sound, pcm_bytes};
+
     if !enabled() {
         return;
     }
@@ -475,7 +477,7 @@ fn the_speaker_plays_24_khz_mono() {
     let tone: Vec<i16> = (0..9_600)
         .map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / 24_000.0).sin() * 300.0) as i16)
         .collect();
-    play(&freefall_client_core::voice::pcm_bytes(&tone));
+    play(Sound::Play(&pcm_bytes(&tone)));
     std::thread::sleep(Duration::from_millis(600));
 }
 
