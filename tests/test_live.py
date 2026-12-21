@@ -16,7 +16,7 @@ from freefall import platforms
 from freefall.config import Config
 from freefall.elements import ElementStore
 from freefall.live import Resolver, make_backend, match_ax
-from freefall.live.agent import QUEUED_AFTER_DENY, LiveAgent, act_failed, voiced
+from freefall.live.agent import ACT_LINE_LIMIT, QUEUED_AFTER_DENY, LiveAgent, act_failed, voiced
 from freefall.live.base import LiveEvent, Usage, resample_pcm16
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.gemini import GeminiLiveBackend, usage_from
@@ -693,6 +693,38 @@ def test_draw_tool_draws_at_found_targets_and_never_acts():
     assert not click["ok"] and "not a draw line" in click["error"]
     assert not boxed["ok"] and "not drawn" in boxed["done"][0]
     assert not acted
+
+
+@pytest.mark.parametrize(
+    "lines, busy, sent, ok",
+    [
+        (['answer "Open the settings page"'], False, 1, True),
+        (["clear"], True, 0, False),
+        (["circle 20 20 5"] * ACT_LINE_LIMIT, False, ACT_LINE_LIMIT, True),
+        (["circle 20 20 5"] * (ACT_LINE_LIMIT + 1), False, ACT_LINE_LIMIT, False),
+    ],
+    ids=["answer", "busy", "at-limit", "over-limit"],
+)
+def test_live_draw_reports_the_outcomes_of_all_requested_lines(lines, busy, sent, ok):
+    async def run():
+        s, _ = local_session()
+        s.local = False
+        s.capabilities.add("draw")
+        s.request = AsyncMock(return_value={"ok": True})
+        s.acting = busy
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            result = await agent.tool_draw(lines)
+            assert [call.kwargs["cmds"][0]["line"] for call in s.request.await_args_list] == lines[:sent]
+            if busy:
+                assert result["done"][0].startswith("busy:")
+            else:
+                assert result["done"] == [f"{line} (ok)" for line in lines[:sent]]
+            assert result["ok"] is ok
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 def test_frame_pacing_fast_when_speaking_slow_when_idle():

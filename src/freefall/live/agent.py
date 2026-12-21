@@ -1053,7 +1053,7 @@ class LiveAgent:
             return {"ok": False, "error": "no lines"}
         frame = self.s.ring.newest()
         ready: list[str] = []
-        for line in lines[:12]:
+        for line in lines[:ACT_LINE_LIMIT]:
             line = line.strip()
             while m := _draw_ref(line):
                 by_id = m[0].startswith("t")
@@ -1082,6 +1082,9 @@ class LiveAgent:
             if any(act_denied(o) for o in out):
                 self.denials += 1
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
+        # Lines past the limit, or cut short by a busy client, never ran: the batch is incomplete.
+        if len(out) < len(lines):
+            failed = True
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
