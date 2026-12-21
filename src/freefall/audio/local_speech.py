@@ -64,6 +64,11 @@ class LocalSpeechError(RuntimeError):
         self.detail = detail or message
 
 
+class EngineCannotStart(LocalSpeechError):
+    """The model is downloaded, but its engine does not load. Saying it again
+    does not help, unlike a transcription that failed."""
+
+
 @dataclass(frozen=True)
 class LocalModel:
     folder: str
@@ -208,33 +213,36 @@ _runtime_lock = threading.Lock()
 
 
 @cache
-def _runtime_imports() -> bool:
-    """Check once per brain, without loading a model or retrying broken native imports on every utterance."""
+def _runtime_imports() -> Exception | None:
+    """The import error, or None. Checked once per brain, without loading a
+    model or retrying broken native imports on every utterance."""
     try:
         for module in ("numpy", "onnx_asr", "onnxruntime"):
             importlib.import_module(module)
-    except Exception:
+    except Exception as exc:
         # Native extensions can fail to load even after a complete install.
+        return exc.with_traceback(None)
+    return None
+
+
+def _packages_installed() -> bool:
+    # pip and uv write INSTALLER last. Avoid importing a partial installation.
+    try:
+        return all(
+            importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
+        )
+    except importlib.metadata.PackageNotFoundError:
         return False
-    return True
 
 
 def runtime_available() -> bool:
     """Whether the local speech packages are installed and can load."""
-    if not python_supported():
-        return False
-    # pip and uv write INSTALLER last. Avoid importing a partial installation.
-    try:
-        if not all(
-            importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
-        ):
-            return False
-    except importlib.metadata.PackageNotFoundError:
+    if not python_supported() or not _packages_installed():
         return False
     # Concurrent cache misses can both run the imports. Keep this lock
     # separate because _run already holds the model lock here.
     with _runtime_lock:
-        return _runtime_imports()
+        return _runtime_imports() is None
 
 
 def problem(spec: str) -> str | None:
@@ -242,6 +250,9 @@ def problem(spec: str) -> str | None:
     if not python_supported():
         return UNSUPPORTED
     if not runtime_available():
+        # Installed, but Windows cannot load it: installing it again does not help.
+        if _packages_installed() and (exc := _runtime_imports()) is not None and _DLL_FAILURE in str(exc):
+            return str(cannot_start(spec, exc))
         return NO_RUNTIME
     if not installed(spec):
         action = "Run" if sys.platform == "win32" else "Download it in Settings > Voice, or run:"
@@ -451,6 +462,30 @@ _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
+_DLL_FAILURE = "DLL load failed"  # Python's words when Windows cannot load an extension module
+
+
+def cannot_start(spec: str, exc: Exception) -> EngineCannotStart:
+    """A downloaded model whose engine does not load, with the reason.
+
+    The packages and files can be in place while ONNX Runtime still fails to
+    load. Its own message is the only clue, so it is kept; the exception type
+    alone reads like a failed request."""
+    lines = str(exc).strip().splitlines()
+    # NumPy puts the loader's line below a page of general advice.
+    line = next((line for line in lines if _DLL_FAILURE in line), lines[0] if lines else "")
+    message = f"The speech model {spec} could not start: {line.strip()[:300].rstrip('. ') or type(exc).__name__}."
+    if _DLL_FAILURE in line:
+        # ONNX Runtime's Windows wheels need the Microsoft C++ runtime. A
+        # security policy can block the file too, and Windows says so in its
+        # own language. The failed import is remembered until a restart.
+        message += (
+            " If Windows did not block the file, install the latest Microsoft Visual C++ Redistributable (x64), "
+            "then start Freefall again."
+        )
+    return EngineCannotStart(message)
+
+
 def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
     global _model
     with _lock:
@@ -458,7 +493,10 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
             if why := problem(spec):
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
-            _model = Model(spec)
+            try:
+                _model = Model(spec)
+            except Exception as exc:
+                raise cannot_start(spec, exc) from exc
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
@@ -466,11 +504,14 @@ def preload(spec: str, *, on_problem: Callable[[str], None] | None = None) -> No
     """Load the model in the background, so the first request does not wait."""
 
     def load() -> None:
-        if why := problem(spec):
-            if on_problem is not None:
-                on_problem(why)
-            return
-        _run(spec, None)
+        why = problem(spec)
+        if why is None:
+            try:
+                _run(spec, None)
+            except LocalSpeechError as exc:
+                why = str(exc)  # a note, not a thread traceback; push to talk tries the load again
+        if why and on_problem is not None:
+            on_problem(why)
 
     threading.Thread(target=load, name="speech-model", daemon=True).start()
 
@@ -482,7 +523,8 @@ class LocalTranscription:
         self.last_ms = 0.0
 
     async def warm(self) -> None:
-        """Load the model now (seconds), so the first request does not wait."""
+        """Load the model now (seconds), so the first request does not wait.
+        Raises LocalSpeechError when it cannot run."""
         await asyncio.to_thread(_run, self.name, None)
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:

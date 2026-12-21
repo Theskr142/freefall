@@ -21,6 +21,7 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..decide.structured import number as decision_number
 from .early import EarlyTranscriber
+from .local_speech import EngineCannotStart
 from .stt import STT
 from .utterance import clean_transcript
 from .vad import EnergyVAD
@@ -60,9 +61,12 @@ class VoiceDecisionFailed(RuntimeError):
 
 def stt_failure_reason(exc: BaseException) -> str:
     """A short reason for a failed transcription: a status code or the kind of
-    failure, never the provider's response text."""
+    failure, never the provider's response text. A model on this computer that
+    cannot start has its whole message, which is written for the user."""
     import httpx
 
+    if isinstance(exc, EngineCannotStart):
+        return str(exc)
     if isinstance(exc, httpx.TimeoutException):
         return "timed out"
     if isinstance(exc, httpx.ConnectError):
@@ -288,6 +292,10 @@ class VoicePipeline:
             if text is None:
                 text = await self.stt.transcribe(pcm, rate)
             text = clean_transcript(text)
+        except EngineCannotStart:
+            # Earlier loads failed too, so more speech would only be lost.
+            # End the run with the reason instead of listening on.
+            raise
         except Exception as exc:
             reason = stt_failure_reason(exc)
             self.stt_failures.append(reason)
