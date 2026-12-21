@@ -253,6 +253,36 @@ pub fn reuse_notice(provider: &str, stt: &str, has_key: bool) -> Option<String> 
     ))
 }
 
+/// The task window's log: at most this many characters (UTF-16 units). The
+/// tray may stay open for days, so the oldest lines go.
+pub const LOG_MAX: usize = 200_000;
+/// What stays when the log is cut.
+const LOG_KEEP: usize = 150_000;
+/// The longest line the log takes, in characters.
+const LOG_LINE: usize = 10_000;
+
+/// A line as the log shows it: a very long one is cut.
+pub fn log_line(line: &str) -> String {
+    match line.char_indices().nth(LOG_LINE) {
+        Some((end, _)) => format!("{}... (cut)", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
+/// How much to take off the front of a full log: up to the start of the
+/// first whole line in its last `LOG_KEEP` characters.
+pub fn log_cut(text: &[u16]) -> usize {
+    let from = text.len().saturating_sub(LOG_KEEP);
+    if from == 0 {
+        return 0;
+    }
+    // From the character before, so that a line starting exactly there stays.
+    match text[from - 1..].iter().position(|&u| u == u16::from(b'\n')) {
+        Some(end) => from + end,
+        None => text.len(),
+    }
+}
+
 /// The named mutex that keeps one tray app per user session. It is taken
 /// before the window check, so two launches at once cannot both start.
 pub const SINGLE_INSTANCE: &str = "Local\\FreefallTray";
@@ -418,6 +448,39 @@ mod tests {
             assert!(env.ends_with("_API_KEY"));
         }
         assert_eq!(credential_target("OPENAI_API_KEY"), "Freefall/OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn a_full_log_loses_its_oldest_whole_lines_only() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let line = |n: usize| format!("line {n:06} {}\r\n", "x".repeat(66)); // 80 characters
+        assert_eq!(log_cut(&units(&line(1))), 0, "a short log keeps everything");
+        let text = units(&(0..2_500).map(line).collect::<String>()); // 200,000
+        assert_eq!(text.len(), LOG_MAX);
+        let cut = log_cut(&text);
+        let kept = String::from_utf16(&text[cut..]).unwrap();
+        assert!(
+            kept.starts_with("line 000625 "),
+            "the last 150,000 characters: {}",
+            &kept[..12]
+        );
+        assert!(kept.ends_with(&line(2_499)));
+        // One character more: the line it would split goes whole.
+        let mut longer = units("y");
+        longer.extend(&text);
+        longer.pop();
+        let kept = String::from_utf16(&longer[log_cut(&longer)..]).unwrap();
+        assert!(kept.starts_with("line 000625 "), "{}", &kept[..12]);
+        // No line end at all: nothing is worth keeping.
+        assert_eq!(log_cut(&vec![u16::from(b'x'); LOG_MAX]), LOG_MAX);
+    }
+
+    #[test]
+    fn a_very_long_line_is_cut_at_a_character() {
+        assert_eq!(log_line("short"), "short");
+        assert_eq!(log_line(&"é".repeat(LOG_LINE)), "é".repeat(LOG_LINE));
+        let cut = log_line(&"é".repeat(LOG_LINE + 1));
+        assert_eq!(cut, format!("{}... (cut)", "é".repeat(LOG_LINE)));
     }
 
     #[test]
