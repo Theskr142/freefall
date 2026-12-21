@@ -91,9 +91,13 @@ def paired_evidence(data, platform, added, conditional):
 def comparison(data, platform):
     before = one(r"\| Base \| (\d+) \| (\d+) \| (\d+) \|", data)
     after = one(r"\| Candidate \| (\d+) \| (\d+) \| (\d+) \|", data)
-    new, shared, fixed, added = one(
-        r"New failures: (\d+)\*\* . (\d+) failing on both . (\d+) now passing . Added passes: (\d+)", data
+    # Pilots from ea9ef665 also count known flaky failures: shown, never counted as new.
+    new, shared, fixed, added, flaky = one(
+        r"New failures: (\d+)\*\* . (\d+) failing on both . (\d+) now passing . Added passes: (\d+)"
+        r"(?: . (\d+) known flaky failures)?",
+        data,
     )
+    flaky = int(flaky or 0)
     missing, skips, conditional, excluded = one(
         r"(\d+) missing IDs . (\d+) (?:new skips|blocking skips . (\d+) conditional additions) . "
         r"(\d+) desktop exclusions",
@@ -106,11 +110,11 @@ def comparison(data, platform):
         evidence = paired_evidence(data, platform, int(added), int(conditional))
     elif "FFPAIR1 " in data:
         raise ValueError("Unexpected pairing data in a legacy report")
-    if int(after[1]) != int(new) + int(shared):
+    if int(after[1]) != int(new) + int(shared) + flaky:
         raise ValueError("Inconsistent failure counts")
     delta = int(after[0]) - int(before[0])
     short = f"{after[0]} passed" + (f" ({delta:+d})" if delta else "") + " · "
-    short += f"{shared} existing failures" if int(shared) else "0 failed"
+    short += f"{shared} existing failures" if int(shared) else ("" if flaky else "0 failed")
     if int(new):
         short = f"{after[0]} passed · {new} new failures · {shared} existing"
     added_label = "new test" if added == "1" else "new tests"
@@ -120,6 +124,9 @@ def comparison(data, platform):
     )
     if int(fixed):
         details += f" {fixed} previously failing tests passed."
+    if flaky:
+        short += ("" if short.endswith(" · ") else " · ") + f"{flaky} known flaky"
+        details += f" {flaky} new failures of known flaky tests, shown in the run summary and not counted."
     if int(missing) or int(skips):
         label = "blocking skips" if evidence is not None else "new skips"
         short = f"{new} new failures · {missing} missing IDs · {skips} {label}"
@@ -194,8 +201,11 @@ def collect(number, run_id, head, expected_base=None, *, require_paired=False):
                 label = f"{len(pending)} OS-specific"
                 cases = "case" if len(pending) == 1 else "cases"
                 details += f" {len(pending)} new {cases} skipped here and passed on {other}."
-            # Keep the fixed-width panel readable when a row already lists blockers.
-            if len(short) + len(label) <= 57:
+            if unverified:
+                # A blocker always shows. The known flaky count gives way; the details keep it.
+                short = re.sub(r"(?: · )?\d+ known flaky$", "", short) + f" · {label}"
+            elif len(short) + len(label) <= 57:
+                # Keep the fixed-width panel readable when a row already lists blockers.
                 short += f" · {label}"
             rows[i] = (platform, short, details, url)
     # Safety and both advisory steps run in the Linux job.

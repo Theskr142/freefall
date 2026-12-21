@@ -215,6 +215,20 @@ class PairedTests(TestCase):
             self.assertEqual(verdict, report.REVIEW)
             self.assertIn("unverified", rows[1][1])
 
+    def test_unverified_label_wins_the_row_over_known_flaky(self):
+        def flaky(log):
+            return log.replace("Added passes: 0", "Added passes: 0 · 2 known flaky failures").replace(
+                "| Candidate | 15 | 2 |", "| Candidate | 15 | 4 |"
+            )
+
+        verdict, _, rows = pair(flaky(paired_log("win32", conditional=[self.a])), paired_log("linux"))
+        self.assertEqual(verdict, report.REVIEW)
+        self.assertEqual(rows[0][1], "15 passed · 2 existing failures · 1 unverified")
+        self.assertIn("2 new failures of known flaky tests", rows[0][2])
+        verdict, _, rows = pair(flaky(paired_log("win32", conditional=[self.a])), paired_log("linux", [self.a]))
+        self.assertEqual(verdict, report.PASSED)
+        self.assertIn("known flaky", rows[0][1])
+
     def test_blocking_skip_stays_red_even_with_matching_case(self):
         win = paired_log("win32", [self.a])
         linux = paired_log("linux", conditional=[self.a], blocking=1)
@@ -272,6 +286,32 @@ class ReportTests(TestCase):
         self.assertEqual(collect(LOG.replace("0 new skips", "1 new skips"))[0], report.REVIEW)
         self.assertEqual(collect(LOG.replace("| passed |", "| skipped |", 1))[0], report.REVIEW)
         self.assertEqual(collect(LOG.replace("0 missing IDs", "1 missing IDs"))[0], report.REVIEW)
+
+    def test_known_flaky_failures_are_shown_but_do_not_flag_the_revision(self):
+        log = LOG.replace("| Candidate | 17 | 2 | 1 |", "| Candidate | 17 | 4 | 1 |").replace(
+            "Added passes: 2", "Added passes: 2 · 2 known flaky failures"
+        )
+        verdict, _, rows = collect(log)
+        self.assertEqual(verdict, report.PASSED)
+        self.assertIn("2 existing failures · 2 known flaky", rows[0][1])
+        self.assertIn("2 new failures of known flaky tests", rows[0][2])
+        none_shared = log.replace("2 failing on both", "0 failing on both").replace(
+            "| Candidate | 17 | 4 | 1 |", "| Candidate | 17 | 2 | 1 |"
+        )
+        verdict, _, rows = collect(none_shared)
+        self.assertEqual(verdict, report.PASSED)
+        self.assertTrue(rows[0][1].endswith("passed (+2) · 2 known flaky"))
+        # The older line without the count still reads as zero known flaky failures.
+        self.assertNotIn("known flaky", collect()[2][0][1])
+
+    def test_known_flaky_count_must_add_up_and_cannot_hide_a_new_failure(self):
+        flaky = LOG.replace("Added passes: 2", "Added passes: 2 · 2 known flaky failures")
+        with self.assertRaises(ValueError):
+            collect(flaky)  # The candidate still reports only the 2 shared failures.
+        new = flaky.replace("New failures: 0", "New failures: 1").replace(
+            "| Candidate | 17 | 2 | 1 |", "| Candidate | 17 | 5 | 1 |"
+        )
+        self.assertEqual(collect(new)[0], report.REVIEW)
 
     def test_wrong_source_rejected(self):
         with self.assertRaises(ValueError):
