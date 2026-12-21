@@ -7,7 +7,7 @@ Each report covers the commit shown and links to its job logs.
 | [#2649](https://github.com/walidboulanouar/freefall/pull/2649) | 2cb263b1 | [No new test failures](./2649/README.md) |
 | [#2635](https://github.com/walidboulanouar/freefall/pull/2635) | 3728c287 | [No new test failures](./2635/README.md) |
 | [#2623](https://github.com/walidboulanouar/freefall/pull/2623) | 915c7e11 | [No new test failures](./2623/README.md) |
-| [#2621](https://github.com/walidboulanouar/freefall/pull/2621) | bb92e04f | [Awaiting checks](./2621/README.md) |
+| [#2621](https://github.com/walidboulanouar/freefall/pull/2621) | bb92e04f | [No new test failures](./2621/README.md) |
 | [#2609](https://github.com/walidboulanouar/freefall/pull/2609) | 6785821f | [No new test failures](./2609/README.md) |
 | [#2607](https://github.com/walidboulanouar/freefall/pull/2607) | 54edf6f4 | [No new test failures](./2607/README.md) |
 | [#2605](https://github.com/walidboulanouar/freefall/pull/2605) | 9b88399e | [No new test failures](./2605/README.md) |
