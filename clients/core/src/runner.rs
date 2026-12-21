@@ -341,7 +341,15 @@ pub fn run_with_output(
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
-        gate.check(&recipients, &mut output)?;
+        // Only a question that waits on the user needs the connection kept
+        // answered meanwhile; --yes and an earlier yes go straight to the frame.
+        if gate.will_ask(&recipients) {
+            c.during_consent(|| gate.check(&recipients, &mut output))?;
+        } else {
+            gate.check(&recipients, &mut output)?;
+        }
+        // A brain that already closed, even behind a label, gets no frame.
+        c.closed_before_capture()?;
     }
     // Stdin lines: the end of a push to talk or of Live, and confirmation
     // answers. Read only after consent, which may read stdin itself.
