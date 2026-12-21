@@ -65,6 +65,10 @@ pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain s
      so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
      then start Freefall again";
 
+/// What the brain may send before the first frame: normally just a label.
+const CONSENT_MESSAGES: usize = 64;
+const CONSENT_BYTES: usize = 1024 * 1024;
+
 fn closed(reason: Option<String>) -> String {
     match reason {
         Some(r) => format!("brain closed the session: {r}"),
@@ -122,6 +126,8 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
+    /// Brain messages read for keepalive, in wire order, until consent is granted.
+    pending: VecDeque<String>,
     b: Backends,
     started: Instant,
     ids: u64,
@@ -159,6 +165,7 @@ impl<T: Transport> Client<T> {
         Client {
             cfg,
             t,
+            pending: VecDeque::new(),
             b,
             started: Instant::now(),
             ids: 0,
@@ -390,12 +397,84 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Reading the WebSocket answers pings. Borrow just the transport while
+    /// the terminal blocks, never the OS backends or the command dispatcher.
+    pub(crate) fn during_consent(&mut self, ask: impl FnOnce() -> Result<(), String>) -> Result<(), String>
+    where
+        T: Send,
+    {
+        let (transport, pending) = (&mut self.t, &mut self.pending);
+        std::thread::scope(|scope| {
+            // Dropping the sender also stops the reader if the prompt unwinds.
+            let (done, waiting) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    // Normally just the initial label. Bound both bytes and
+                    // message count even if the question stays open indefinitely.
+                    let mut remaining = CONSENT_BYTES;
+                    loop {
+                        match transport.recv(Duration::from_millis(50))? {
+                            Some(Incoming::Closed) => return Err(closed(transport.close_reason())),
+                            Some(Incoming::Text(text)) => {
+                                if pending.len() >= CONSENT_MESSAGES || text.len() > remaining {
+                                    return Err("too much data while waiting for consent".into());
+                                }
+                                remaining -= text.len();
+                                pending.push_back(text);
+                            }
+                            // As in pump, audio is unused by this client.
+                            Some(Incoming::Binary(_)) | None => {}
+                        }
+                        if !matches!(waiting.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                            return Ok(());
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start consent reader: {e}"))?;
+            let decision = ask();
+            drop(done);
+            decision.and(reader.join().expect("consent reader panicked"))
+        })
+    }
+
+    /// One bounded pass over what the brain already sent, before the first
+    /// frame: a close queued behind a label stops the run here. A close that
+    /// arrives later is handled where it arrives.
+    pub(crate) fn closed_before_capture(&mut self) -> Result<(), String> {
+        let mut remaining = CONSENT_BYTES.saturating_sub(self.pending.iter().map(String::len).sum());
+        let mut seen = self.pending.len();
+        loop {
+            let incoming = self.t.recv(Duration::ZERO)?;
+            if incoming.is_some() {
+                seen += 1;
+            }
+            match incoming {
+                None => return Ok(()),
+                Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+                _ if seen > CONSENT_MESSAGES => return Err("too much data while waiting for consent".into()),
+                Some(Incoming::Text(text)) => {
+                    if text.len() > remaining {
+                        return Err("too much data while waiting for consent".into());
+                    }
+                    remaining -= text.len();
+                    self.pending.push_back(text);
+                }
+                // As in pump, audio is unused by this client.
+                Some(Incoming::Binary(_)) => {}
+            }
+        }
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = match self.pending.pop_front() {
+            Some(text) => Some(Incoming::Text(text)),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
