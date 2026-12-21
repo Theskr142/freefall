@@ -4,6 +4,7 @@ on the way shows a key or a full URL. Every key here is synthetic."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -186,6 +187,53 @@ def test_a_failure_outside_the_model_is_not_blamed_on_it(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=False)
     assert result.status == "error" and result.failed_model == ""
     assert failure_message(result) == "Task failed: RuntimeError: executor went away"
+
+
+# What the Windows backend raises when SendInput is refused: an elevated
+# window, the lock screen or a UAC prompt took the input.
+SENDINPUT_REFUSED = "SendInput failed (0/1 events); the target window may be elevated (UIPI)"
+
+
+@pytest.mark.parametrize("model_fails", [True, False])
+def test_the_run_line_names_what_failed(monkeypatch, model_fails):
+    # The terminal said "provider error" for input Windows refused, though the
+    # model had answered; the result and History already named the right side.
+    brain, provider, backend, _ = test_brain.make("click 10 10\n")
+    if model_fails:
+
+        async def fail(*args, **kwargs):
+            raise httpx.ConnectError("refused", request=httpx.Request("POST", "https://llm.example/v1"))
+            yield  # an async generator, like a real adapter
+
+        async def no_wait(seconds):
+            pass
+
+        provider.stream = fail
+        brain._blip_sleep = no_wait
+    else:
+
+        def refused(event):
+            raise OSError(5, SENDINPUT_REFUSED)
+
+        backend.post = refused
+    shown, logged = [], []
+    brain.print = shown.append
+    brain.telemetry = SimpleNamespace(event=lambda type_, **fields: logged.append((type_, fields)))
+    result = asyncio.run(brain.run("search for Jev"))
+
+    assert result.status == "error"
+    errors = [(t, f["error"]) for t, f in logged if t in ("provider_error", "turn_retry", "action_error")]
+    if model_fails:
+        detail = "ConnectError: refused (llm.example)"
+        assert result.failed_model == "fake:scripted"
+        assert f"provider error: {detail}" in shown
+        assert errors == [("provider_error", detail), ("turn_retry", detail), ("provider_error", detail)]
+    else:
+        detail = f"OSError: [Errno 5] {SENDINPUT_REFUSED}"
+        assert result.failed_model == "" and result.error == detail
+        assert f"action failed: {detail}" in shown
+        assert not any("provider error" in line for line in shown), shown
+        assert errors == [("action_error", detail)]
 
 
 def test_without_verification_only_for_a_done_claim():

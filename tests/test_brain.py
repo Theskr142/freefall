@@ -11,6 +11,7 @@ from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig, loop, timing_table
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
+from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.decide.local import LocalDecider
 from freefall.providers.fake import FakeProvider
@@ -287,6 +288,100 @@ def test_note_and_task_commands_update_store():
     titles = [t.title for t in brain.tasks.list()]
     assert titles == ["first job", "second job"]
     assert brain.tasks.notes() == ["the button is blue"]
+
+
+def in_settle(brain):
+    """A check that is true inside `_settle`, also in the task its wait runs
+    in, and false in the per-action timing observers."""
+    import contextvars
+
+    settling = contextvars.ContextVar("settling", default=False)
+    settle = brain._settle
+
+    async def marked():
+        token = settling.set(True)
+        try:
+            return await settle()
+        finally:
+            settling.reset(token)
+
+    brain._settle = marked
+    return settling.get
+
+
+def test_read_only_turns_do_not_restart_the_response_timeout():
+    scripts = ["click 10 10\n", "wait 1\n", "click 20 20\n", 'done "selected"\n']
+    brain, _, backend, _ = make(scripts, dry_run=False, early_done_threshold=None, max_turns=4)
+    waits = []
+    settling = in_settle(brain)
+
+    async def run():
+        async def wait_change_after(t, timeout, client_t=None):
+            if settling():
+                waits.append((t, timeout))
+
+        brain.ring.wait_change_after = wait_change_after
+        return await brain.run("select two items")
+
+    result = asyncio.run(run())
+    assert result.status == "done" and result.verified_p == 0.9
+    assert _clicks(backend) == 2
+    clicks = [t.dispatched_t for t in result.timings if t.command.startswith("click ")]
+    assert waits == [(t, brain.cfg.app_response_timeout_s) for t in clicks]
+    assert brain._last_dispatch_t == clicks[-1]  # still available to the replan watcher
+
+
+def test_cancel_during_post_click_settle_releases_held_input():
+    brain, provider, backend, _ = make(["hold shift\nclick 10 10\n"], dry_run=False, early_done_threshold=None)
+    entered_settle = asyncio.Event()
+    settling = in_settle(brain)
+
+    async def wait_change_after(*args, **kwargs):
+        if settling():
+            assert sum(event.kind == "mouse_down" for event in backend.posted) == 1
+            entered_settle.set()
+            await asyncio.Future()
+
+    brain.ring.wait_change_after = wait_change_after
+
+    async def cancel_in_settle():
+        planner = asyncio.create_task(brain.run("select the item"))
+        await asyncio.wait_for(entered_settle.wait(), 2)
+        planner.cancel()
+        try:
+            await planner
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("planner cancellation did not propagate")
+
+    asyncio.run(cancel_in_settle())
+    assert len([event for event in backend.posted if event.kind == "mouse_down"]) == 1
+    assert len(provider.calls) == 1
+    assert brain.executor.held.keys == []
+    assert [(event.kind, event.key) for event in backend.posted][-1] == ("key_up", "shift")
+
+
+def test_a_click_whose_turn_was_interrupted_still_gets_its_check():
+    brain, _, _, _ = make('done "finished"\n', dry_run=False)
+    brain._last_dispatch_t, brain._last_mutating_cmd = brain.clock.now(), parse_line("click 10 10")
+    brain.ring.wait_change_after = AsyncMock(return_value=None)
+    brain._moved_since_mutation = lambda client_t: False
+
+    assert asyncio.run(brain._settle())  # nothing changed: a done is not taken
+    brain.ring.wait_change_after.assert_awaited_once()
+    assert not asyncio.run(brain._settle())
+    brain.ring.wait_change_after.assert_awaited_once()  # checked: read-only turns wait no more
+
+
+def test_done_without_input_does_not_wait_for_app_change():
+    brain, _, _, _ = make('done "finished"\n', dry_run=False, early_done_threshold=None)
+    brain.ring.wait_change_after = AsyncMock()
+
+    result = asyncio.run(brain.run("answer"))
+
+    assert result.status == "done"
+    brain.ring.wait_change_after.assert_not_awaited()
 
 
 def test_done_with_low_step_done_is_unverified_in_dry_run():
