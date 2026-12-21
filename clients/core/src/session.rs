@@ -951,6 +951,10 @@ impl<T: Transport> Client<T> {
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }
+        // If the planner saw text, a missing read cannot confirm it is still safe to append.
+        if matches!(action, AxAction::Insert(_)) && el.value.is_some() && el.value != current.value {
+            return Err("stale_target".into());
+        }
         // Background mode must not steal foreground focus (#747): a Focus
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
