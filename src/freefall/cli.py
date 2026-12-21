@@ -1105,7 +1105,10 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    latest: Brain | None = None
+
     def new_brain() -> Brain:
+        nonlocal latest
         # Completed steps, held modifiers and verification belong to one request.
         gate = SafetyGate(
             decider,
@@ -1145,6 +1148,11 @@ async def _run_async(args, cfg: Config) -> int:
                 show_events=not args.quiet,
             ),
         )
+        if latest is not None:
+            # The last line of the request before may just have moved keyboard
+            # focus. The wait before it is read again holds for this one too.
+            brain._focus_moved_t = latest._focus_moved_t
+        latest = brain
         return brain
 
     brain = new_brain()
