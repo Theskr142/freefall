@@ -24,7 +24,7 @@ from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
-from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, NO_REPLACE_HINTS, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
@@ -350,6 +350,7 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.replaces_text = True  # False once the client refused press ctrl+a (an earlier release)
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -1036,6 +1037,8 @@ class Session:
             b.hints.append(LINUX_BACKGROUND_HINT)
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "windows":
             b.hints.append(WINDOWS_BACKGROUND_HINT)
+        if not self.replaces_text:
+            b.hints[:] = [NO_REPLACE_HINTS.get(h, h) for h in b.hints]
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []

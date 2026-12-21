@@ -154,6 +154,15 @@ EDIT_TEXT_HINT = (
     'press ctrl+a, then type #N "the whole new text": together they replace it.'
 )
 
+# A client of an earlier release refuses that select-all in Background mode
+# (it has no replace), so after its first refusal the planner is told this
+# instead: a `type #N` there would only add to the field's text.
+NO_REPLACE_HINT = (
+    'type #N "text" types into a field and adds to what is there. This Freefall client cannot replace a '
+    "field's text in Background mode (that needs an updated client), so never write press ctrl+a here: to "
+    "change text already in a field, say so with say and ask the user to switch to Drive mode."
+)
+
 # Linux Background mode has no pointer and no keys at all: the client acts
 # through the app's accessibility elements only, and refuses anything else.
 LINUX_BACKGROUND_HINT = (
@@ -178,6 +187,14 @@ WINDOWS_BACKGROUND_HINT = (
     'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks land only '
     "where no other window covers the app."
 )
+
+# The same hints for a client that refused press ctrl+a (NO_REPLACE_HINT).
+NO_REPLACE_HINTS = {
+    LINUX_BACKGROUND_HINT: LINUX_BACKGROUND_HINT.replace(EDIT_TEXT_HINT, NO_REPLACE_HINT),
+    WINDOWS_BACKGROUND_HINT: WINDOWS_BACKGROUND_HINT.replace(
+        ", except press ctrl+a just before type #N. " + EDIT_TEXT_HINT, ". " + NO_REPLACE_HINT
+    ),
+}
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
