@@ -136,5 +136,7 @@ switch ($Command) {
       Write-Host "== $t"
       Invoke-Checked cargo ($base + @("--exact", $t, "--test-threads=1", "--nocapture"))
     }
+    # The tray's tests that open real message boxes.
+    Invoke-Checked cargo @("test", "--locked", "--manifest-path", (Join-Path $Clients "Cargo.toml"), "-p", "freefall-windows", "--bin", "freefall-tray", "--", "desktop::", "--test-threads=1", "--nocapture")
   }
 }
