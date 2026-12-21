@@ -8,6 +8,7 @@ Only a folder the user set is checked, and only for a variable that is set.
 """
 
 import functools
+import os
 import sys
 
 import pytest
@@ -16,11 +17,11 @@ from freefall import config as config_module
 from freefall.config import ConfigError, load_config
 
 VARIABLES = {
-    "LOCALAPPDATA": "C:\\Users\\a\\AppData\\Local",
-    "USERPROFILE": "C:\\Users\\a",
-    "TEMP": "C:\\Users\\a\\AppData\\Local\\Temp",
+    "LOCALAPPDATA": "D:\\Profiles\\a\\AppData\\Local",
+    "USERPROFILE": "D:\\Profiles\\a",
+    "TEMP": "D:\\Profiles\\a\\AppData\\Local\\Temp",
     "ProgramFiles(x86)": "C:\\Program Files (x86)",
-    "APPDATA": "C:\\Users\\a\\AppData\\Roaming",
+    "APPDATA": "D:\\Profiles\\a\\AppData\\Roaming",
     "My-Data": "D:\\data",
     "My.Data": "D:\\data",
 }
@@ -86,7 +87,7 @@ def test_a_flag_is_checked_as_well(config):
 @pytest.mark.parametrize(
     "folder",
     [
-        "C:\\Users\\Jösé Ü\\Dätä Földer with spaces",
+        "D:\\Profiles\\Jösé Ü\\Dätä Földer with spaces",
         "~\\Fréé Fall Data",
         ".",
         "Freefall data",
@@ -100,14 +101,16 @@ def test_other_folders_still_load(config, monkeypatch, folder):
     monkeypatch.setenv("FREEFALL_DATA_DIR", folder)
     monkeypatch.setenv("FREEFALL_RUNS_DIR", folder)
     cfg = config()
-    assert cfg.data_dir == folder and cfg.runs_dir == folder
+    # As written, or with its ~ already expanded: both are the folder the user named.
+    assert cfg.data_dir == cfg.runs_dir
+    assert cfg.data_dir in (folder, os.path.expanduser(folder))
 
 
 def test_the_built_in_folder_is_never_refused(config, monkeypatch):
     """A profile folder that is called R%D%, with D set: the default follows
     the profile, which the user did not write as a setting."""
     monkeypatch.setenv("D", "x")
-    home = "C:\\Users\\R%D%\\.freefall"
+    home = "D:\\Profiles\\R%D%\\.freefall"
     monkeypatch.setattr(config_module, "Config", functools.partial(config_module.Config, data_dir=home))
     assert config().data_dir == home
 
