@@ -31,6 +31,11 @@ Try a client against a local brain, with the fakes:
 cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
 ```
 
+With `--text`, both binaries print `say:` replies as they arrive. Command
+results follow at the end. If a pipe fills up, later replies wait in order
+until the client has released input and closed the session. A reply can
+precede a failed task, so check the exit status before assuming success.
+
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (needs the app's consent flow, so the

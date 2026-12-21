@@ -82,21 +82,20 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let print = |line: String| println!("{line}");
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
         // for one that already answers.
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
+        runner::run_with_stdout(CLIENT_NAME, &a, backends, RunHooks::fake()).map_err(explain)
     } else {
-        run_real(&a, print)
+        run_real(&a)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -120,9 +119,9 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
             owner_token,
             ..RunHooks::fake()
         };
-        runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
+        runner::run_with_stdout(CLIENT_NAME, a, backends, hooks)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -145,7 +144,7 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -171,11 +170,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // never reach the Windows shell (win::open stays unwired).
         opener: None,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_with_stdout(CLIENT_NAME, a, backends, hooks)
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -228,7 +227,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None)
                 .unwrap_err()
                 .contains("Windows only")
         );

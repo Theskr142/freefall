@@ -81,6 +81,8 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
                 Message::Text(t) if t.contains(ev::INPUT_AUDIO_END) => {
                     let _ = seen.send(Seen::AudioEnd);
                     if finishes {
+                        let active = json!({"task_id": "t", "state": "active", "title": "fixture"});
+                        say(&mut ws, ev::TASK_UPDATED, active);
                         std::thread::sleep(Duration::from_millis(300));
                         let done = json!({"task_id": "t", "state": "done", "title": "fixture"});
                         say(&mut ws, ev::TASK_UPDATED, done);

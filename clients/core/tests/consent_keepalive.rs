@@ -62,7 +62,7 @@ fn finish_task(ws: &mut WebSocket<TcpStream>) {
         }
     }
     assert!(frame);
-    let done = json!({"task_id":"t", "state":"done", "title":"fixture"});
+    let done = json!({"task_id":"t", "state":"done", "title":"hello"});
     ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s"), 1., 4, &done)))
         .unwrap();
 }
@@ -95,6 +95,9 @@ fn pongs_during_consent_but_only_shares_after_acceptance() {
         }
         answer.send(()).unwrap();
         finish_task(&mut ws);
+        // The brain is idle again. The run may have ended with the task's update.
+        let idle = json!({"label":"Listening"});
+        let _ = ws.send(Message::text(encode(ev::LABEL_UPDATED, Some("s"), 1., 5, &idle)));
     });
     assert!(result.unwrap().iter().any(|line| line == "say: queued"));
 }
@@ -160,7 +163,7 @@ fn first_frame_delay(gate: Gate) -> Duration {
                 break;
             }
         }
-        let done = json!({"task_id":"t", "state":"done", "title":"fixture"});
+        let done = json!({"task_id":"t", "state":"done", "title":"hello"});
         ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s"), 1., 4, &done)))
             .unwrap();
         delay
@@ -246,7 +249,7 @@ fn queued_before_the_gate(gate: Gate, queued: Queued, close: bool) -> (Result<Ve
             match ws.read() {
                 Ok(Message::Binary(_)) => frame = true,
                 Ok(Message::Text(t)) if !close && t.contains(ev::INPUT_TEXT_APPEND) => {
-                    let done = json!({"task_id":"t", "state":"done", "title":"fixture"});
+                    let done = json!({"task_id":"t", "state":"done", "title":"hello"});
                     ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s"), 1., 4, &done)))
                         .unwrap();
                 }

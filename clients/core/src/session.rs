@@ -180,6 +180,8 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Only the CLI forwards replies while a task runs. Other users keep all of `said`.
+    pub(crate) reply_tx: Option<std::sync::mpsc::SyncSender<String>>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// Asks the user about a confirmation (a launcher with UI, or a terminal
@@ -222,6 +224,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            reply_tx: None,
             refusals: Vec::new(),
             confirmer: None,
             speaker: None,
@@ -644,6 +647,7 @@ impl<T: Transport> Client<T> {
                 }
                 self.labels.push(l.label.clone());
             }
+            BrainEvent::Say(s) if self.reply_tx.is_some() => self.queue_line(format!("say: {}", s.text)),
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
@@ -700,6 +704,21 @@ impl<T: Transport> Client<T> {
             | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// Replies and task progress share one pipe. Never wait for it while
+    /// polling for Esc. Once a line backs up, keep the rest in order for exit.
+    pub(crate) fn queue_line(&mut self, line: String) {
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        if self.said.is_empty()
+            && let Some(tx) = &self.reply_tx
+        {
+            if let Err(Full(line) | Disconnected(line)) = tx.try_send(line) {
+                self.said.push(line);
+            }
+        } else {
+            self.said.push(line);
+        }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
