@@ -26,6 +26,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod open_app;
 pub mod runs;
 pub mod starts;
 pub mod tray;
@@ -72,6 +73,14 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // One app from the Start menu: no brain, no capture session, no input hooks.
+    if args.first().is_some_and(|a| a == open_app::OPEN) {
+        let [_, name] = &args[..] else {
+            eprintln!("--open takes the name of one app, on its own. Put a name with a space in quotes.");
+            return 2;
+        };
+        return runner::exit_code(open(name));
+    }
     if args == ["--version"] {
         println!("freefall-windows {}", env!("CARGO_PKG_VERSION"));
         return 0;
@@ -80,6 +89,9 @@ pub fn main() -> i32 {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
+            if e.ends_with(runner::USAGE) {
+                eprintln!("       freefall-windows --open NAME    open one everyday app, after a yes");
+            }
             return 2;
         }
     };
@@ -92,6 +104,34 @@ pub fn main() -> i32 {
         run_real(&a)
     };
     runner::exit_code(result)
+}
+
+#[cfg(windows)]
+fn open(name: &str) -> Result<(), String> {
+    win::init()?;
+    let said = open_app::run(name, &open_app::added(), &win::apps::Real, ask_terminal)?;
+    println!("{said}");
+    Ok(())
+}
+
+/// The answer to `question` in the terminal; None when there is none.
+#[cfg(windows)]
+fn ask_terminal(question: &str) -> Option<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return None;
+    }
+    eprint!("{question} Type y and press Enter to open it, or only press Enter to stop: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    matches!(stdin.lock().read_line(&mut line), Ok(n) if n > 0).then(|| open_app::is_yes(&line))
+}
+
+#[cfg(not(windows))]
+fn open(_: &str) -> Result<(), String> {
+    Err("--open requires Windows".into())
 }
 
 /// A real run, with the bundled brain started first when none listens

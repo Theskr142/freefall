@@ -59,6 +59,20 @@ If another program uses port 8765, the Start menu launcher tries local ports
 8766 through 8775 for its own brain. It prints the port it chose and checks
 the brain's identity before sending a task.
 
+`--open` opens one app from the Start menu, without a brain, a model or the
+screen. It asks first, with the name the Start menu shows:
+
+```powershell
+freefall-windows --open Calculator
+```
+
+It knows everyday apps such as Calculator, Notepad, Edge, Chrome, Word and
+Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. To add an
+app, write its Start menu name on a line of its own in
+`%USERPROFILE%\.freefall\open-apps.txt`. Command lines, system tools and File
+Explorer do not open, also when they are in that file. Nothing opens while
+Freefall runs as administrator, because the app would get the same rights.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
