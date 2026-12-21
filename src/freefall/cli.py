@@ -1035,6 +1035,8 @@ def watch_foreground(executor, platform: str | None = None) -> None:
 
 
 async def _run_async(args, cfg: Config) -> int:
+    import sqlite3
+
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .act.win_keyboard_focus import focused_brain
@@ -1121,6 +1123,15 @@ async def _run_async(args, cfg: Config) -> int:
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
     )
+    # Don't start the capture thread if we can't open the task history.
+    task_path = Path(cfg.data_dir) / "tasks.sqlite"
+    try:
+        tasks = TaskStore(task_path, session=tele.session_id)
+    except (OSError, sqlite3.Error) as exc:
+        tele.close()
+        detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+        print(f"cannot open task database {task_path}: {detail}", file=sys.stderr)
+        return 2
     unit = "px" if sys.platform == "win32" else "pt"
     out(
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
@@ -1128,7 +1139,6 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
-    tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
