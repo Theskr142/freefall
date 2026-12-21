@@ -34,6 +34,15 @@ EXCLUDE = [
     "tests/test_windows_display.py::test_windows_doctor_permission_rows_need_no_macos_fixes",
 ]
 
+# Known flaky: these still run and are still shown, but a new failure here does not fail the job.
+# Every parameter of a listed test counts. Remove an entry once the case is steady.
+KNOWN_FLAKY = [
+    # Fake-model bench case, flagged as a new failure on unrelated PRs (Rust-only #2621 among them, Dec 20).
+    "tests/bench/everyday_requests/test_everyday_requests.py::test_everyday_request_first_try",
+    # Its aggregate: it only totals the cases above, so it adds no signal of its own while they are listed.
+    "tests/bench/everyday_requests/test_everyday_requests.py::test_first_try_score",
+]
+
 
 def dependencies(root):
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -108,6 +117,8 @@ def compare(base, head, *, paired=False):
     old = {name for name, state in base.items() if state == "failed"}
     failures = {name for name, state in head.items() if state == "failed"}
     added = failures - old
+    flaky = {name for name in added if name.split("[", 1)[0] in KNOWN_FLAKY}
+    added -= flaky
     lost = base.keys() - head.keys()
     skipped = {name for name, state in head.items() if state == "skipped" and base.get(name) != "skipped"}
     skipped -= pending
@@ -124,12 +135,14 @@ def compare(base, head, *, paired=False):
         "",
         (
             f"**New failures: {len(added)}** · {len(old & failures)} failing on both · "
-            f"{len(fixed)} now passing · Added passes: {len(new_passes)}"
+            f"{len(fixed)} now passing · Added passes: {len(new_passes)} · "
+            f"{len(flaky)} known flaky failures"
         ),
         f"{len(lost)} missing IDs · {skip_counts} · {len(EXCLUDE)} desktop exclusions",
     ]
     for label, items in (
         ("New failures", added),
+        ("Known flaky, not counted", flaky),
         ("Missing or renamed", lost),
         ("New skips", skipped),
         ("Conditional additions awaiting the other OS", pending),

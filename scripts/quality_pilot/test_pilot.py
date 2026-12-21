@@ -38,6 +38,23 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertNotIn("case[b]", report)
 
+    def test_known_flaky_failure_is_reported_but_not_counted(self):
+        flaky = pilot.KNOWN_FLAKY[0]
+        report, failed = pilot.compare({f"{flaky}[x]": "passed"}, {f"{flaky}[x]": "failed"})
+        self.assertFalse(failed)
+        self.assertIn("New failures: 0", report)
+        self.assertIn("1 known flaky failures", report)
+        self.assertIn("Known flaky, not counted", report)
+        self.assertIn(f"<pre>{flaky}</pre>", report)
+
+    def test_known_flaky_does_not_hide_another_new_failure(self):
+        flaky = pilot.KNOWN_FLAKY[0]
+        base = {flaky: "passed", f"{flaky}_other": "passed"}
+        report, failed = pilot.compare(base, {flaky: "failed", f"{flaky}_other": "failed"})
+        self.assertTrue(failed)
+        self.assertIn("New failures: 1", report)
+        self.assertIn("1 known flaky failures", report)
+
     def test_new_conditional_skip_needs_a_peer_result_only_in_paired_mode(self):
         base = {"unchanged": "passed"}
         head = {**base, "windows[param]": "conditional", "other": "passed"}
