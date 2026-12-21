@@ -123,6 +123,24 @@ fn each_local_operation_is_plain_text_for_the_other() {
     );
 }
 
+/// Runs the client-only operation `args` names. A name without its own arm
+/// here is refused, never run as another operation.
+fn run_local(args: &[String]) -> i32 {
+    match args {
+        [arg] if arg == CHECK_CAPTURE => runner::exit_code(check_capture()),
+        [arg] if arg == LIST_APPS => runner::exit_code(list_apps()),
+        _ => {
+            eprintln!("unknown local operation");
+            2
+        }
+    }
+}
+
+#[test]
+fn a_local_name_without_its_own_arm_exits_2() {
+    assert_eq!(run_local(&["--third-local".to_string()]), 2);
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
@@ -134,8 +152,7 @@ pub fn main() -> i32 {
     // A local check or query only. Never start the brain, a capture
     // session, or input hooks.
     let a = match parse_command(&args) {
-        Ok(None) if args == [CHECK_CAPTURE] => return runner::exit_code(check_capture()),
-        Ok(None) => return runner::exit_code(list_apps()),
+        Ok(None) => return run_local(&args),
         Ok(Some(a)) => a,
         Err(e) => {
             eprintln!("{e}");
