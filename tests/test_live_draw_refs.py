@@ -19,7 +19,7 @@ def drawing_agent():
     )
     found = Found(30, 40, "Alpha", "ax", 0)
     agent = LiveAgent(session, None, SimpleNamespace(find=AsyncMock(return_value=found)), None)
-    agent.refs["t1"] = Found(70, 80, "Beta", "ax", 0)
+    agent._ref(Found(70, 80, "Beta", "ax", 0))
     return agent
 
 
