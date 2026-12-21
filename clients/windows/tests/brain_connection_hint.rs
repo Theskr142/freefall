@@ -37,4 +37,19 @@ fn a_failed_handshake_keeps_its_own_error() {
     assert_eq!(code, Some(1));
     assert!(error.contains("handshake failed:"), "{error}");
     assert!(!error.contains("freefall-brain.cmd"), "{error}");
+    assert!(!error.contains("does not answer"), "{error}");
+}
+
+/// A brain that takes connections and never answers. Nobody accepts here:
+/// the system completes the connection by itself.
+#[test]
+fn a_brain_that_does_not_answer_is_named_as_such() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+    let start = std::time::Instant::now();
+    let (code, error) = run(&url);
+    assert_eq!(code, Some(1));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(error.contains("handshake failed:"), "{error}");
+    assert!(error.contains("does not answer"), "{error}");
 }

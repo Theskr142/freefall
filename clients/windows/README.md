@@ -92,7 +92,8 @@ starts nothing. Stop (and Quit,
 or saving Settings) ends it at any of those points, so a task you stopped
 before it started never starts. If its brain stops, the tray says so, shows
 the brain's last lines and starts it again with your Settings, once in five
-minutes. Until it is ready no task starts: the clients it runs
+minutes. It does the same when its brain is there and does not answer two
+connection checks in a row. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Alt+Space) records from the moment the status

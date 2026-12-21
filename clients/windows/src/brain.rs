@@ -330,6 +330,11 @@ pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in a
      or start Freefall from the Start menu. If you pass --brain with another port, give the brain the same port \
      (freefall-brain.cmd --port N).";
 
+/// The hint added when the brain takes the connection and then says nothing.
+/// The tray app knows a brain that hangs by this line.
+pub const NO_ANSWER_HINT: &str = "The brain does not answer: it is busy or stuck. Try again in a moment. \
+     If that does not help, close it and start it again.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

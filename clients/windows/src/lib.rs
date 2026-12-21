@@ -133,11 +133,13 @@ fn run_real(a: &Args) -> Result<(), String> {
     }
 }
 
-/// "cannot reach the brain" alone does not say what to do: add how to start
-/// one. Only for a brain this run did not start.
+/// "cannot reach the brain" and a handshake without an answer do not say what
+/// to do: add it. Only for a brain this run did not start.
 pub fn explain(error: String) -> String {
     if error.starts_with("cannot reach the brain:") {
         format!("{error}\n{}", brain::START_HINT)
+    } else if error.starts_with("handshake failed:") && error.ends_with("timed out") {
+        format!("{error}\n{}", brain::NO_ANSWER_HINT)
     } else {
         error
     }
@@ -221,6 +223,12 @@ mod tests {
         assert!(explained.contains("--port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);
+    }
+
+    #[test]
+    fn a_brain_that_does_not_answer_is_named_as_such() {
+        let silent = "handshake failed: IO error: timed out".to_string();
+        assert_eq!(explain(silent.clone()), format!("{silent}\n{}", brain::NO_ANSWER_HINT));
     }
 
     #[test]
