@@ -723,7 +723,29 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         self._skip_settle = False
-        result = await super()._turn(turn)
+        try:
+            result = await super()._turn(turn)
+        except Exception as exc:
+            # The task's error keeps only the text (Brain.run), so brain.log
+            # also gets where Freefall's own code raised it. The loop counts
+            # every error of the stream as the model's, also a bug in the line
+            # parser or the stream guard: only a ProviderError, or an error a
+            # library raised under an adapter (a network error), is the model
+            # call's own. A bug in the adapter's own code still gets its site.
+            from ..providers.base import ProviderError
+            from .session import crash_site, log  # session imports this module
+
+            site = crash_site(exc)
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            raised_in = tb.tb_frame.f_globals.get("__name__") if tb is not None else None
+            library = not (isinstance(raised_in, str) and raised_in.split(".", 1)[0] == "freefall")
+            adapter = site.startswith("freefall.providers.") and library
+            model = self._model_failed and (isinstance(exc, ProviderError) or adapter)
+            if site and not model:
+                log(f"turn {turn} raised {type(exc).__name__} at {site}")
+            raise
         await self.report_updates()
         return result
 

@@ -176,6 +176,22 @@ def log(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+def crash_site(exc: BaseException) -> str:
+    """Where an unexpected error left Freefall's own code, for brain.log: the
+    innermost frame of a freefall module, as "freefall.server.dispatch:594 in
+    SessionBrain.report". A module name, never a file path, so a log pasted
+    into an issue names the line but no folder on the user's computer. Empty
+    when no frame is Freefall's."""
+    site = ""
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__")
+        if isinstance(module, str) and module.split(".", 1)[0] == "freefall":
+            site = f"{module}:{tb.tb_lineno} in {tb.tb_frame.f_code.co_qualname}"
+        tb = tb.tb_next
+    return site
+
+
 def slow_local_hint(cfg, platform) -> str:
     """What helps when a model on this computer timed out (public #1225): it is
     usually slow on a large screenshot. "" for a hosted model."""
@@ -1530,13 +1546,15 @@ class Session:
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
-        """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
+        """An unexpected exception ended the task: name it instead of a bare
+        "Task failed". brain.log also says where it was raised (crash_site)."""
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
-        log(f"task {t.id} failed: {message}")
+        site = crash_site(exc)
+        log(f"task {t.id} failed: {message}" + (f" (at {site})" if site else ""))
         await self.emit("error", code="task", message=message)
 
     # ------------------------------------------------------- instant commands
