@@ -472,9 +472,15 @@ mod app {
     /// Settings is ready: a client must not find or start another in its place.
     fn brain_lost(app: &mut App) {
         stop_task(app);
-        append_log(app.task, "The brain stopped. The last lines it printed:");
-        for l in app.brains.with(|b| b.recent(20)).unwrap_or_default() {
-            append_log(app.task, &format!("brain: {l}"));
+        match app.brains.with(|b| b.recent(20)) {
+            Some(lines) => {
+                append_log(app.task, "The brain stopped. The last lines it printed:");
+                for l in lines {
+                    append_log(app.task, &format!("brain: {l}"));
+                }
+            }
+            // One this tray only found: its output went elsewhere.
+            None => append_log(app.task, "The brain that was already running has stopped."),
         }
         if t::start_lost_brain_again(app.again.map(|i| i.elapsed())) {
             app.again = Some(Instant::now());
@@ -1113,11 +1119,21 @@ mod app {
             return;
         }
         // Not started yet: an open question is answered with No.
+        if let Some(question) = open_question(app.task) {
+            answer(question, IDNO);
+        }
+    }
+
+    /// The question on screen for `task`. Not GetLastActivePopup: that names
+    /// `task` itself once it was activated again (a click on the icon).
+    fn open_question(task: HWND) -> Option<HWND> {
+        let popup = unsafe { GetWindow(task, GW_ENABLEDPOPUP) }.ok()?;
+        (popup != task && !popup.is_invalid()).then_some(popup)
+    }
+
+    fn answer(question: HWND, button: MESSAGEBOX_RESULT) {
         unsafe {
-            let question = GetLastActivePopup(app.task);
-            if question != app.task {
-                let _ = PostMessageW(Some(question), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0));
-            }
+            let _ = PostMessageW(Some(question), WM_COMMAND, WPARAM(button.0 as usize), LPARAM(0));
         }
     }
 
@@ -1212,30 +1228,25 @@ mod app {
         );
     }
 
-    fn on_save(app: &mut App) {
-        let spec = match t::check_provider(&text_of(item(app.settings, ID_PROVIDER))) {
-            Ok(s) => s,
-            Err(e) => return error_box(&e),
-        };
+    /// Save in Settings. An error is shown by the caller, outside `with_app`:
+    /// Stop must work while that box is open.
+    fn on_save(app: &mut App) -> Result<(), String> {
+        let spec = t::check_provider(&text_of(item(app.settings, ID_PROVIDER)))?;
         let key = text_of(item(app.settings, ID_KEY));
         if !key.trim().is_empty() {
             let Some(env) = t::key_env(&spec) else {
-                return error_box("Pick a vendor first: the key is saved for the planner's vendor.");
+                return Err("Pick a vendor first: the key is saved for the planner's vendor.".into());
             };
-            if let Err(e) = write_key(env, key.trim()) {
-                return error_box(&e);
-            }
+            write_key(env, key.trim())?;
             set_text(item(app.settings, ID_KEY), "");
         }
         let live = text_of(item(app.settings, ID_LIVE_PROVIDER)).trim().to_string();
         let live_key = text_of(item(app.settings, ID_LIVE_KEY));
         if !live_key.trim().is_empty() {
             let Some(env) = t::live_key_env(&live) else {
-                return error_box("Name the Live model first: its key is saved for that company.");
+                return Err("Name the Live model first: its key is saved for that company.".into());
             };
-            if let Err(e) = write_key(env, live_key.trim()) {
-                return error_box(&e);
-            }
+            write_key(env, live_key.trim())?;
             set_text(item(app.settings, ID_LIVE_KEY), "");
         }
         let stt = text_of(item(app.settings, ID_STT)).trim().to_string();
@@ -1244,9 +1255,7 @@ mod app {
             (t::live_path(&app_data()), live.as_str()),
             (t::stt_path(&app_data()), stt.as_str()),
         ] {
-            if let Err(e) = save(path, value) {
-                return error_box(&format!("Cannot save the settings: {e}"));
-            }
+            save(path, value).map_err(|e| format!("Cannot save the settings: {e}"))?;
         }
         unsafe {
             let _ = ShowWindow(app.settings, SW_HIDE);
@@ -1257,6 +1266,7 @@ mod app {
         app.again = None;
         set_status(app, "Restarting the brain...");
         start_brain(app);
+        Ok(())
     }
 
     /// Every BRAIN_CHECK_MS and after each task: never say Ready without a
@@ -1314,6 +1324,9 @@ mod app {
         };
         let yes = !stopped && ask(task, &c.question, MB_YESNO | MB_ICONQUESTION);
         with_app(|app| {
+            // Asked again after the answer: a Stop, Quit or save may have come
+            // meanwhile, and on Quit Windows closes the box as if its default
+            // button, Yes, had been pressed.
             if !yes || app.runs.stopped(c.number) {
                 app.runs.give_up(c.number);
                 return append_log(app.task, "Not started: nothing was shared.");
@@ -1373,6 +1386,12 @@ mod app {
             }
             WM_COMMAND => {
                 let id = wp.0 & 0xFFFF;
+                if id == ID_SAVE {
+                    if let Some(Err(e)) = with_app(on_save) {
+                        error_box(&e);
+                    }
+                    return LRESULT(0);
+                }
                 if id == ID_SIGN_IN {
                     toggle_sign_in();
                     return LRESULT(0);
@@ -1395,7 +1414,6 @@ mod app {
                     ID_RUN => start_request(a, t::Kind::Text),
                     ID_TALK => start_request(a, t::Kind::Talk),
                     ID_LIVE => start_request(a, t::Kind::Live),
-                    ID_SAVE => on_save(a),
                     ID_QUIT => {
                         stop_task(a);
                         unsafe {
@@ -1404,12 +1422,6 @@ mod app {
                     }
                     _ => {}
                 });
-                // Events that came while an error box was open wait in the channel.
-                if id == ID_SAVE {
-                    unsafe {
-                        let _ = PostMessageW(Some(tray_hwnd()), WM_EVENT, WPARAM(0), LPARAM(0));
-                    }
-                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_BRAIN => {
@@ -1669,6 +1681,61 @@ mod app {
             );
             assert!(text.ends_with(&format!("{}\r\n", line(5_999))));
             unsafe { DestroyWindow(parent) }.unwrap();
+        }
+
+        /// A real question. Its owner is activated again while it is open, as a
+        /// click on the tray icon does; Stop still finds it and answers No.
+        #[test]
+        fn stop_answers_the_open_question_after_its_window_was_activated_again() {
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Freefall test"),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    300,
+                    200,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            show(owner);
+            assert_eq!(open_question(owner), None, "nothing asked yet");
+            let task = owner.0 as isize;
+            let stop = std::thread::spawn(move || {
+                let task = HWND(task as *mut c_void);
+                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+                let mut question = None;
+                for _ in 0..100 {
+                    question = open_question(task);
+                    if question.is_some() {
+                        break;
+                    }
+                    pause();
+                }
+                let Some(first) = question else {
+                    // Never leave the test waiting for an answer.
+                    let any = unsafe { FindWindowW(w!("#32770"), w!("Freefall")) };
+                    any.into_iter().for_each(|q| answer(q, IDYES));
+                    return false;
+                };
+                pause();
+                show(task);
+                pause();
+                let found = open_question(task) == Some(first);
+                // Yes ends the test when the question was lost.
+                answer(first, if found { IDNO } else { IDYES });
+                found
+            });
+            let yes = ask(owner, "Synthetic question: start?", MB_YESNO | MB_ICONQUESTION);
+            assert!(stop.join().unwrap(), "the question was found");
+            assert!(!yes);
+            unsafe { DestroyWindow(owner) }.unwrap();
         }
 
         /// `cmd.exe` as the client: Stop ends a real process, and a check's
