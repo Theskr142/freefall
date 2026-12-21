@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import contextvars
 import json
 import math
 import struct
@@ -268,6 +269,17 @@ def failure_note(result, message: str) -> str:
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
+# How long a new start waits for a job whose task already finished: it is
+# only sending its last task list and "Listening" label, which wait while the
+# app's socket drains. Past this the start is refused busy, as before.
+FINISHING_JOB_WAIT_S = 2.0
+
+# The reader of the MCP control connection whose request is being handled
+# (Hub.control sets it), so that wait can see the caller hang up.
+CONTROL_CALLER: contextvars.ContextVar = contextvars.ContextVar("control_caller", default=None)
+CALLER_GONE = "the caller went away before its task started"
+CALLER_POLL_S = 0.05  # how often that wait looks at the caller's connection
+
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
@@ -303,6 +315,9 @@ class Session:
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
+        # The planner or instant job whose task is done and that is only
+        # sending its last updates (see FINISHING_JOB_WAIT_S).
+        self.finishing_job = None
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
         # turn would share one cmd_id. acting_owner is the Live tool task that
@@ -1167,6 +1182,45 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
+    async def wait_finishing_job(self):
+        """A task reported completed whose job is still sending its last task
+        list and "Listening" label (a slow app reader) holds the turn only
+        until those drain: wait for it, up to FINISHING_JOB_WAIT_S, so the
+        caller's next start is not refused busy. The old job's label goes out
+        before the new task's. Never cancels the job.
+
+        An MCP caller that cancels or disconnects during the wait has no task
+        ID to follow or stop: its start is dropped, and no task runs for it."""
+        job = self.job
+        if job is None or job.done() or job is not self.finishing_job or self.current is not None:
+            return
+        if self.stopping or self.acting:
+            return
+        caller = CONTROL_CALLER.get()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + FINISHING_JOB_WAIT_S
+        while True:
+            # The stream marks a closed or reset connection without a read, so
+            # nothing the caller sends is consumed here.
+            if caller is not None and (caller.at_eof() or caller.exception() is not None):
+                log(f"dropped a start: {CALLER_GONE}")
+                raise ValueError(CALLER_GONE)
+            left = deadline - loop.time()
+            if job.done() or left <= 0:
+                return
+            await asyncio.wait({job}, timeout=left if caller is None else min(left, CALLER_POLL_S))
+
+    @staticmethod
+    @contextmanager
+    def called_by(reader):
+        """Hub.control: while one MCP request runs, its control connection's
+        reader, so a start waiting for a finishing job sees the caller hang up."""
+        token = CONTROL_CALLER.set(reader)
+        try:
+            yield
+        finally:
+            CONTROL_CALLER.reset(token)
+
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
         from ..cli import _key_vendor
@@ -1182,6 +1236,7 @@ class Session:
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         # This request's pointer only: the next one cannot inherit or change it.
         pointer, self._start_pointer = self._start_pointer, None
+        await self.wait_finishing_job()
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1390,6 +1445,7 @@ class Session:
         # activate ID` line) goes back to the queue when this run ends,
         # instead of staying active with nothing running it.
         self.tasks.requeue_active()
+        self.finishing_job = asyncio.current_task()
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
@@ -1526,6 +1582,7 @@ class Session:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None
+        self.finishing_job = asyncio.current_task()
         await self.publish_tasks()
         await self.label("Listening")
 
