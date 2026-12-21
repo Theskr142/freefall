@@ -78,6 +78,18 @@ def print_report(text: str, first: str = "", rest: str | None = None) -> None:
         print(line)
 
 
+def emit(text: str, *, file: TextIO | None = None) -> None:
+    # Redirected Windows streams can have a narrower encoding than the stored text.
+    if file is None:
+        file = sys.stdout
+    try:
+        print(text, file=file)
+    except UnicodeEncodeError:
+        encoding = getattr(file, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(safe, file=file)
+
+
 def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
     for pair in pairs or []:
         vendor, sep, env = pair.partition("=")
@@ -1558,14 +1570,6 @@ def cmd_replay(args) -> int:
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
 
-    def emit(text: str, *, file: TextIO = sys.stdout) -> None:
-        # Redirected Windows streams may use a code page that can't represent the log.
-        try:
-            print(text, file=file)
-        except UnicodeEncodeError:
-            safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
-            print(safe, file=file)
-
     # A quoted path can reach the command with a literal leading tilde.
     path = Path(os.path.expanduser(args.run))
     if path.exists() and not path.is_dir() and not path.is_file():
@@ -1911,9 +1915,9 @@ def cmd_notes(args) -> int:
         match args.notes_cmd or "list":
             case "add":
                 app, lines = store.add(args.app, args.text)
-                print(f"{app}: {len(lines)} of {MAX_LINES} notes")
+                emit(f"{app}: {len(lines)} of {MAX_LINES} notes")
                 if shown := shown_name_hint(app, _running_apps()):
-                    print(
+                    emit(
                         f'note: macOS shows this app as "{shown}" here, and notes are matched by that name, '
                         f'so these will not be used. Add them under it: freefall notes add "{shown}" "..."',
                         file=sys.stderr,
@@ -1921,28 +1925,28 @@ def cmd_notes(args) -> int:
             case "remove":
                 app = store.remove(args.app)
                 if app is None:
-                    print(f"no notes for {args.app.strip()}")
+                    emit(f"no notes for {args.app.strip()}")
                     return 1
-                print(f"removed the notes for {app}")
+                emit(f"removed the notes for {app}")
             case "clear":
                 store.clear()
-                print("removed all app notes")
+                emit("removed all app notes")
             case _:
                 notes = store.all()
                 if not notes:
-                    print('no app notes yet: freefall notes add <App> "<note>"')
+                    emit('no app notes yet: freefall notes add <App> "<note>"')
                 for app, lines in notes.items():
-                    print(f"{app}:")
+                    emit(f"{app}:")
                     for line in lines:
-                        print(f"  - {line}")
-                print(
+                        emit(f"  - {line}")
+                emit(
                     f"(up to {MAX_APPS} apps, {MAX_LINES} notes each, {MAX_CHARS} characters per note; "
                     f"stored in {store.path})"
                 )
                 if not cfg.app_notes:
-                    print("note: app_notes is off in the config, so these are not sent to the model")
+                    emit("note: app_notes is off in the config, so these are not sent to the model")
     except AppNotesError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        emit(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
 
