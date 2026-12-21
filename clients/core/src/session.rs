@@ -137,6 +137,7 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
 struct SavedTable {
     id: String,
     size: [u32; 2],
+    truncated: Option<bool>,
     entries: Vec<privacy::TableEntry>,
 }
 
@@ -156,6 +157,7 @@ pub struct Client<T: Transport> {
     frame_bounds: VecDeque<(u32, [f64; 4])>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
+    /// Only full tables, newest last. An unchanged update reuses the last ID.
     tables: VecDeque<SavedTable>,
     table_serial: u32,
     arbiter: InputArbiter,
@@ -412,7 +414,10 @@ impl<T: Transport> Client<T> {
         self.b.capture.refresh();
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let windows = self.b.capture.windows();
+        let windows = match self.cfg.scope {
+            CaptureScope::FullScreen { .. } => Vec::new(),
+            CaptureScope::Private { .. } => self.b.capture.windows(),
+        };
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -479,8 +484,10 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (entries, truncated) = privacy::table_entries(&tree, target, size);
+        let truncated = truncated.then_some(true);
         if let Some(last) = self.tables.back()
             && last.size == size
+            && last.truncated == truncated
             && last.entries == entries
         {
             let table = last.id.clone();
@@ -497,27 +504,28 @@ impl<T: Transport> Client<T> {
             );
         }
         self.table_serial += 1;
-        let table = format!("t{}", self.table_serial);
-        let elements = entries.iter().map(|e| e.element.clone()).collect();
+        let id = format!("t{}", self.table_serial);
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table: id.clone(),
+                frame_seq: seq,
+                frame: size,
+                elements: Some(entries.iter().map(|e| e.element.clone()).collect()),
+                truncated,
+                unchanged: None,
+            },
+        )?;
         self.tables.push_back(SavedTable {
-            id: table.clone(),
+            id,
             size,
+            truncated,
             entries,
         });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.send(
-            ev::AX_ELEMENTS,
-            &AxElements {
-                table,
-                frame_seq: seq,
-                frame: size,
-                elements: Some(elements),
-                truncated: truncated.then_some(true),
-                unchanged: None,
-            },
-        )
+        Ok(())
     }
 
     /// Reading the WebSocket answers pings. Borrow just the transport while
@@ -951,12 +959,19 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let live = now.into_iter().find(|e| same(&e.element)).ok_or("stale_target")?;
+        let mut live = now.into_iter().filter(|e| same(&e.element));
+        let found = live.next().ok_or("stale_target")?;
+        // A row has to name one control. Twins with the same role, names and
+        // frame cannot be told apart, in the table the planner read or on
+        // this re-read, so the line is refused before anything is acted on.
+        if live.next().is_some() || table.entries.iter().filter(|e| same(&e.element)).count() > 1 {
+            return Err("off_target_element: more than one element matches".into());
+        }
         // A list can reuse the same button and bounds for a different item.
-        if planned.row_id.is_some() && planned.row_id != live.row_id {
+        if planned.row_id.is_some() && planned.row_id != found.row_id {
             return Err("stale_target".into());
         }
-        let current = live.element;
+        let current = found.element;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,

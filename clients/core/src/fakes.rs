@@ -20,6 +20,7 @@ pub struct FakeCapture {
     pub windows: Vec<WindowInfo>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
+    pub window_queries: Rc<RefCell<u32>>,
     pub grabs: Rc<RefCell<u32>>,
 }
 
@@ -35,6 +36,7 @@ impl FakeCapture {
             },
             windows: Vec::new(),
             owner: None,
+            window_queries: Rc::new(RefCell::new(0)),
             grabs: Rc::new(RefCell::new(0)),
         }
     }
@@ -59,6 +61,7 @@ impl Capture for FakeCapture {
         ])
     }
     fn windows(&self) -> Vec<WindowInfo> {
+        *self.window_queries.borrow_mut() += 1;
         self.windows.clone()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
@@ -180,6 +183,7 @@ pub struct FakeHandles {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub window_queries: Rc<RefCell<u32>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -208,6 +212,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        window_queries: capture.window_queries.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
