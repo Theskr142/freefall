@@ -64,7 +64,12 @@ class ProviderError(RuntimeError):
     adapters should still never put a key in it."""
 
     def __init__(
-        self, *args: object, status: int | None = None, retry_after: float | None = None, code: object = None
+        self,
+        *args: object,
+        status: int | None = None,
+        retry_after: float | None = None,
+        code: object = None,
+        in_stream: bool = False,
     ) -> None:
         from ..redact import redact
 
@@ -76,6 +81,9 @@ class ProviderError(RuntimeError):
         # The code of an error event inside a stream that began with HTTP 200
         # (Gemini, Chat Completions servers such as OpenRouter), as sent.
         self.code = code
+        # Raised for such an event, with a code or without one: its text is
+        # the server's message, never read for a status (`_status`).
+        self.in_stream = in_stream
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
@@ -85,7 +93,10 @@ class ProviderError(RuntimeError):
 BLIP_STATUS = frozenset({429, 500, 502, 503, 504, 529})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
-_HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+# The adapters' own form for an HTTP error, "HTTP 503 from host: ...", at the
+# start of the message. A status that a server's message quotes further on
+# ("Earlier HTTP 529 from gateway") is not the status of this reply.
+_HTTP_STATUS = re.compile(r"HTTP (\d{3}) from ")
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -112,11 +123,11 @@ def _status(e: BaseException) -> int | None:
     status = getattr(e, "status", None)
     if status is not None:
         return status
-    if getattr(e, "code", None) is not None:
-        # An error event inside a stream: its own code decides, never an
-        # "HTTP 529" that its message quotes.
-        return stream_status(e.code)
-    m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
+    if getattr(e, "in_stream", False):
+        # An error event inside a stream: its own code decides, and with no
+        # code it is not retried. Never an "HTTP 529" that its message quotes.
+        return stream_status(getattr(e, "code", None))
+    m = _HTTP_STATUS.match(str(e))
     return int(m.group(1)) if m else None
 
 

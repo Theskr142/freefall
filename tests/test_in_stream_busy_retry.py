@@ -19,11 +19,13 @@ import httpx
 import pytest
 
 from freefall.decide.fake import FakeDecider
-from freefall.providers import _http
+from freefall.providers import _http, openai_responses
 from freefall.providers.anthropic import AnthropicProvider
 from freefall.providers.base import ProviderError, blip_delay, next_step
+from freefall.providers.chatgpt import codex_error
 from freefall.providers.gemini import GeminiProvider
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
+from freefall.providers.vercel import VercelProvider
 from test_brain import _clicks, _live
 
 URL = "https://model.example.invalid"
@@ -76,6 +78,10 @@ class Chat:
     @staticmethod
     def text(line):
         return {"choices": [{"delta": {"content": line}}]}
+
+
+class Vercel(Chat):
+    make = staticmethod(lambda: VercelProvider("m", "key", URL))
 
 
 stream = sse  # a reply that begins with HTTP 200: its SSE body
@@ -141,6 +147,13 @@ def quoting(code, status_text, **extra):
     }
 
 
+def quoting_without_code(status_text, **extra):
+    """The same event with no code at all."""
+    event = quoting(None, status_text, **extra)
+    del event["error"]["code"]
+    return event
+
+
 BUSY_CASES = {
     "anthropic-http-529": (Anthropic, http(529), 2.0),  # Retry-After honoured
     "anthropic-in-band-overloaded": (Anthropic, stream(Anthropic.error("overloaded_error")), 1.0),
@@ -178,6 +191,23 @@ NOT_BUSY_CASES = {
     "gemini-in-stream-400-quoting-http-529": (Gemini, stream(quoting(400, "HTTP 529", status="INVALID_ARGUMENT"))),
     "chat-in-stream-429-quoting-http-529": (Chat, stream(quoting(429, "HTTP 529"))),
     "chat-in-stream-400-quoting-http-503": (Chat, stream(quoting(400, "HTTP 503"))),  # retried on main
+    # With no code, or a null one, nothing in the event names a status: never its text.
+    "chat-in-stream-no-code-quoting-http-529": (Chat, stream(quoting_without_code("HTTP 529"))),
+    "chat-in-stream-null-code-quoting-http-529": (Chat, stream(quoting(None, "HTTP 529"))),
+    "chat-in-stream-no-code-quoting-http-503": (Chat, stream(quoting_without_code("HTTP 503"))),  # retried on main
+    "chat-in-stream-null-code-quoting-http-503": (Chat, stream(quoting(None, "HTTP 503"))),  # retried on main
+    "gemini-in-stream-no-code-quoting-http-529": (
+        Gemini,
+        stream(quoting_without_code("HTTP 529", status="INVALID_ARGUMENT")),
+    ),
+    "gemini-in-stream-null-code-quoting-http-503": (
+        Gemini,
+        stream(quoting(None, "HTTP 503", status="INVALID_ARGUMENT")),
+    ),
+    # Adapters that raise an error event as text alone: a status its message
+    # quotes is not read either (only the adapters' own "HTTP 503 from host").
+    "vercel-in-stream-quoting-http-529": (Vercel, stream(quoting(None, "HTTP 529"))),
+    "vercel-in-stream-quoting-http-503": (Vercel, stream(quoting(None, "HTTP 503"))),  # retried on main
     "chat-in-stream-text-code": (Chat, stream(Chat.error("503"))),
     "chat-in-stream-string-error": (Chat, stream({"error": "overloaded"})),
 }
@@ -249,6 +279,40 @@ def test_a_refused_key_is_not_retried(monkeypatch):
     assert result.error.startswith("Re-enter the key")
 
 
+def responses_error(monkeypatch, event):
+    """The error the OpenAI Responses adapter raises for this event in a stream that began with HTTP 200."""
+    body = sse(event)
+    real = httpx.AsyncClient
+
+    def respond(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    monkeypatch.setattr(
+        openai_responses.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(respond), **kw)
+    )
+    provider = openai_responses.OpenAIResponses("m", api_key="key", base_url=URL)
+
+    async def go():
+        with pytest.raises(ProviderError) as caught:
+            async for _ in provider.stream([]):
+                pass
+        return caught.value
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("status_text", ["HTTP 529", "HTTP 503"])  # 503 was retried on main
+@pytest.mark.parametrize("kind", ["response.failed", "response.incomplete"])
+def test_a_responses_event_quoting_a_status_is_not_taken_for_a_busy_server(monkeypatch, kind, status_text):
+    event = {
+        "type": kind,
+        "response": {"error": {"code": "invalid_prompt", "message": f"Earlier {status_text} from gateway."}},
+    }
+    error = responses_error(monkeypatch, event)
+    assert status_text in str(error)
+    assert blip_delay(error) is None and next_step(error) is None
+
+
 def test_classification():
     from freefall.providers.base import stream_status  # new here
 
@@ -270,12 +334,18 @@ def test_classification():
         assert blip_delay(ProviderError(text)) is None and next_step(ProviderError(text)) is None
     # An in-stream event's code decides; text it quotes does not.
     quoted = "openai-compatible error: Invalid choice. Earlier HTTP 529 from previous provider."
-    for code in (400, 429, "503"):
-        assert blip_delay(ProviderError(quoted, code=code)) is None
-        assert next_step(ProviderError(quoted, code=code)) is None
-    assert blip_delay(ProviderError("Gemini error: UNAVAILABLE", code=503)) == 1.0
-    # Without a code, the adapters' own "HTTP 503 from host" form still counts.
+    for code in (400, 429, "503", None):
+        assert blip_delay(ProviderError(quoted, code=code, in_stream=True)) is None
+        assert next_step(ProviderError(quoted, code=code, in_stream=True)) is None
+    assert blip_delay(ProviderError("Gemini error: UNAVAILABLE", code=503, in_stream=True)) == 1.0
+    # Without a code, the adapters' own "HTTP 503 from host" form still counts,
+    # and only at the start: not a status quoted further on, as Codex passes on.
     assert blip_delay(ProviderError("HTTP 503 from api.example.invalid: busy")) == 1.0
+    for status_text in ("HTTP 529", "HTTP 503"):
+        quoted = ProviderError(
+            codex_error("Codex turn failed", {"message": f"Earlier {status_text} from gateway"}, None)
+        )
+        assert blip_delay(quoted) is None and next_step(quoted) is None
     # In a stream: only a busy server's code becomes a status.
     assert [stream_status(c) for c in (500, 502, 503, 504, 529)] == [500, 502, 503, 504, 529]
     for code in (400, 401, 403, 404, 429, 501, None, "503", 503.0, True):

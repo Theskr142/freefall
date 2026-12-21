@@ -133,6 +133,7 @@ class GeminiProvider:
                         raise ProviderError(
                             f"Gemini error: {status}" + (f": {detail}" if detail else ""),
                             code=err.get("code"),
+                            in_stream=True,
                         )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
