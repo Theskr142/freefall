@@ -1685,11 +1685,19 @@ def cmd_bench(args) -> int:
         print(f"capture unavailable: {exc}", file=sys.stderr)
         return 2
     grabs, encs, sizes = [], [], []
-    for _ in range(args.n):
+    for sample in range(1, args.n + 1):
         t0 = time.perf_counter()
-        img = backend.grab(display, cfg.max_edge)
+        try:
+            img = backend.grab(display, cfg.max_edge)
+        except Exception as exc:
+            print(f"capture {backend.name}: grab failed on sample {sample}/{args.n}: {exc}", file=sys.stderr)
+            return 2
         t1 = time.perf_counter()
-        jpeg = encode_jpeg(img, cfg.jpeg_quality)
+        try:
+            jpeg = encode_jpeg(img, cfg.jpeg_quality)
+        except Exception as exc:
+            print(f"capture {backend.name}: JPEG encoding failed on sample {sample}/{args.n}: {exc}", file=sys.stderr)
+            return 2
         t2 = time.perf_counter()
         grabs.append((t1 - t0) * 1000)
         encs.append((t2 - t1) * 1000)
