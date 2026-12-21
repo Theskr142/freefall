@@ -46,6 +46,9 @@ fn explain(what: &str, e: windows::core::Error) -> String {
     } else if e.code().0 as u32 == 0x8889_0004 || e.code().0 as u32 == 0x8007_0490 {
         // AUDCLNT_E_DEVICE_INVALIDATED or ERROR_NOT_FOUND: no device.
         " No device: plug one in or pick a default one in Settings > System > Sound."
+    } else if e.code().0 as u32 == 0x8889_000A {
+        // AUDCLNT_E_DEVICE_IN_USE: opened in exclusive mode by another program.
+        " Another program is using it alone: close that program, then try again."
     } else {
         ""
     };
@@ -101,8 +104,8 @@ fn wait_started(
 }
 
 /// The default microphone as an [`AudioSource`]: each call returns the
-/// samples captured since the last one. A device that fails while open ends
-/// the source (`done`) and the next call returns the error.
+/// samples captured since the last one. A device that fails while open gives
+/// what it still captured, then its error on every call.
 pub fn open_mic() -> Result<AudioSource, String> {
     let captured: Arc<Mutex<Vec<i16>>> = Arc::default();
     let failed: Arc<Mutex<Option<String>>> = Arc::default();
@@ -160,15 +163,19 @@ pub fn open_mic() -> Result<AudioSource, String> {
     )?;
     Ok(Box::new(move || {
         let _keep = &guard; // the capture runs as long as the source lives
-        let samples = std::mem::take(&mut *captured.lock().unwrap());
-        if let Some(e) = failed.lock().unwrap().take() {
-            if samples.is_empty() {
-                return Err(e);
-            }
-            return Ok(Chunk { samples, done: true });
-        }
-        Ok(Chunk { samples, done: false })
+        read(&captured, &failed)
     }))
+}
+
+/// One read of the microphone.
+fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>) -> Result<Chunk, String> {
+    // The error first: the thread captures nothing after it.
+    let error = failed.lock().unwrap().clone();
+    let samples = std::mem::take(&mut *captured.lock().unwrap());
+    match error {
+        Some(e) if samples.is_empty() => Err(e),
+        _ => Ok(Chunk { samples, done: false }),
+    }
 }
 
 /// The default speaker as an [`AudioSink`] for the Live model's voice
@@ -271,6 +278,37 @@ mod tests {
         assert_eq!(err.as_deref(), Some("late"));
         assert!(stop.load(Ordering::SeqCst), "the stop is set before the opener returns");
         assert!(thread.join().unwrap(), "the late thread sees the stop when it starts");
+    }
+
+    #[test]
+    fn a_microphone_that_fails_while_open_never_reads_as_the_end_of_the_talk() {
+        let captured = Mutex::new(vec![1, 2]);
+        let failed = Mutex::new(None);
+        let part = |samples: &[i16]| {
+            Ok(Chunk {
+                samples: samples.to_vec(),
+                done: false,
+            })
+        };
+        assert_eq!(read(&captured, &failed), part(&[1, 2]));
+        // It fails with samples not read yet: they come first, then the error, and it stays.
+        captured.lock().unwrap().extend([3, 4]);
+        *failed.lock().unwrap() = Some("gone".into());
+        assert_eq!(read(&captured, &failed), part(&[3, 4]));
+        assert_eq!(read(&captured, &failed), Err("gone".into()));
+        assert_eq!(read(&captured, &failed), Err("gone".into()));
+    }
+
+    #[test]
+    fn a_device_windows_refuses_is_explained_in_words() {
+        let say = |code: u32| {
+            let e = windows::core::Error::from_hresult(windows::core::HRESULT(code as i32));
+            explain("microphone", e)
+        };
+        assert!(say(0x8889_000A).ends_with("close that program, then try again."));
+        assert!(say(0x8889_0004).contains("No device"));
+        assert!(say(0x8007_0005).contains("Let desktop apps access your microphone"));
+        assert!(say(0x8000_4005).starts_with("microphone: "), "any other error is named");
     }
 
     #[test]
