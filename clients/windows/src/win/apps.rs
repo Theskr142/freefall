@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult};
 
 use crate::apps::{self, StartApp};
+use crate::open_app::StartMenu;
 
 /// Windows can wait for a shell extension or a disk; the session must not.
 const SHELL_WAIT: Duration = Duration::from_secs(10);
@@ -33,6 +34,20 @@ const SHELL_WAIT: Duration = Duration::from_secs(10);
 /// its process id when Windows gives one. An app inherits administrator
 /// rights, so with `elevated` nothing opens.
 pub fn open(asked: &str, added: &[String], elevated: bool) -> Result<Option<u32>, String> {
+    with_app(asked, added, elevated, |app, item| start(app, item).map_err(failed))
+}
+
+/// The name on the Start menu of the app that [`open`] would open.
+pub fn look_up(asked: &str, added: &[String], elevated: bool) -> Result<String, String> {
+    with_app(asked, added, elevated, |app, _| Ok(app.name.clone()))
+}
+
+fn with_app<T: Send + 'static>(
+    asked: &str,
+    added: &[String],
+    elevated: bool,
+    job: impl FnOnce(&StartApp, &IShellItem2) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     // Before anything is read: most refusals need no Start menu.
     apps::allowed_name(asked, added).map_err(|r| r.to_string())?;
     if elevated {
@@ -47,7 +62,7 @@ pub fn open(asked: &str, added: &[String], elevated: bool) -> Result<Option<u32>
         let (menu, items) = entries().map_err(failed)?;
         let app = apps::find(&asked, &menu, &added).map_err(|r| r.to_string())?;
         let at = menu.iter().position(|a| std::ptr::eq(a, app)).ok_or("open_failed")?;
-        start(app, &items[at]).map_err(failed)
+        job(app, &items[at])
     })
 }
 
@@ -199,6 +214,18 @@ fn start(app: &StartApp, item: &IShellItem2) -> WinResult<Option<u32>> {
         let pid = GetProcessId(info.hProcess);
         let _ = CloseHandle(info.hProcess);
         Ok((pid != 0).then_some(pid))
+    }
+}
+
+/// The real Start menu for `--open`.
+pub struct Real;
+
+impl StartMenu for Real {
+    fn look_up(&self, name: &str, added: &[String]) -> Result<String, String> {
+        look_up(name, added, elevated())
+    }
+    fn open(&self, name: &str, added: &[String]) -> Result<(), String> {
+        open(name, added, elevated()).map(|_| ())
     }
 }
 
