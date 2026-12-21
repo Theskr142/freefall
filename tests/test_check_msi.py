@@ -27,6 +27,18 @@ def rows(*cols: str):
     return lambda *vals: dict(zip(cols, vals))
 
 
+def upgrade(low: str, high: str, attributes: str, found: str) -> dict:
+    return {
+        "UpgradeCode": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}",
+        "VersionMin": low,
+        "VersionMax": high,
+        "Language": "",
+        "Attributes": attributes,
+        "Remove": "",
+        "ActionProperty": found,
+    }
+
+
 def good() -> dict:
     d, c, f = (
         rows("Directory", "Directory_Parent", "DefaultDir"),
@@ -75,7 +87,16 @@ def good() -> dict:
                 "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
             }
         ],
-        "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
+        "Property": [
+            {"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"},
+            {"Property": "ProductVersion", "Value": "0.3.0"},
+        ],
+        # As WiX writes MajorUpgrade AllowSameVersionUpgrades="yes": the first
+        # row removes 0.3.0 and older, the second only detects a newer one.
+        "Upgrade": [
+            upgrade("", "0.3.0", "513", "WIX_UPGRADE_DETECTED"),
+            upgrade("0.3.0", "", "2", "WIX_DOWNGRADE_DETECTED"),
+        ],
     }
 
 
@@ -124,6 +145,14 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
         (lambda t: t["CustomAction"].clear(), "WIXUI_EXITDIALOGOPTIONALTEXT"),
         (lambda t: t["Property"][0].update(Value="{00000000-0000-0000-0000-000000000000}"), "UpgradeCode"),
+        # WiX's default (attributes 1): only older versions are replaced.
+        (lambda t: t["Upgrade"][0].update(Attributes="1"), "same version"),
+        # Found but not removed.
+        (lambda t: t["Upgrade"][0].update(Attributes="515"), "same version"),
+        (lambda t: t["Upgrade"][0].update(VersionMax="0.2.0"), "same version"),
+        (lambda t: t["Upgrade"][0].update(UpgradeCode="{00000000-0000-0000-0000-000000000000}"), "same version"),
+        (lambda t: t["Upgrade"].pop(0), "same version"),
+        (lambda t: t.pop("Upgrade"), "same version"),
     ],
 )
 def test_each_missing_piece_fails(change, needle):

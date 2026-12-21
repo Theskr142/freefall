@@ -43,7 +43,11 @@ def test_the_package_keeps_its_identity():
     # The same upgrade code, so a new MSI upgrades the v0.2.0 one in place.
     assert pkg.get("UpgradeCode") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
     assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
-    assert pkg.find(f"{W}MajorUpgrade") is not None
+    # A build of the same version replaces the installed one too: community
+    # builds share upstream's version number. A newer one still refuses.
+    upgrade = pkg.find(f"{W}MajorUpgrade")
+    assert upgrade.get("AllowSameVersionUpgrades") == "yes"
+    assert upgrade.get("AllowDowngrades") is None and upgrade.get("DowngradeErrorMessage")
 
 
 def test_a_start_menu_entry_runs_the_launcher():

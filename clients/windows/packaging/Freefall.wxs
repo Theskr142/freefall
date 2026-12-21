@@ -20,7 +20,12 @@
       UpgradeCode="8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
       Scope="perMachine"
       Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall is already installed." />
+    <!-- Community builds keep upstream's version number, so a newer build often
+         has the same version as the installed one. Without
+         AllowSameVersionUpgrades Windows Installer would leave the old one
+         listed and install the new one next to it, in the same folder. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Freefall is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Apps and features: links. No Modify button (there is one feature):

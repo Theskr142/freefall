@@ -316,12 +316,20 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
+- **Installing over another Freefall.** A community build replaces an
+  installed Freefall of the same or an older version, official or community,
+  and keeps your settings. The other way round is different: before you
+  install an official release with the same version number as your community
+  build, remove the community build first (Settings, Apps, Installed apps,
+  Freefall). To go back to an earlier community build, remove the newer one
+  first, too.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
   the MSI's own database and fails unless it ships `freefall.cmd`, both
   `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
   `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
-  the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
+  the setup pages, the upgrade code and the rule that replaces an installed
+  build of the same version. The v0.2.0 MSI had no launchers, no
   Start menu entry and no setup pages (public #1440, #1462). The same script
   runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
 - **No Visual C++ runtime needed.** The client links the C runtime in
