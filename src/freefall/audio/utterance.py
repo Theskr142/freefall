@@ -41,13 +41,23 @@ def heard_speech(pcm: bytes, rate: int) -> bool:
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
 _TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
 
+# In 'type "Call (212) 555-0147"', the area code belongs to the text.
+# Match through the closing quote, past any apostrophes or inner quotes.
+# The recognizer can still add punctuation and noise tags after the request.
+_CLEANUP = re.compile(
+    r"""(\btype)\s+(".*?"|'.*?'|“.*?”|‘.*?’)"""
+    rf"(?=(?:{_TAGS.pattern}|[\s.,!?]|please\b)*+$)"
+    rf"|(?:{_TAGS.pattern}|\s)+",
+    re.IGNORECASE,
+)
+
 
 def clean_transcript(text: str) -> str:
     """The spoken words only; "" when the transcript holds nothing but noise tags."""
-    words = _TAGS.sub(" ", text or "")
+    words = _CLEANUP.sub(lambda m: f"{m[1]} {m[2]}" if m[1] else " ", text or "").strip()
     if not any(unicodedata.category(ch)[0] in "LN" for ch in words):
         return ""
-    return " ".join(words.split())
+    return words
 
 
 def _norm(text: str) -> str:
