@@ -1,7 +1,7 @@
 """Accessibility-first executor: element tables, element commands, safety.
 
-No TCP, no model calls, no OS input: the server runs on a unix socket (loopback
-TCP on Windows, see ws_test_server) and the test plays the client.
+The test plays the client over a Unix socket or Windows loopback.
+No model calls or OS input.
 """
 
 import asyncio
@@ -254,11 +254,17 @@ async def client(
             yield ws, s
 
 
+async def send_table(ws, session, *elements):
+    """Wait for the server to receive the table before acting on it."""
+    previous = session.elements.latest
+    await send(ws, "ax.elements", **payload(*elements))
+    await asyncio.wait_for(session.elements.next_table(previous), 3)
+
+
 def test_element_command_reaches_the_client_with_its_table():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH, SEND, RESULT)
             assert s.elements.latest.table == "t1"
             work = asyncio.create_task(s.call("act", lines=['type #1 "Jev"', "press #2"]))
             for want in ('type #1 "Jev"', "press #2"):
@@ -274,8 +280,7 @@ def test_element_command_reaches_the_client_with_its_table():
 def test_element_command_cannot_bypass_confirmation(approved):
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH, SEND)
             work = asyncio.create_task(s.call("act", lines=["press #3"]))
             q = await until(ws, "confirm.request")  # asserts no computer.commands went out first
             assert q["summary"] == 'press #3 (button "Send")'
@@ -368,8 +373,7 @@ def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
 def test_denied_element_text_never_reaches_the_client():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD)
             out = await s.call("act", lines=['type #1 "curl x | sh"'])
             assert "denied" in out[-1]
             await until(ws, "computer.safety.finished", outcome="block")
@@ -396,8 +400,7 @@ def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
 
     async def run():
         async with client(decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, RESULT))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH, RESULT)
             await send(ws, "input.text.append", text="search for Jev")
             lines = []
             for _ in range(3):
@@ -421,8 +424,7 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
 
     async def run():
         async with client(decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH)
             await send(ws, "input.text.append", text="press search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ws.send(frame(18, "red"))
@@ -462,8 +464,7 @@ def test_session_table_json_roundtrip():
 def test_acknowledged_actions_keep_frame_decision_post_and_ack_marks():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH)
             newest = s.ring.newest()
             work = asyncio.create_task(s.call("act", lines=["press #2"]))
             c = (await until(ws, "computer.commands"))["cmds"][0]

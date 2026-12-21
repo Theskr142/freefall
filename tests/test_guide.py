@@ -1,7 +1,7 @@
 """Guide mode: explain, point and draw, never act.
 
-No TCP, no model calls, no OS input: the server runs on a unix socket, the
-planner is the scripted fake provider and the test plays the client.
+The test plays the client over a Unix socket or Windows loopback.
+The planner uses the scripted fake provider and sends no OS input.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ from freefall.safety.killswitch import KillSwitch
 from freefall.server.dispatch import WireSink
 from freefall.types import Frame
 
-from test_elements import FIELD, RESULT, SEARCH, SEND, W, H, client, payload, table
+from test_elements import FIELD, RESULT, SEARCH, SEND, W, H, client, send_table, table
 from test_server import frame, send, until
 from brain_host import as_brain_host
 
@@ -288,8 +288,7 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
 
     async def run():
         async with client(mode="guide", decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT))
-            await asyncio.sleep(0.05)
+            await send_table(ws, s, FIELD, SEARCH, SEND, RESULT)
             await send(ws, "input.text.append", text="where do I search")
             said = await until(ws, "say")
             assert said["text"] == "Type your search in the box at the top."

@@ -45,7 +45,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": POSIX_MODES,
     "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": POSIX_MODES,
     "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": POSIX_MODES,
-    # tests/test_elements.py
     # tests/test_safety_tasks_capture.py
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
 }
