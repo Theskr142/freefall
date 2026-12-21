@@ -321,6 +321,11 @@ pub const START_HINT: &str = "Run freefall-brain.cmd (MSI) or freefall serve (so
      Match the host and port in --brain, e.g. add --host ::1 --port 8799 for ws://[::1]:8799/v1/session. \
      For the default address you can also use the Start menu.";
 
+/// The hint added when the brain takes the connection and then says nothing.
+/// The tray app knows a brain that hangs by this line.
+pub const NO_ANSWER_HINT: &str = "The brain does not answer: it is busy or stuck. Try again in a moment. \
+     If that does not help, close it and start it again.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -226,7 +226,52 @@ pub fn brain_settings_args(provider: &str, stt: &str) -> Vec<String> {
     args
 }
 
-/// After the tray's brain stopped by itself: whether to start it again now.
+/// Whether a failed connection check's `errors` say that the brain takes
+/// connections and never answers.
+pub fn does_not_answer(errors: &str) -> bool {
+    errors.lines().any(|l| l.trim() == crate::brain::NO_ANSWER_HINT)
+}
+
+/// The tray gives its own brain up after this many checks in a row without an
+/// answer. One alone may only be a busy brain.
+pub const NO_ANSWERS: u32 = 2;
+
+/// The log after an unanswered check that is not the last of `NO_ANSWERS`.
+pub const NO_ANSWER_YET: &str = "The brain did not answer, so nothing was shared. Try again in a moment: \
+     if it still does not answer, Freefall starts it again.";
+
+/// The log when a brain the tray did not start does not answer. Save starts
+/// one on the next free port.
+pub const FOUND_NO_ANSWER: &str = "The brain that was already running does not answer, so nothing was shared. \
+     Press Save in Settings to start another one.";
+
+/// Why the tray gives up the brain it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// It exited, or nothing listens there any more.
+    Stopped,
+    /// It is there and does not answer.
+    NoAnswer,
+}
+
+impl Lost {
+    pub fn why(self) -> &'static str {
+        match self {
+            Lost::Stopped => "The brain stopped.",
+            Lost::NoAnswer => "The brain does not answer.",
+        }
+    }
+
+    /// The status when it is not started again: that was tried a moment ago.
+    pub fn again_and_again(self) -> &'static str {
+        match self {
+            Lost::Stopped => "The brain keeps stopping: see the log, fix Settings, then Save.",
+            Lost::NoAnswer => "The brain still does not answer: see the log, fix Settings, then Save.",
+        }
+    }
+}
+
+/// After the tray lost its brain: whether to start it again now.
 /// Once, and then not again for a while, so a brain that keeps stopping does
 /// not start over and over. `last`: how long ago the tray last did this.
 pub fn start_lost_brain_again(last: Option<Duration>) -> bool {
@@ -468,6 +513,22 @@ mod tests {
             !held_enter(0x0101, 0x0D, 0xC01C_0001u32 as i32 as isize),
             "Enter let go"
         );
+    }
+
+    #[test]
+    fn only_a_check_without_an_answer_means_the_brain_hangs() {
+        let silent = crate::explain("handshake failed: IO error: timed out".into());
+        assert!(does_not_answer(&format!("error: {silent}\r\n")));
+        // It said something, or it is gone: neither is a brain that hangs.
+        for error in [
+            "error: handshake failed: WebSocket protocol error: Handshake not finished",
+            "error: brain closed the session: another Freefall",
+            "error: the brain at 127.0.0.1:8765 no longer runs, and this client does not start another",
+            "error: brain not verified",
+            "",
+        ] {
+            assert!(!does_not_answer(error), "{error}");
+        }
     }
 
     #[test]

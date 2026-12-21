@@ -114,6 +114,8 @@ mod app {
         Brain(u64, Result<Ready, String>),
         Line(String),
         Consent(Consent),
+        /// The request with this number is over: its check got no answer.
+        NoAnswer(u64),
         /// The request with this number is over.
         Done(u64, String),
     }
@@ -175,6 +177,8 @@ mod app {
         runs: Runs<Process>,
         /// The latest request's number.
         request: u64,
+        /// Connection checks in a row that this brain did not answer.
+        no_answers: u32,
         /// What the running client does (Talk and Live toggle their buttons).
         active: Option<t::Kind>,
         /// On a brain this tray did not start, which its saved Settings miss.
@@ -459,6 +463,7 @@ mod app {
         app.url = None;
         app.token = None;
         app.reused = false;
+        app.no_answers = 0;
         let (hwnd, send) = (app.tray.0 as isize, app.send.clone());
         app.brains.restart(start_brain_now, move |number, result| {
             post(hwnd, Event::Brain(number, result), &send);
@@ -475,13 +480,14 @@ mod app {
         }
     }
 
-    /// The brain stopped by itself. Nothing runs until one with the saved
-    /// Settings is ready: a client must not find or start another in its place.
-    fn brain_lost(app: &mut App) {
+    /// The brain stopped by itself, or it hangs. Nothing runs until one with
+    /// the saved Settings is ready: a client must not find or start another in
+    /// its place.
+    fn brain_lost(app: &mut App, lost: t::Lost) {
         stop_task(app);
         match app.brains.with(|b| b.recent(20)) {
             Some(lines) => {
-                append_log(app.task, "The brain stopped. The last lines it printed:");
+                append_log(app.task, &format!("{} The last lines it printed:", lost.why()));
                 for l in lines {
                     append_log(app.task, &format!("brain: {l}"));
                 }
@@ -491,15 +497,32 @@ mod app {
         }
         if t::start_lost_brain_again(app.again.map(|i| i.elapsed())) {
             app.again = Some(Instant::now());
-            set_status(app, "The brain stopped. Starting it again...");
+            set_status(app, &format!("{} Starting it again...", lost.why()));
             start_brain(app);
         } else {
             app.brains.stop();
             app.url = None;
             app.token = None;
-            set_status(app, "The brain keeps stopping: see the log, fix Settings, then Save.");
+            set_status(app, lost.again_and_again());
             show(app.task);
         }
+    }
+
+    /// The brain took a connection check and never answered. The tray's own
+    /// brain is started again when it happens twice in a row; one it only
+    /// found is not the tray's to stop.
+    fn no_answer(app: &mut App) {
+        if app.brains.with(|_| ()).is_none() {
+            append_log(app.task, t::FOUND_NO_ANSWER);
+            return set_status(app, "The brain does not answer: see the log.");
+        }
+        app.no_answers += 1;
+        if app.no_answers < t::NO_ANSWERS {
+            append_log(app.task, t::NO_ANSWER_YET);
+            return set_status(app, "The brain did not answer. Try again in a moment.");
+        }
+        brain_lost(app, t::Lost::NoAnswer);
+        append_log(app.task, "Not started. Try again when the brain is ready.");
     }
 
     fn start_brain_now(wanted: &dyn Fn() -> bool) -> Result<(Option<StartedBrain>, Ready), String> {
@@ -648,10 +671,12 @@ mod app {
                         };
                         return post(hwnd, Event::Consent(consent), &send);
                     } else {
-                        format!(
-                            "The connection check failed: {text}{}",
-                            String::from_utf8_lossy(&errors)
-                        )
+                        let errors = String::from_utf8_lossy(&errors);
+                        if t::does_not_answer(&errors) {
+                            runs.give_up(number);
+                            return post(hwnd, Event::NoAnswer(number), &send);
+                        }
+                        format!("The connection check failed: {text}{errors}")
                     }
                 }
                 (Start::Failed(e), _) => format!("Cannot start freefall-windows.exe next to the tray: {e}"),
@@ -1192,7 +1217,7 @@ mod app {
             return append_log(app.task, "The brain is not ready yet.");
         };
         if !brain_is_up(app) {
-            brain_lost(app);
+            brain_lost(app, t::Lost::Stopped);
             return append_log(app.task, "Not started. Try again when the brain is ready.");
         }
         let task = text_of(item(app.task, ID_TEXT));
@@ -1280,7 +1305,7 @@ mod app {
     /// brain. Only one the tray started; one it found is looked at per task.
     fn check_brain(app: &mut App) {
         if app.url.is_some() && app.brains.with(|b| b.gone()) == Some(true) {
-            brain_lost(app);
+            brain_lost(app, t::Lost::Stopped);
         }
     }
 
@@ -1319,6 +1344,11 @@ mod app {
             }
             // Asked outside `with_app` (see WM_EVENT).
             Event::Consent(_) => {}
+            // A brain started since then is not the one that was asked.
+            Event::NoAnswer(number) if number != app.request || app.url.is_none() => {
+                append_log(app.task, STOPPED_FIRST);
+            }
+            Event::NoAnswer(_) => no_answer(app),
         }
     }
 
@@ -1326,7 +1356,10 @@ mod app {
     /// Stop, Quit and a Settings save still work while the question is open;
     /// each of them ends the request, and then a yes starts nothing.
     fn ask_consent(c: Consent) {
-        let Some((task, stopped)) = with_app(|a| (a.task, a.runs.stopped(c.number))) else {
+        let Some((task, stopped)) = with_app(|a| {
+            a.no_answers = 0;
+            (a.task, a.runs.stopped(c.number))
+        }) else {
             return;
         };
         let yes = !stopped && ask(task, &c.question, START_QUESTION);
@@ -1340,7 +1373,7 @@ mod app {
             // It may have stopped while the question was open.
             if !brain_is_up(app) {
                 app.runs.give_up(c.number);
-                brain_lost(app);
+                brain_lost(app, t::Lost::Stopped);
                 return append_log(app.task, "Not started: nothing was shared.");
             }
             set_status(
@@ -1585,6 +1618,7 @@ mod app {
                     status: "Starting the brain...".into(),
                     runs: Runs::new(),
                     request: 0,
+                    no_answers: 0,
                     active: None,
                     reused: false,
                 })
@@ -1770,6 +1804,144 @@ mod app {
                 assert!(stop.join().unwrap(), "the question was found");
                 assert!(!yes);
                 unsafe { DestroyWindow(owner) }.unwrap();
+            }
+
+            /// The tray's own window procedure and windows, closed, as after a
+            /// start at sign-in or a click on the X. `act` gets the task window.
+            /// Returns the log and whether that window is open now.
+            fn with_a_closed_window(act: impl FnOnce(HWND)) -> (String, bool) {
+                let (tray, task, settings) = unsafe {
+                    let class = WNDCLASSW {
+                        lpfnWndProc: Some(wndproc),
+                        hInstance: GetModuleHandleW(None).unwrap().into(),
+                        lpszClassName: w!("FreefallTrayTest"),
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassW(&class); // there already from the test before
+                    let window = || top_window(w!("FreefallTrayTest"), w!("Freefall test"), 780, 440).unwrap();
+                    let (tray, task, settings) = (window(), window(), window());
+                    build_task(task);
+                    (tray, task, settings)
+                };
+                let (send, events) = channel();
+                APP.with(|a| {
+                    *a.borrow_mut() = Some(App {
+                        tray,
+                        task,
+                        settings,
+                        events,
+                        send,
+                        brains: Brains::new(),
+                        again: None,
+                        url: None,
+                        token: None,
+                        status: "Starting the brain...".into(),
+                        runs: Runs::new(),
+                        request: 0,
+                        no_answers: 0,
+                        active: None,
+                        reused: false,
+                    })
+                });
+                let open = || unsafe { IsWindowVisible(task) }.as_bool();
+                assert!(!open());
+                act(task);
+                let result = (log_text(task), open());
+                APP.with(|a| drop(a.borrow_mut().take()));
+                for window in [task, settings, tray] {
+                    unsafe { DestroyWindow(window) }.unwrap();
+                }
+                result
+            }
+
+            /// Give the tray a brain of its own that takes connections (nobody
+            /// accepts them) and never answers. It lives as long as the listener.
+            fn a_brain_that_hangs(app: &mut App) -> std::net::TcpListener {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (kept, ready) = channel();
+                app.brains.restart(
+                    move |_| {
+                        let mut cmd = Command::new("cmd.exe");
+                        // Reads a line that never comes.
+                        cmd.args(["/d", "/c", "set /p x="]).creation_flags(CREATE_NO_WINDOW);
+                        let brain = StartedBrain::start(cmd, addr, std::time::Duration::from_secs(10))?;
+                        Ok((Some(brain), ()))
+                    },
+                    move |_, result| kept.send(result).unwrap(),
+                );
+                ready.recv().unwrap().unwrap();
+                app.url = Some(owner::url(addr));
+                app.request = 1;
+                listener
+            }
+
+            #[test]
+            fn a_brain_that_does_not_answer_twice_is_started_again() {
+                if !given_desktop() {
+                    return;
+                }
+                let (log, open) = with_a_closed_window(|_| {
+                    with_app(|a| {
+                        let _listener = a_brain_that_hangs(a);
+                        on_event(a, Event::NoAnswer(1));
+                        assert_eq!(a.brains.with(|b| b.gone()), Some(false), "once may be a busy brain");
+                        assert!(a.url.is_some() && a.again.is_none());
+                        on_event(a, Event::NoAnswer(1));
+                        // Before the start it asked for gets anywhere.
+                        a.brains.stop();
+                        assert_eq!(a.status, "The brain does not answer. Starting it again...");
+                        assert!(a.url.is_none() && a.again.is_some());
+                    });
+                });
+                assert!(log.contains(t::NO_ANSWER_YET), "{log}");
+                assert!(!open);
+            }
+
+            /// Not over and over: the window opens and says what to do.
+            #[test]
+            fn a_brain_that_hangs_again_soon_is_stopped_and_the_window_opens() {
+                if !given_desktop() {
+                    return;
+                }
+                let (_, open) = with_a_closed_window(|_| {
+                    with_app(|a| {
+                        let _listener = a_brain_that_hangs(a);
+                        a.again = Some(Instant::now());
+                        on_event(a, Event::NoAnswer(1));
+                        on_event(a, Event::NoAnswer(1));
+                        assert_eq!(a.status, t::Lost::NoAnswer.again_and_again());
+                        assert!(a.url.is_none() && a.brains.with(|_| ()).is_none());
+                    });
+                });
+                assert!(open);
+            }
+
+            /// One the tray only found is not its to stop, and an answer that
+            /// comes after a new start says nothing about the new brain.
+            #[test]
+            fn only_the_trays_own_brain_that_was_asked_is_given_up() {
+                if !given_desktop() {
+                    return;
+                }
+                let (log, _) = with_a_closed_window(|_| {
+                    with_app(|a| {
+                        a.request = 1;
+                        a.url = Some("ws://127.0.0.1:1/v1/session".into());
+                        for _ in 0..3 {
+                            on_event(a, Event::NoAnswer(1));
+                        }
+                        assert!(a.url.is_some() && a.again.is_none());
+                        let _listener = a_brain_that_hangs(a);
+                        a.request = 2;
+                        on_event(a, Event::NoAnswer(1));
+                        a.url = None;
+                        on_event(a, Event::NoAnswer(2));
+                        assert_eq!(a.no_answers, 0);
+                        assert_eq!(a.brains.with(|b| b.gone()), Some(false));
+                    });
+                });
+                assert!(log.contains(t::FOUND_NO_ANSWER), "{log}");
             }
 
             /// The box about a failed Save keeps Settings from another Save.
