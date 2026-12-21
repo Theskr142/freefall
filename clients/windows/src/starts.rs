@@ -252,14 +252,18 @@ mod tests {
     fn an_old_failure_does_not_reach_the_window() {
         let (brains, port, tell, told) = setup();
         let (go, wait) = channel::<()>();
+        let (begin, begun) = channel::<()>();
         let old = tell.clone();
         brains.restart(
             move |_| {
+                begin.send(()).unwrap();
                 wait.recv().unwrap();
                 Err::<(Option<Fake>, &'static str), _>("the port is taken".into())
             },
             move |number, result| old.send((number, result)).unwrap(),
         );
+        // One that has not begun gives up at once and would never fail.
+        begun.recv_timeout(Duration::from_secs(20)).expect("a first start");
         start(&brains, &port, &tell, "second", 0);
         go.send(()).unwrap();
         assert_eq!(next(&told), (2, Ok("second")));
