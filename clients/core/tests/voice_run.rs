@@ -1,0 +1,229 @@
+//! A spoken or Live run on the fakes, against a loopback brain: talking and
+//! the wait for Live do not use up `--seconds`, the run still ends on time,
+//! and audio that cannot work is refused before anything is sent.
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use freefall_client_core::media::{self, MediaKind};
+use freefall_client_core::protocol::{encode, ev};
+use freefall_client_core::runner::{RunHooks, parse_args, run_with_output};
+use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::{fakes, voice};
+use serde_json::json;
+use tungstenite::Message;
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// A silent 24 kHz mono 16-bit WAV of `millis` milliseconds.
+fn silent_wav(name: &str, millis: u32) -> PathBuf {
+    let data = vec![0u8; (24 * millis * 2) as usize];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(24_000u32.to_le_bytes());
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    let path = std::env::temp_dir().join(format!("freefall-{name}-{}.wav", std::process::id()));
+    std::fs::write(&path, wav).unwrap();
+    path
+}
+
+/// What the loopback brain saw, sent as it happens.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Connected,
+    AudioEnd,
+    Audio(Duration),
+    Frame,
+}
+
+/// A loopback brain. It finishes a spoken task 300 ms after the audio ends
+/// if `finishes`, and turns Live on 1.2 s after it is asked.
+fn brain(finishes: bool) -> (String, Receiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+    let (seen, log) = channel();
+    // Not joined: a run refused before it connects leaves it waiting.
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        seen.send(Seen::Connected).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        ws.read().unwrap();
+        let say = |ws: &mut tungstenite::WebSocket<_>, kind: &str, data: serde_json::Value| {
+            let _ = ws.send(Message::text(encode(kind, Some("s"), 1., 1, &data)));
+        };
+        say(
+            &mut ws,
+            ev::SESSION_CREATED,
+            json!({"session": "s", "brain": "fixture"}),
+        );
+        while let Ok(message) = ws.read() {
+            match message {
+                Message::Binary(b) => {
+                    let (kind, _, _, payload) = media::decode(&b).unwrap();
+                    let what = if kind == MediaKind::AudioIn {
+                        Seen::Audio(Duration::from_secs_f64(payload.len() as f64 / 2. / voice::RATE as f64))
+                    } else {
+                        Seen::Frame
+                    };
+                    let _ = seen.send(what);
+                }
+                Message::Text(t) if t.contains(ev::INPUT_AUDIO_END) => {
+                    let _ = seen.send(Seen::AudioEnd);
+                    if finishes {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let done = json!({"task_id": "t", "state": "done", "title": "fixture"});
+                        say(&mut ws, ev::TASK_UPDATED, done);
+                    }
+                }
+                Message::Text(t) if t.contains(ev::LIVE_START) => {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    say(&mut ws, ev::LIVE_STATE, json!({"on": true}));
+                }
+                Message::Text(t) if t.contains(ev::LIVE_STOP) => {
+                    say(&mut ws, ev::LIVE_STATE, json!({"on": false}));
+                }
+                _ => {}
+            }
+        }
+    });
+    (url, log)
+}
+
+struct Run {
+    result: Result<(), String>,
+    lines: Vec<String>,
+    /// How many times the screen was captured.
+    grabs: u32,
+    seen: Vec<Seen>,
+    took: Duration,
+}
+
+fn run(extra: &[&str], finishes: bool, hooks: RunHooks) -> Run {
+    let (url, log) = brain(finishes);
+    let mut args = vec!["--fake".to_string(), "--brain".into(), url];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let args = parse_args(&args).unwrap();
+    let (backends, handles) = fakes::backends(None);
+    let mut lines = Vec::new();
+    let start = Instant::now();
+    let result = run_with_output("fixture", &args, backends, hooks, |l| lines.push(l));
+    let took = start.elapsed();
+    let grabs = *handles.grabs.borrow();
+    Run {
+        result,
+        lines,
+        grabs,
+        seen: log.try_iter().collect(),
+        took,
+    }
+}
+
+fn spoken(name: &str, millis: u32, seconds: &str, finishes: bool, hooks: RunHooks) -> Run {
+    let wav = silent_wav(name, millis);
+    let run = run(
+        &["--voice-file", wav.to_str().unwrap(), "--seconds", seconds],
+        finishes,
+        hooks,
+    );
+    let _ = std::fs::remove_file(wav);
+    run
+}
+
+#[test]
+fn talking_longer_than_seconds_still_leaves_the_task_its_time() {
+    // 1.5 s of talking, then a task that needs 0.3 s of its 1 s.
+    let run = spoken("long-talk", 1500, "1", true, RunHooks::fake());
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+}
+
+#[test]
+fn a_spoken_task_with_time_to_spare_finishes() {
+    let run = spoken("short-talk", 1500, "10", true, RunHooks::fake());
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+}
+
+#[test]
+fn a_spoken_task_that_never_ends_still_stops_after_seconds() {
+    let run = spoken("no-answer", 1500, "1", false, RunHooks::fake());
+    assert_eq!(run.result, Err("timed out before the task ended".into()));
+    assert!(run.took >= Duration::from_millis(2400), "{:?}", run.took);
+    assert!(run.took < Duration::from_secs(8), "{:?}", run.took);
+    // The planner gets the screen as it is when the talking ends.
+    let end = run.seen.iter().position(|s| *s == Seen::AudioEnd).unwrap();
+    assert!(run.seen[end..].contains(&Seen::Frame), "{:?}", run.seen);
+}
+
+#[test]
+fn escape_twice_cancels_while_talking() {
+    let start = Instant::now();
+    let mut pressed = false;
+    let hooks = RunHooks {
+        user_events: Box::new(move || {
+            if pressed || start.elapsed() < Duration::from_millis(600) {
+                return Vec::new();
+            }
+            pressed = true;
+            let kind = UserEventKind::KeyDown { escape: true };
+            [1.0, 1.4].map(|t| UserEvent { kind, tag: 0, t }).into()
+        }),
+        ..RunHooks::fake()
+    };
+    let run = spoken("escape", 6000, "5", true, hooks);
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+    assert!(
+        run.lines.iter().any(|l| l.contains("nothing was transcribed")),
+        "{:?}",
+        run.lines
+    );
+    assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+    assert!(run.took < Duration::from_secs(5), "{:?}", run.took);
+}
+
+#[test]
+fn the_wait_for_live_does_not_use_up_its_time() {
+    // Live is on after 1.2 s, then streams for its 1 s of an 8 s file.
+    let wav = silent_wav("live", 8000);
+    let args = ["--live", "--voice-file", wav.to_str().unwrap(), "--seconds", "1"];
+    let run = run(&args, true, RunHooks::fake());
+    let _ = std::fs::remove_file(wav);
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+    let audio: Duration = run
+        .seen
+        .iter()
+        .map(|s| if let Seen::Audio(d) = s { *d } else { Duration::ZERO })
+        .sum();
+    assert!(audio >= Duration::from_millis(400), "{audio:?}");
+    assert!(audio < Duration::from_secs(3), "{audio:?}");
+    assert!(run.took < Duration::from_secs(7), "{:?}", run.took);
+}
+
+#[test]
+fn audio_that_cannot_work_is_refused_before_connecting() {
+    let missing = std::env::temp_dir().join("freefall-no-such-recording.wav");
+    let missing = missing.to_str().unwrap();
+    let no_mic = "this client has no microphone backend";
+    for (args, why) in [
+        (vec!["--voice-file", missing], "cannot read"),
+        (vec!["--live", "--voice-file", missing], "cannot read"),
+        (vec!["--voice"], no_mic),
+        (vec!["--live"], no_mic),
+    ] {
+        // RunHooks::fake() has no microphone.
+        let run = run(&args, true, RunHooks::fake());
+        let error = run.result.unwrap_err();
+        assert!(error.contains(why), "{args:?}: {error}");
+        assert_eq!(run.grabs, 0, "{args:?} captured the screen");
+        assert!(!run.seen.contains(&Seen::Connected), "{args:?} connected");
+    }
+}

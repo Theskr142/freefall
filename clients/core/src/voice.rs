@@ -140,12 +140,17 @@ pub fn paced(samples: Vec<i16>, mut now: impl FnMut() -> Duration + 'static) -> 
     })
 }
 
-/// A paced source for a WAV file, starting now.
-pub fn file_source(path: &str) -> Result<AudioSource, String> {
+/// The samples of a WAV file. Read before the run connects, so a file that
+/// cannot be used never costs a captured screen.
+pub fn read_file(path: &str) -> Result<Vec<i16>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let samples = wav_to_pcm24k(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    wav_to_pcm24k(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// A paced source for a file's samples, starting now.
+pub fn file_source(samples: Vec<i16>) -> AudioSource {
     let start = Instant::now();
-    Ok(paced(samples, move || start.elapsed()))
+    paced(samples, move || start.elapsed())
 }
 
 /// Lines from stdin, read on a thread of their own so a session never blocks
