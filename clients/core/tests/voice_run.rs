@@ -47,7 +47,7 @@ enum Seen {
 }
 
 /// A loopback brain. It finishes a spoken task 300 ms after the audio ends
-/// if `finishes`, and turns Live on 1.2 s after it is asked.
+/// if `finishes`. It turns Live on 1.2 s after it is asked, and says hello.
 fn brain(finishes: bool) -> (String, Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
@@ -91,6 +91,7 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
                 Message::Text(t) if t.contains(ev::LIVE_START) => {
                     std::thread::sleep(Duration::from_millis(1200));
                     say(&mut ws, ev::LIVE_STATE, json!({"on": true}));
+                    say(&mut ws, ev::SAY, json!({"text": "hello"}));
                 }
                 Message::Text(t) if t.contains(ev::LIVE_STOP) => {
                     say(&mut ws, ev::LIVE_STATE, json!({"on": false}));
@@ -261,6 +262,16 @@ fn a_microphone_that_fails_ends_live_and_says_why() {
     let run = run(&["--live", "--seconds", "20"], true, failing_mic(5));
     assert_eq!(run.result, Err("microphone: unplugged.".into()), "{:?}", run.lines);
     assert!(run.took < LIMIT, "{:?}", run.took);
+}
+
+#[test]
+fn a_live_message_is_shown_once() {
+    let wav = silent_wav("say", 8000);
+    let args = ["--live", "--voice-file", wav.to_str().unwrap(), "--seconds", "1"];
+    let run = run(&args, true, RunHooks::fake());
+    let _ = std::fs::remove_file(wav);
+    let said = run.lines.iter().filter(|l| *l == "say: hello").count();
+    assert_eq!(said, 1, "{:?}", run.lines);
 }
 
 #[test]

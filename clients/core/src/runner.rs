@@ -723,7 +723,12 @@ fn live<T: Transport>(
                 ended_by_brain = true;
                 break;
             }
-            Some(BrainEvent::Say(s)) => output(format!("say: {}", s.text)),
+            Some(BrainEvent::Say(_)) => {
+                // Shown now, so not again with the results at the end.
+                for text in c.said.drain(..) {
+                    output(format!("say: {text}"));
+                }
+            }
             Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
             _ => {}
         }
