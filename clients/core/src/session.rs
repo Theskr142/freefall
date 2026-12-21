@@ -134,6 +134,12 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct SavedTable {
+    id: String,
+    size: [u32; 2],
+    entries: Vec<privacy::TableEntry>,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -150,8 +156,7 @@ pub struct Client<T: Transport> {
     frame_bounds: VecDeque<(u32, [f64; 4])>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<SavedTable>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -203,7 +208,6 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
-            last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -474,11 +478,12 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let (entries, truncated) = privacy::table_entries(&tree, target, size);
+        if let Some(last) = self.tables.back()
+            && last.size == size
+            && last.entries == entries
         {
-            let table = table.clone();
+            let table = last.id.clone();
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -493,11 +498,15 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        let elements = entries.iter().map(|e| e.element.clone()).collect();
+        self.tables.push_back(SavedTable {
+            id: table.clone(),
+            size,
+            entries,
+        });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -913,12 +922,17 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let table = self.tables.iter().find(|t| t.id == r.table).ok_or("stale_target")?;
+        let planned = table
+            .entries
+            .iter()
+            .find(|e| e.element.n == Some(n))
+            .ok_or("stale_target")?;
+        let el = &planned.element;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, _) = privacy::table_entries(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -937,7 +951,12 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let live = now.into_iter().find(|e| same(&e.element)).ok_or("stale_target")?;
+        // A list can reuse the same button and bounds for a different item.
+        if planned.row_id.is_some() && planned.row_id != live.row_id {
+            return Err("stale_target".into());
+        }
+        let current = live.element;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -950,6 +969,10 @@ impl<T: Transport> Client<T> {
         }
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
+        }
+        // If the planner saw text, a missing read cannot confirm it is still safe to append.
+        if matches!(action, AxAction::Insert(_)) && el.value.is_some() && el.value != current.value {
+            return Err("stale_target".into());
         }
         // Background mode must not steal foreground focus (#747): a Focus
         // action (or Press on a text field, which focuses) is refused

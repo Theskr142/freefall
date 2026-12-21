@@ -271,7 +271,21 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// Keep at most 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>)>;
+    let (entries, truncated) = table_entries(roots, binding, frame);
+    (entries.into_iter().map(|e| e.element).collect(), truncated)
+}
+
+/// The nearest row with an ID identifies which item a repeated control belongs to.
+/// Keep it local even when the row itself falls outside the numbered table.
+#[derive(PartialEq)]
+pub(crate) struct TableEntry {
+    pub element: AxElement,
+    pub row_id: Option<String>,
+}
+
+pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<TableEntry>, bool) {
+    // Group, node, dialog text, layer, row ID.
+    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>, Option<&'a str>)>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
@@ -281,6 +295,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         frame: [u32; 2],
         dialog: Option<&str>,
         layer: Option<&'a str>,
+        row_id: Option<&'a str>,
         out: &mut Found<'a>,
     ) {
         if n.secure || n.owner != Some(binding) {
@@ -297,38 +312,46 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         };
         let layer = n.layer.as_deref().or(layer);
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), layer));
+            out.push((g, n, dialog.map(str::to_string), layer, row_id));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
+        let row_id = if n.role == "row" {
+            n.id.as_deref().filter(|id| !id.is_empty()).or(row_id)
+        } else {
+            row_id
+        };
         for c in &n.children {
-            walk(c, binding, frame, inner, layer, out);
+            walk(c, binding, frame, inner, layer, row_id, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, None, &mut found);
+        walk(r, binding, frame, None, None, None, &mut found);
     }
-    found.sort_by_key(|(g, n, _, layer)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _, layer, _)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, layer))| AxElement {
-            n: Some(i as u32 + 1),
-            role: n.role.clone(),
-            title: n.title.clone(),
-            label: n.label.clone(),
-            placeholder: n.placeholder.clone(),
-            id: n.id.clone(),
-            value: n.value.clone(),
-            enabled: (!n.enabled).then_some(false),
-            dialog,
-            layer: layer.map(str::to_string),
-            x: n.rect[0],
-            y: n.rect[1],
-            w: n.rect[2],
-            h: n.rect[3],
+        .map(|(i, (_, n, dialog, layer, row_id))| TableEntry {
+            row_id: row_id.map(str::to_owned),
+            element: AxElement {
+                n: Some(i as u32 + 1),
+                role: n.role.clone(),
+                title: n.title.clone(),
+                label: n.label.clone(),
+                placeholder: n.placeholder.clone(),
+                id: n.id.clone(),
+                value: n.value.clone(),
+                enabled: (!n.enabled).then_some(false),
+                dialog,
+                layer: layer.map(str::to_string),
+                x: n.rect[0],
+                y: n.rect[1],
+                w: n.rect[2],
+                h: n.rect[3],
+            },
         })
         .collect();
     (table, truncated)
