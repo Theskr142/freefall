@@ -1124,7 +1124,7 @@ class Brain:
         )
 
     def _out_of_time(self) -> bool:
-        return self._deadline is not None and self.clock.now() >= self._deadline
+        return self._deadline is not None and self.clock.now() - self.gate.user_wait.total >= self._deadline
 
     def _stopping(self) -> bool:
         """Also checked by the wire sink after its final label update. A
@@ -1189,7 +1189,8 @@ class Brain:
                 if front is None or front != self._answered_in:
                     self._refocus_target = front
                     self._target_pending = False
-            ok = await confirm(c, v)
+            with self.gate.user_wait.waiting():
+                ok = await confirm(c, v)
         finally:
             self._answering = False
             self._answered_t = time.monotonic()
@@ -2513,8 +2514,10 @@ class Brain:
             result = RunResult("max_turns")
             # The CLI has no enclosing session deadline. A single turn can stall
             # during streaming, dispatch or verification, before the next check.
-            deadline = asyncio.timeout(self.cfg.max_seconds)
-            self._deadline = self.clock.now() + self.cfg.max_seconds
+            deadline = self.gate.user_wait.limit(self.cfg.max_seconds)
+            # The synchronous checks use the same budget, excluding only
+            # answer waits since this run began on the shared session clock.
+            self._deadline = self.clock.now() - self.gate.user_wait.total + self.cfg.max_seconds
             try:
                 async with deadline:
                     result = await self._run(task, result)

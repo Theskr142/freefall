@@ -59,8 +59,9 @@ import math
 import re
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Iterable, Sequence
+from typing import Awaitable, Callable, Iterable, Iterator, Sequence
 
 from ..commands import (
     Command,
@@ -1651,6 +1652,86 @@ class TypedLine:
     overflow: bool = False
 
 
+class UserWait:
+    """Time spent waiting for the user's answer to a confirmation prompt.
+
+    A run's time limit (max_seconds) is for the run's own work: the model,
+    the screen and the actions, not the time the user takes to read and
+    answer. Only the wait for the answer counts here, from the moment the
+    question is out (the app's request sent, the terminal prompt shown) to
+    the answer or the prompt's own countdown; the writes around it are the
+    run's. The elapsed-time check subtracts `total`, and a limit entered
+    through `limit` does not run while an answer is awaited, so it never
+    cancels a prompt. Shared by reference, like TypedLine: a session's
+    gates all hold its one."""
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self._open = 0
+        self._since = 0.0
+        # Each entered limit, with the time it had left when a prompt opened.
+        self._limits: dict[asyncio.Timeout, float | None] = {}
+
+    @contextmanager
+    def waiting(self, active: bool = True) -> Iterator[None]:
+        """Around the wait for an answer; `active=False` measures nothing.
+        Waits can nest: the outermost one counts."""
+        if not active:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+        if not self._open:
+            self._since = loop.time()
+            for limit in self._limits:
+                self._hold(limit, self._since)
+        self._open += 1
+        try:
+            yield
+        finally:
+            self._open -= 1
+            if not self._open:
+                now = loop.time()
+                self.total += now - self._since
+                for limit, left in self._limits.items():
+                    if left is not None:
+                        self._limits[limit] = None
+                        limit.reschedule(now + left)
+
+    def _hold(self, limit: asyncio.Timeout, now: float) -> None:
+        when = limit.when()
+        if when is not None and not limit.expired():
+            self._limits[limit] = max(0.0, when - now)
+            limit.reschedule(None)
+
+    def limit(self, seconds: float) -> WaitLimit:
+        """`asyncio.timeout(seconds)` that does not run while a prompt is open."""
+        return WaitLimit(self, seconds)
+
+
+class WaitLimit:
+    """An asyncio.timeout held by its UserWait while a prompt is open."""
+
+    def __init__(self, wait: UserWait, seconds: float) -> None:
+        self.wait, self.seconds = wait, seconds
+        self.timeout: asyncio.Timeout | None = None
+
+    async def __aenter__(self) -> WaitLimit:
+        self.timeout = asyncio.timeout(self.seconds)
+        await self.timeout.__aenter__()
+        self.wait._limits[self.timeout] = None
+        if self.wait._open:
+            self.wait._hold(self.timeout, asyncio.get_running_loop().time())
+        return self
+
+    async def __aexit__(self, *exc) -> bool | None:
+        assert self.timeout is not None
+        self.wait._limits.pop(self.timeout, None)
+        return await self.timeout.__aexit__(*exc)
+
+    def expired(self) -> bool:
+        return self.timeout is not None and self.timeout.expired()
+
+
 def line_after(text: str) -> str | None:
     """The text after its last line break that ends a line, or None when no
     line ends in it. A backslash before the break continues the line."""
@@ -1888,6 +1969,7 @@ class SafetyGate:
         self.mode = mode
         self.levels = levels
         self.confirm = confirm
+        self.user_wait = UserWait()  # the server gives every gate its session's
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()

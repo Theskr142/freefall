@@ -35,6 +35,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
+from ..safety.gate import UserWait
 from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
@@ -308,6 +309,8 @@ class Session:
         # and run by a Return in the next is still checked (gate.TypedLine).
         # Unlike held, Paused and Listening keep it: the terminal keeps the line.
         self.typed_line = TypedLine()
+        # The user's answers to confirmations, not counted in a task's max_seconds.
+        self.user_wait = UserWait()
         self.status = "Listening"
         # MCP decide calls in flight that show a Thinking a question put up (call).
         self.thinking_questions = set()
@@ -434,8 +437,11 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            async with asyncio.timeout(timeout):
-                return await future
+            # The person answers a confirmation: the wait for it, not the
+            # writes around it, is outside the task's time limit (UserWait).
+            with self.user_wait.waiting(kind == "confirm.request"):
+                async with asyncio.timeout(timeout):
+                    return await future
         except TimeoutError:
             return None
         finally:
@@ -1292,7 +1298,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with self.user_wait.limit(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1424,7 +1430,7 @@ class Session:
         b = None
         status = "stopped"
         try:
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with self.user_wait.limit(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.

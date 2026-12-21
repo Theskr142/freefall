@@ -142,6 +142,7 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.user_wait = session.user_wait
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
