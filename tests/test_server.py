@@ -644,3 +644,31 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("spec", ["gemini", "Gemini:  "])
+@pytest.mark.parametrize("spoken", [False, True])
+def test_missing_model_refuses_the_request_without_losing_the_session(monkeypatch, spec, spoken):
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.provider = spec
+            if spoken:
+                # A transcript containing only a noise tag never asks the planner.
+                await send(ws, "input.text.append", text="[BLANK_AUDIO]", spoken=True)
+                silence = await until(ws, "error")
+                assert silence["code"] == "audio" and silence["message"] == "No speech heard"
+                assert s.job is None
+            await send(ws, "input.text.append", text="Describe what is on my screen", spoken=spoken)
+            error = await until(ws, "error")
+            assert error["code"] == "missing_model"
+            assert "speech_fallback" not in error
+            assert error["message"] == "Set the provider to gemini:<model> and restart the brain."
+            assert s.job is None
+
+            s.cfg.provider = "fake"
+            await send(ws, "input.text.append", text="continue", spoken=spoken)
+            await until(ws, "computer.commands")
+
+    asyncio.run(run())

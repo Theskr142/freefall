@@ -54,6 +54,16 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     raise ValueError(f"{module.__name__} has no create() or *{suffix} class")
 
 
+class MissingModel(ConfigError):
+    """A known provider needs a model before a task can start."""
+
+    def __init__(self, spec: str, vendor: str):
+        self.vendor = vendor
+        # Only the registered vendor is safe to send back to clients.
+        self.hint = f"Set the provider to {vendor}:<model> and restart the brain."
+        super().__init__(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
+
+
 def get_provider(spec: str, config: Config | None = None) -> Provider:
     config = config or Config()
     vendor, model = split_spec(spec)
@@ -61,7 +71,7 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     if mod_name is None:
         raise ConfigError(f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}")
     if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
-        raise ConfigError(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
+        raise MissingModel(spec, vendor)
     try:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:

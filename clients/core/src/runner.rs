@@ -159,7 +159,15 @@ const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
 /// Push-to-talk failures end the run too: nothing was transcribed, so no task will come.
-const REFUSED_REQUEST: [&str; 5] = ["missing_key", "dry_run_only", "audio", "audio_empty", "audio_busy"];
+/// A missing model name also prevents the task from starting.
+const REFUSED_REQUEST: [&str; 6] = [
+    "missing_key",
+    "missing_model",
+    "dry_run_only",
+    "audio",
+    "audio_empty",
+    "audio_busy",
+];
 /// The prefix of a confirmation question on stdout (the tray looks for it).
 pub const CONFIRM_PREFIX: &str = "confirm-request:";
 /// What a run without `--text` prints: it captured nothing.
@@ -1084,6 +1092,11 @@ mod tests {
         use serde_json::json;
 
         let cases = [
+            (
+                "freefall-windows/0.2",
+                "missing_model",
+                "Set the provider to gemini:<model> and restart the brain.",
+            ),
             (
                 "freefall-windows/0.2",
                 "missing_key",
