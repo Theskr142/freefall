@@ -1,12 +1,14 @@
 import asyncio
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from freefall import platforms
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
-from freefall.brain import Brain, BrainConfig, timing_table
+from freefall.brain import Brain, BrainConfig, loop, timing_table
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
@@ -15,6 +17,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
+from brain_host import as_brain_host
 
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
 
@@ -39,6 +42,35 @@ def make(script, decider=None, delay=0.0, **cfg):
         printer=lambda msg: None,
     )
     return brain, provider, backend, decider
+
+
+@pytest.mark.parametrize(
+    "host, client, hint",
+    [
+        ("win32", None, "Windows is unlocked"),
+        ("darwin", "windows", "Windows is unlocked"),
+        ("darwin", None, "Screen Recording permission?"),
+        ("win32", "macos", "Screen Recording permission?"),
+        ("win32", "linux", "check that the selected display is active"),
+        ("linux", None, "check that the selected display is active"),
+    ],
+)
+def test_first_frame_timeout_uses_the_clients_platform(monkeypatch, host, client, hint):
+    if client is not None:
+        as_brain_host(monkeypatch, client)  # its gate reads key names like its own brain (tests/conftest.py)
+    for module in (platforms, loop):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform=host))
+    brain, provider, backend, decider = make('done "unexpected"', platform=client)
+    brain.ring = SimpleNamespace(wait_first=AsyncMock(return_value=None))
+
+    result = asyncio.run(brain.run("test"))
+
+    brain.ring.wait_first.assert_awaited_once_with(timeout=5.0)
+    assert (result.status, result.turns, result.commands) == ("error", 0, 0)
+    assert not provider.calls and not decider.calls and not backend.posted
+    assert result.error.startswith("no frames captured") and hint in result.error
+    assert ("Screen Recording" in result.error) == ("Screen Recording" in hint)
+    assert ("Windows" in result.error) == ("Windows" in hint)
 
 
 def test_lines_after_a_rejected_line_never_run():
