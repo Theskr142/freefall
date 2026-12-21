@@ -955,6 +955,10 @@ async def _run_planner(brain, task_text: str, stop: asyncio.Event):
             planner.cancel()
             stopped.cancel()
             await asyncio.gather(planner, stopped, return_exceptions=True)
+        # A stream can treat cancellation as EOF. In that case the planner
+        # already logged the result with its actual turn and command counts.
+        if not planner.cancelled() and planner.exception() is None:
+            return planner.result()
 
     # A cancelled run never reaches the planner's usual final log entry.
     timings = brain.timings
@@ -1057,7 +1061,14 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
-    call_soon = asyncio.get_running_loop().call_soon_threadsafe
+    loop = asyncio.get_running_loop()
+    call_soon = loop.call_soon_threadsafe
+    stop = asyncio.Event()
+
+    def wake_planner() -> None:
+        call_soon(stop.set)
+
+    killswitch.on_stop = wake_planner
 
     def capture_lost() -> None:
         # Block new input immediately. Release held input on the planner
@@ -1137,19 +1148,11 @@ async def _run_async(args, cfg: Config) -> int:
 
     brain = new_brain()
     monitor = None
-    # Esc, a failed monitor and the planner itself can all trip the switch.
-    loop = asyncio.get_running_loop()
-    stop = asyncio.Event()
-
-    def wake_planner() -> None:
-        loop.call_soon_threadsafe(stop.set)
-
-    killswitch.on_stop = wake_planner
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         def announce_stop() -> None:
-            loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping")
+            call_soon(out, "KILL SWITCH: Esc x2, stopping")
 
         on_user_input = watch_user_input(brain, executor, loop)
         monitor = UserInputMonitor(

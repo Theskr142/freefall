@@ -20,7 +20,9 @@ from freefall.types import DisplayGeometry, Frame
 STARTUP_S = 10  # CLI startup before the planner stalls; generous for hosted runners
 
 
-@pytest.mark.parametrize("stage", ["first token", "holding shift", "dragging", "monitor lost", "single Esc"])
+@pytest.mark.parametrize(
+    "stage", ["first token", "holding shift", "dragging", "monitor lost", "single Esc", "capture loss at EOF"]
+)
 def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
     async def run():
         stalled = asyncio.Event()
@@ -28,6 +30,7 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
         closed = asyncio.Event()
         at_close = []
         monitors = []
+        captures = []
         provider = FakeProvider()
         recorder = DryRunBackend()
         display = DisplayGeometry(1, 0, 0, 640, 480)
@@ -35,6 +38,10 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
         def start(monitor):
             monitors.append(monitor)
             return monitor
+
+        def start_capture(capturer):
+            captures.append(capturer)
+            capturer.ring.push(Frame(b"test", 640, 480, 0, display=display))
 
         async def stream(*args, **kwargs):
             try:
@@ -47,6 +54,13 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
                     while len(recorder.posted) < 3:
                         await asyncio.sleep(0)
                 stalled.set()
+                if stage == "capture loss at EOF":
+                    # Some providers finish normally when their stream is cancelled.
+                    try:
+                        await resume.wait()
+                    except asyncio.CancelledError:
+                        pass
+                    return
                 await resume.wait()
                 yield 'say "Which row?"\n'
             finally:
@@ -60,7 +74,7 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
         monkeypatch.setattr(displays, "pick_display", lambda *_: display)
         monkeypatch.setattr(displays, "cursor_position", lambda: (10, 10))
         monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="test"))
-        monkeypatch.setattr(Capturer, "start", lambda c: c.ring.push(Frame(b"test", 640, 480, 0, display=display)))
+        monkeypatch.setattr(Capturer, "start", start_capture)
         monkeypatch.setattr(backend, "make_input_backend", lambda _: recorder)
         args = cli.build_parser().parse_args(["run", "--text", "extend selection"])
         cfg = Config(provider="fake:demo", decider="local", data_dir=str(tmp_path), runs_dir=str(tmp_path))
@@ -79,7 +93,10 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
                 assert await asyncio.wait_for(job, 1) == 0
                 assert "result: asked" in capsys.readouterr().out
             else:
-                if stage == "monitor lost":
+                if stage == "capture loss at EOF":
+                    captures[0].on_capture_lost()
+                    asyncio.get_running_loop().call_later(0.1, resume.set)
+                elif stage == "monitor lost":
                     # The monitor thread can stop the run without an Esc callback.
                     await asyncio.to_thread(monitor.killswitch.trigger, "input monitor stopped")
                 else:
@@ -89,6 +106,9 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
                 assert "result: stopped" in output and monitor.killswitch.reason in output
                 events = read_run(next(tmp_path.glob("*.jsonl")))
                 assert [e["status"] for e in events if e["type"] == "run_done"] == ["stopped"]
+                if stage == "capture loss at EOF":
+                    assert "result: stopped after 1 turn(s), 0 command(s)" in output
+                    assert next(e["turns"] for e in events if e["type"] == "run_done") == 1
             assert closed.is_set() and not monitors
             if stage == "dragging":
                 assert at_close == ["mouse_move", "mouse_down", "mouse_drag", "mouse_drag", "mouse_up"]
