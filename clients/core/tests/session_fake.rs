@@ -11,6 +11,7 @@ use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use freefall_client_core::voice::Sound;
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
 
@@ -937,9 +938,11 @@ fn escape_twice_silences_the_live_voice_at_once() {
     let gone = std::rc::Rc::new(std::cell::Cell::new(false));
     let played = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let (flag, count) = (Dropped(gone.clone()), played.clone());
-    c.set_speaker(Box::new(move |pcm: &[u8]| {
+    c.set_speaker(Box::new(move |sound: Sound<'_>| {
         let _keep = &flag;
-        count.set(count.get() + pcm.len());
+        if let Sound::Play(pcm) = sound {
+            count.set(count.get() + pcm.len());
+        }
     }));
     let voice = |c: &mut Client<MemTransport>, brain: &mut Brain| {
         brain
@@ -956,6 +959,65 @@ fn escape_twice_silences_the_live_voice_at_once() {
     assert!(gone.get(), "Esc twice lets go of the speaker and what it had queued");
     voice(&mut c, &mut brain);
     assert_eq!(played.get(), 4, "nothing is played after the stop");
+}
+
+/// What a speaker was asked, in order.
+type Asked = std::rc::Rc<std::cell::RefCell<Vec<i32>>>;
+
+/// A session whose speaker writes down what it is asked: the first byte of
+/// each voice frame, or -1 for a hush. -2: the speaker was let go.
+fn heard() -> (Client<MemTransport>, Brain, Asked) {
+    struct Speaker(Asked);
+    impl Drop for Speaker {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(-2);
+        }
+    }
+    let (mut c, brain, _h) = session(Mode::DryRun, false);
+    let asked = Asked::default();
+    let speaker = Speaker(asked.clone());
+    c.set_speaker(Box::new(move |sound: Sound<'_>| {
+        speaker.0.borrow_mut().push(match sound {
+            Sound::Play(pcm) => pcm[0].into(),
+            Sound::Hush => -1,
+        });
+    }));
+    (c, brain, asked)
+}
+
+fn voice(c: &mut Client<MemTransport>, brain: &mut Brain, first: u8) {
+    let frame = media::encode(media::MediaKind::VoiceOut, 0.0, 1, &[first, 0]);
+    brain.0.send_binary(frame).unwrap();
+    c.pump(T).unwrap();
+}
+
+#[test]
+fn talking_over_the_live_voice_drops_the_rest_of_that_reply_only() {
+    let (mut c, mut brain, asked) = heard();
+    voice(&mut c, &mut brain, 1);
+    // The user makes a sound while nothing was interrupted: it plays on.
+    brain.say("live.activity", json!({"who": "user", "active": true}));
+    c.pump(T).unwrap();
+    voice(&mut c, &mut brain, 2);
+    assert_eq!(*asked.borrow(), [1, 2]);
+    brain.say(
+        "live.activity",
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    c.pump(T).unwrap();
+    voice(&mut c, &mut brain, 3);
+    assert_eq!(*asked.borrow(), [1, 2, -1, 3], "the next reply is heard");
+}
+
+#[test]
+fn stopping_live_silences_it_before_the_brain_answers() {
+    let (mut c, mut brain, asked) = heard();
+    voice(&mut c, &mut brain, 1);
+    c.live_stop().unwrap();
+    assert_eq!(*asked.borrow(), [1, -2]);
+    brain.expect("live.stop");
+    voice(&mut c, &mut brain, 2);
+    assert_eq!(*asked.borrow(), [1, -2], "a late frame is not played");
 }
 
 #[test]

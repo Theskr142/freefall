@@ -23,7 +23,7 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
   (`--live-provider`, e.g. `gemini-live:gemini-live-1`; it needs its key),
   which talks back (`you:` and `live:` lines, its voice on the speaker with
   `--speak`) and acts through the same commands as a task, until Enter, Esc
-  twice or `--seconds`.
+  twice or `--seconds`. Talk over it, or say "stop", and it goes quiet.
 - **Drive** (real clicks and keys with `SendInput`) is refused in this
   community build, with or without `--drive-consent`, and `open` lines never
   launch anything.

@@ -27,8 +27,17 @@ pub struct Chunk {
 
 /// A microphone or a file: each call returns what is new, never blocks.
 pub type AudioSource = Box<dyn FnMut() -> Result<Chunk, String>>;
-/// Plays the Live model's voice: PCM16 24 kHz mono little-endian bytes.
-pub type AudioSink = Box<dyn FnMut(&[u8])>;
+/// What the speaker is asked to do with the Live model's voice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sound<'a> {
+    /// Play these PCM16 24 kHz mono little-endian bytes after what is queued.
+    Play(&'a [u8]),
+    /// Drop what is still queued: the user talked over it.
+    Hush,
+}
+
+/// Plays the Live model's voice. Dropping it stops the sound.
+pub type AudioSink = Box<dyn FnMut(Sound<'_>)>;
 /// Opens the microphone (after consent, never before).
 pub type OpenMic = Box<dyn FnOnce() -> Result<AudioSource, String>>;
 

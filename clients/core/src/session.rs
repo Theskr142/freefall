@@ -20,6 +20,7 @@ use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
+use crate::voice::Sound;
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -279,7 +280,10 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Live ends here. The model often sends its voice faster than it plays,
+    /// so what is queued goes too: Stop Live is silent at once.
     pub fn live_stop(&mut self) -> Result<(), String> {
+        self.speaker = None;
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
@@ -626,7 +630,7 @@ impl<T: Transport> Client<T> {
                     && let Some(play) = self.speaker.as_mut()
                     && !self.stopped
                 {
-                    play(pcm);
+                    play(Sound::Play(pcm));
                 }
                 return Ok(None);
             }
@@ -701,6 +705,15 @@ impl<T: Transport> Client<T> {
                         frame,
                     },
                 )?;
+            }
+            BrainEvent::LiveActivity(a) => {
+                // The user talked over the agent, or said stop: as on macOS,
+                // the rest of that reply is not played.
+                if a.interrupted == Some(true)
+                    && let Some(play) = self.speaker.as_mut()
+                {
+                    play(Sound::Hush);
+                }
             }
             BrainEvent::TaskUpdated(_)
             | BrainEvent::LiveState(_)
