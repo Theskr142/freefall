@@ -104,18 +104,17 @@ def validate_wheel_lines(dx: int, dy: int) -> None:
 
 
 def normalize_absolute(x: float, y: float, left: int, top: int, width: int, height: int) -> tuple[int, int]:
-    """Virtual-screen pixel -> SendInput ABSOLUTE 0..65535 coordinates."""
+    """Virtual-screen point -> SendInput ABSOLUTE 0..65535 coordinates.
+
+    Windows reads an absolute value n as pixel origin + n * span // 65536, so
+    aim at the centre of the pixel that holds the point (the Rust client's
+    rule). Points beyond the virtual desktop clamp to its edge pixel.
+    """
 
     def axis(value: float, origin: int, span: int) -> int:
         if not 1 <= span <= 65536:
             raise ValueError("desktop size outside the Windows absolute pointer range")
-        pixel = math.floor(value) - origin
-        if pixel <= 0 or span == 1:
-            return 0
-        if pixel >= span - 1:
-            return 65535
-        # SendInput maps a code to floor(code * span / 65536). Aim at the
-        # pixel center, rounding ties down as in clients/windows/src/keys.rs.
+        pixel = max(0, min(span - 1, math.floor(value) - origin))
         return math.ceil((pixel + 0.5) * 65536 / span - 0.5)
 
     return axis(x, left, width), axis(y, top, height)
