@@ -311,6 +311,13 @@ pub fn icon_retry(tries: u32) -> bool {
     tries < ICON_RETRIES
 }
 
+/// Whether a window message is Enter repeating because it is held down:
+/// WM_KEYDOWN (0x0100) for VK_RETURN (0x0D) with bit 30 of lParam, the key was
+/// already down. One press of Enter is one Run or Save.
+pub fn held_enter(message: u32, key: usize, flags: isize) -> bool {
+    message == 0x0100 && key == 0x0D && flags & (1 << 30) != 0
+}
+
 /// How Windows ends the session (sign-out, restart or shutdown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEnd {
@@ -448,6 +455,20 @@ pub fn forget_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_held_enter_is_left_out() {
+        const KEYDOWN: u32 = 0x0100;
+        // Scan code 0x1C, repeat count 1, as Windows sends them.
+        let (first, held) = (0x001C_0001, 0x401C_0001);
+        assert!(held_enter(KEYDOWN, 0x0D, held));
+        assert!(!held_enter(KEYDOWN, 0x0D, first));
+        assert!(!held_enter(KEYDOWN, 0x41, held), "another held key");
+        assert!(
+            !held_enter(0x0101, 0x0D, 0xC01C_0001u32 as i32 as isize),
+            "Enter let go"
+        );
+    }
 
     #[test]
     fn each_vendor_names_its_key() {

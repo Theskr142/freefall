@@ -72,6 +72,8 @@ mod app {
     const EM_SETLIMITTEXT: u32 = 0x00C5;
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_EVENT: u32 = WM_APP + 2;
+    /// "Start the task?": Enter alone answers No.
+    const START_QUESTION: MESSAGEBOX_STYLE = MESSAGEBOX_STYLE(MB_YESNO.0 | MB_ICONQUESTION.0 | MB_DEFBUTTON2.0);
     /// The timer that retries adding the notification area icon.
     const TIMER_ICON: usize = 1;
     /// The timer that looks whether the tray's brain still runs.
@@ -1327,11 +1329,10 @@ mod app {
         let Some((task, stopped)) = with_app(|a| (a.task, a.runs.stopped(c.number))) else {
             return;
         };
-        let yes = !stopped && ask(task, &c.question, MB_YESNO | MB_ICONQUESTION);
+        let yes = !stopped && ask(task, &c.question, START_QUESTION);
         with_app(|app| {
-            // Asked again after the answer: a Stop, Quit or save may have come
-            // meanwhile, and on Quit Windows closes the box as if its default
-            // button, Yes, had been pressed.
+            // Looked at again after the answer: a Stop, Quit or save may have
+            // come meanwhile, and then no answer starts anything.
             if !yes || app.runs.stopped(c.number) {
                 app.runs.give_up(c.number);
                 return append_log(app.task, "Not started: nothing was shared.");
@@ -1612,6 +1613,9 @@ mod app {
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if t::held_enter(msg.message, msg.wParam.0, msg.lParam.0) {
+                    continue;
+                }
                 // Tab between controls and Enter on Run in the task window.
                 if IsDialogMessageW(task, &msg).as_bool() || IsDialogMessageW(settings, &msg).as_bool() {
                     continue;
@@ -1752,14 +1756,17 @@ mod app {
                         return false;
                     };
                     pause();
+                    // DM_GETDEFID: the button Enter presses, in the low word.
+                    let enter = unsafe { SendMessageW(first, WM_USER, None, None) }.0 & 0xFFFF;
                     show(task);
                     pause();
                     let found = open_question(task) == Some(first);
                     // Yes ends the test when the question was lost.
                     answer(first, if found { IDNO } else { IDYES });
+                    assert_eq!(enter, IDNO.0 as isize, "Enter alone answers No");
                     found
                 });
-                let yes = ask(owner, "Synthetic question: start?", MB_YESNO | MB_ICONQUESTION);
+                let yes = ask(owner, "Synthetic question: start?", START_QUESTION);
                 assert!(stop.join().unwrap(), "the question was found");
                 assert!(!yes);
                 unsafe { DestroyWindow(owner) }.unwrap();
