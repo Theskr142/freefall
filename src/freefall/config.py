@@ -70,6 +70,10 @@ FREEFALL_ENVS = {
 # A config file is a page of settings, not a data file: cap what is read so a
 # path that is a device or a runaway file cannot be pulled into memory.
 MAX_CONFIG_BYTES = 1024 * 1024
+# Every %NAME% in a path, overlapping (in "5%%TEMP%" the second % starts one),
+# for the cmd-style references Windows writes (%LOCALAPPDATA%,
+# %ProgramFiles(x86)%). Nothing in a Path or in Python expands them.
+WINDOWS_VARIABLE = re.compile(r"(?=(%([^%=\s]+)%))")
 CWD_CONFIG = Path("freefall.toml")
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
@@ -666,6 +670,24 @@ def _read_config(
     # NaN and infinity can reduce the capture loop's wait to zero.
     if not math.isfinite(cfg.fps):
         raise ConfigError("fps must be finite (check --fps, FREEFALL_FPS or the config file)")
+    # Windows names folders as %LOCALAPPDATA%\Freefall, but Freefall only
+    # expands ~. The reference would stay text: a folder relative to whatever
+    # folder each process starts in (the install folder for the Start menu's
+    # brain, a terminal's for doctor), so they would keep different data.
+    # Only a folder the user named, and only a variable that is set: the
+    # built-in default follows the profile folder, and a folder that is
+    # really called "Reports %Q1%" is the same for every process.
+    if sys.platform == "win32":
+        variables = {key.upper() for key in os.environ}
+        for name, where in (("data_dir", "FREEFALL_DATA_DIR"), ("runs_dir", "--runs-dir, FREEFALL_RUNS_DIR")):
+            if name not in named:
+                continue
+            for ref in WINDOWS_VARIABLE.finditer(getattr(cfg, name)):
+                if ref.group(2).upper() in variables:
+                    raise ConfigError(
+                        f"{name} has {ref.group(1)}, which Freefall does not expand: use ~ or a full path"
+                        f" (check {where} or the config file)"
+                    )
     # A zero-length deque silently drops every frame. A turn needs at least one.
     if not 1 <= cfg.ring_size <= sys.maxsize:
         raise ConfigError(
