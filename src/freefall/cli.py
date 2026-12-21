@@ -1005,6 +1005,15 @@ def _close_request(tasks, request_id: int) -> None:
         tasks.done(request_id)
 
 
+def watch_foreground(executor, platform: str | None = None) -> None:
+    """On Windows, a live type line stops when another window takes the
+    foreground between its chunks (Executor.foreground)."""
+    if (platform or sys.platform) == "win32":
+        from .act.win_focus import foreground_hwnd
+
+        executor.foreground = foreground_hwnd
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -1057,6 +1066,7 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    watch_foreground(executor)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
