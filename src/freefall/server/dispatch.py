@@ -560,7 +560,15 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if (
+                error == "bad_command: element takes no text"
+                and cmd.verb == "el_type"
+                and s.platform == "windows"
+                and s.mode == "background"
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                await self._replan_refused_insert(frame)
+            elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -580,6 +588,38 @@ class SessionBrain(Brain):
                     x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
+
+    async def _replan_refused_insert(self, frame):
+        """Windows plan_act refused this insert before SetValue. Never replay a failed write."""
+        s = self.executor.s
+        self._recoveries += 1
+        self.feedback.append(
+            "The element took no text. Check the new screen and list for an editable field. "
+            "Do not repeat the same element command."
+        )
+        deadline = s.clock.now() + 5
+        fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
+        if fresh is None:
+            self.killswitch.trigger("no fresh frame")
+            return
+        # wait_for can return an older same-size table on timeout.
+        table = await s.elements.wait_for(
+            fresh.seq, fresh.width, fresh.height, timeout=max(0, deadline - s.clock.now())
+        )
+        # A resize can supersede the frame while we wait for its table.
+        # Accept a complete newer pair without starting a second wait.
+        latest = s.ring.newest()
+        if (
+            latest is not None
+            and latest.seq > fresh.seq
+            and (latest.width, latest.height) != (fresh.width, fresh.height)
+        ):
+            table = s.elements.for_frame(latest.width, latest.height)
+            if table is not None and table.frame_seq == latest.seq:
+                return
+        elif table is not None and table.frame_seq >= fresh.seq:
+            return
+        self.killswitch.trigger("no fresh element list")
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused

@@ -123,6 +123,14 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
+In Background mode, if Windows reports that an element takes no text
+before an insert starts, Freefall waits up to five seconds for a newer
+frame and an updated or reconfirmed element list. If either is missing,
+the task stops. Otherwise the planner can choose a different field on
+its next turn. The client never automatically resends
+the text. An error during the write still stops the task because some
+text may already have reached the app.
+
 This community build refuses Drive, with or without `--drive-consent`. The
 drive fixes above are tested with fakes on any OS and by
 `tests/e2e_windows.rs` (`drive_session_clicks_and_types_with_send_input`:
