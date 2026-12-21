@@ -3,7 +3,7 @@
   Build the Freefall MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows.
+  1. cargo build --locked --release of freefall-windows and freefall-tray.
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -57,15 +57,32 @@ Write-Host "1/4 client (release)"
 # below catches that.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
 $PreviousRustFlags = $env:RUSTFLAGS
+$PreviousConsoleOutputEncoding = [Console]::OutputEncoding
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin freefall-tray
+  # Cargo writes UTF-8 JSON on stdout. Windows PowerShell otherwise decodes
+  # native output with the caller's code page, which corrupts non-ASCII paths.
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  # Cargo may put the release in a short CARGO_TARGET_DIR or a target-specific
+  # subfolder. Only stage the executables this build reported.
+  $Artifacts = @(
+    cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin freefall-tray --message-format=json-render-diagnostics |
+      ForEach-Object { $_ | ConvertFrom-Json } |
+      Where-Object { $_.reason -eq "compiler-artifact" -and $_.executable }
+  )
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
+  [Console]::OutputEncoding = $PreviousConsoleOutputEncoding
+}
+$Binaries = @{}
+foreach ($Target in @("freefall-windows", "freefall-tray")) {
+  $Paths = @($Artifacts | Where-Object { $_.target.name -ceq $Target } | Select-Object -ExpandProperty executable)
+  if ($Paths.Count -ne 1) { throw "cargo did not report exactly one $Target executable" }
+  $Binaries["$Target.exe"] = $Paths[0]
 }
 foreach ($Exe in @("freefall-windows.exe", "freefall-tray.exe")) {
-  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\$Exe") -Destination (Join-Path $Stage "bin")
+  Copy-Item -LiteralPath $Binaries[$Exe] -Destination (Join-Path $Stage "bin")
   & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\$Exe")
   if ($LASTEXITCODE -ne 0) { throw "$Exe needs a Visual C++ runtime DLL (see above)" }
 }

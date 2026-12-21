@@ -20,7 +20,14 @@ $ErrorActionPreference = 'Stop'
 function Get-Pip { $p = @{}; Get-ChildItem env: | Where-Object { $_.Name -like 'PIP_*' } | ForEach-Object { $p[$_.Name] = $_.Value }; $p }
 function Format-Pip($p) { ($p.Keys | Sort-Object | ForEach-Object { "$_=$($p[$_])" }) -join ';' }
 $before = Format-Pip (Get-Pip)
-function cargo { $global:LASTEXITCODE = 0 }
+function cargo {
+    $global:LASTEXITCODE = 0
+    foreach ($name in @('freefall-windows', 'freefall-tray')) {
+        $exe = Join-Path (Get-Location) "clients\target\release\$name.exe"
+        @{ reason = 'compiler-artifact'; target = @{ name = $name }; executable = $exe } |
+            ConvertTo-Json -Compress
+    }
+}
 function Invoke-WebRequest { param($Uri, $OutFile, [switch] $UseBasicParsing) Copy-Item -LiteralPath $env:FIXTURE_ZIP -Destination $OutFile }
 function Get-AuthenticodeSignature {
     param($LiteralPath)
@@ -82,6 +89,7 @@ def test_msi_build_gives_back_the_callers_pip_settings(tmp_path, caller, outcome
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(b"fixture")
+    client.with_name("freefall-tray.exe").write_bytes(b"fixture")
     archive = tmp_path / "fixture-embed.zip"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIP_")}
     env.update(caller, STEP_OUTCOME=outcome, FIXTURE_ZIP=str(archive), FIXTURE_SHA=_fixture_zip(archive))

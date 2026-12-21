@@ -164,12 +164,21 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 
 def test_no_new_program_ships_for_the_start_menu():
-    # The programs the build copies in are the client and the tray app (each
-    # checked for a Visual C++ runtime import); cmd.exe runs the launchers.
-    copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == []
+    # Only the two binaries reported by this Cargo invocation and the license are staged.
+    assert SCRIPT.count("cargo build --locked --release --manifest-path") == 1
+    assert "--bin freefall-windows --bin freefall-tray --message-format=json-render-diagnostics" in SCRIPT
+    assert 'foreach ($Target in @("freefall-windows", "freefall-tray")) {' in SCRIPT
+    assert "$_.target.name -ceq $Target" in SCRIPT
+    assert 'if ($Paths.Count -ne 1) { throw "cargo did not report exactly one $Target executable" }' in SCRIPT
+    assert '$Binaries["$Target.exe"] = $Paths[0]' in SCRIPT
     assert 'foreach ($Exe in @("freefall-windows.exe", "freefall-tray.exe")) {' in SCRIPT
-    assert 'Copy-Item -LiteralPath (Join-Path $Root "clients\\target\\release\\$Exe")' in SCRIPT
+    copied = re.findall(r"Copy-Item -LiteralPath (.+?) -Destination (.+)", SCRIPT)
+    assert copied == [
+        ("$Binaries[$Exe]", '(Join-Path $Stage "bin")'),
+        ('(Join-Path $Root "LICENSE")', '(Join-Path $Stage "LICENSE.txt")'),
+    ]
+    assert SCRIPT.count("Copy-Item") == 2
+    assert 'check_msi.py") imports (Join-Path $Stage "bin\\$Exe")' in SCRIPT
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
