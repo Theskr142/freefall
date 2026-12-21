@@ -239,11 +239,21 @@ class AppNotes:
         except FileNotFoundError:
             pass
 
+    @contextmanager
+    def _edit(self):
+        # Both the lock and the final replace/delete can fail (e.g. an
+        # open reader on Windows). Report either through the notes CLI.
+        try:
+            with self._locked():
+                yield
+        except OSError as exc:
+            raise AppNotesError(f"cannot update {self.path}: {exc.strerror or exc}") from exc
+
     def add(self, app: str, line: str) -> tuple[str, list[str]]:
         """Append one note for `app`; returns the app's stored name (as first
         added, so "mail.app" adds to "Mail") and its notes."""
         app, line = _check_app(app), _check_line(line)
-        with self._locked():
+        with self._edit():
             notes = self._read()
             stored = next((a for a in notes if app_key(a) == app_key(app)), None)
             if stored is None:
@@ -266,7 +276,7 @@ class AppNotes:
         key = app_key(app)
         if not key:
             return None
-        with self._locked():
+        with self._edit():
             notes = self._read()
             # A hand-edited file can have several spellings of the same app.
             matches = [name for name in notes if app_key(name) == key]
@@ -279,5 +289,5 @@ class AppNotes:
 
     def clear(self) -> None:
         """Delete the notes file (all apps)."""
-        with self._locked():
+        with self._edit():
             self._unlink()

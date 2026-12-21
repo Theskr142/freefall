@@ -366,6 +366,67 @@ def cli(tmp_path, capsys):
     return run
 
 
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_failed_replace_keeps_the_saved_notes_after_retries(cli, store, monkeypatch, winerror):
+    store.add("Mail", MAIL_NOTE)
+    original = store.path.read_bytes()
+    other = store.path.with_name("app-notes.json.tmp")
+    other.write_bytes(b"another writer")
+    before = set(store.path.parent.iterdir())
+    attempts = []
+
+    def locked(src, dst):
+        attempts.append(src)
+        raise _sharing_error(winerror)
+
+    with monkeypatch.context() as m:
+        m.setattr("freefall.app_notes.SHARING_RETRY_S", (0.0, 0.0))
+        m.setattr("freefall.app_notes.os.replace", locked)
+        code, out, err = cli("add", "Mail", "unsaved text")
+    assert len(attempts) == 3 and code == 2 and not out
+    assert "app-notes.json" in err and "cannot access" in err and "unsaved text" not in err
+    assert store.path.read_bytes() == original and other.read_bytes() == b"another writer"
+    assert set(store.path.parent.iterdir()) == before
+    assert cli("add", "Mail", "retry")[0] == 0
+    assert store.for_app("Mail") == ("Mail", [MAIL_NOTE, "retry"])
+
+
+@pytest.mark.parametrize("args", [("remove", "Mail"), ("clear",)])
+def test_failed_delete_does_not_report_success(cli, store, monkeypatch, args):
+    store.add("Mail", MAIL_NOTE)
+
+    def locked(path, **kwargs):
+        raise PermissionError(13, "file in use")
+
+    with monkeypatch.context() as m:
+        m.setattr(type(store.path), "unlink", locked)
+        code, out, err = cli(*args)
+    assert code == 2 and not out and "app-notes.json" in err and "file in use" in err
+    assert store.for_app("Mail") == ("Mail", [MAIL_NOTE])
+    assert cli(*args)[0] == 0 and not store.path.exists()
+
+
+def test_cli_add_reports_a_notes_folder_it_cannot_create(cli, store):
+    store.path.parent.write_bytes(b"occupied")
+    code, out, err = cli("add", "Mail", MAIL_NOTE)
+    assert code == 2 and not out and "app-notes.json" in err
+    assert store.path.parent.read_bytes() == b"occupied"
+
+
+def test_cli_json_returns_the_saved_notes_when_replace_fails(cli, store, monkeypatch):
+    store.add("Mail", MAIL_NOTE)
+
+    def locked(src, dst):
+        raise PermissionError(13, "file in use")
+
+    monkeypatch.setattr("freefall.app_notes.os.replace", locked)
+    code, out, err = cli("--json", "add", "Mail", "unsaved text")
+    got = json.loads(out)
+    assert code == 1 and not err and not got["ok"]
+    assert "file in use" in got["error"] and "unsaved text" not in out
+    assert got["apps"] == {"Mail": [MAIL_NOTE]}
+
+
 def test_cli_adds_lists_removes_and_clears_notes(cli, tmp_path):
     assert cli("add", "Mail", MAIL_NOTE)[0] == 0
     assert cli("add", "Slack", "Reply in the thread")[0] == 0
@@ -692,8 +753,9 @@ def test_other_permission_errors_are_not_retried(tmp_path, monkeypatch):
         raise PermissionError(13, "Permission denied")  # no winerror: not a sharing violation
 
     monkeypatch.setattr(module.os, "replace", denied)
-    with pytest.raises(PermissionError):
+    with pytest.raises(AppNotesError, match="Permission denied") as error:
         AppNotes.in_data_dir(tmp_path).add("Mail", "Sign with Sam")
+    assert isinstance(error.value.__cause__, PermissionError)
     assert len(calls) == 1 and not list(tmp_path.glob("*.tmp"))
 
 
