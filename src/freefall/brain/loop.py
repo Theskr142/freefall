@@ -1844,27 +1844,44 @@ class Brain:
         )
         return None if fresh is not None and not self.killswitch.stopped else reason
 
-    def _frames_held_now(self) -> bool:
-        frame = self.ring.newest()
+    def _frames_held_now(self, frame: Frame | None = None) -> bool:
+        if frame is None:
+            frame = self.ring.newest()
         return bool(
             (self.frames_held and self.frames_held() is not None)
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
-    async def _turn(self, turn: int) -> tuple[int, bool]:
-        """Run one planner turn. Returns (#commands, stopped_early)."""
+    async def _turn(self, turn: int) -> tuple[int, bool] | None:
+        """Return (#commands, stopped_early), or None if capture invalidated the turn before planning."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        self.table = None
+        if self.elements:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+            # Capture may advance during the bounded wait. Take a newer pair
+            # together, without waiting again or moving controls between frames.
+            if self.ring.newest() is not frame:
+                recent = self.ring.latest(self.cfg.frames_per_turn)
+                latest = recent[-1]
+                paired = self.elements.for_frame(latest.width, latest.height)
+                if paired is not None and paired.frame_seq == latest.seq and not self._frames_held_now(latest):
+                    frames, frame, table = recent, latest, paired
+            if table is not None and table.frame_seq == frame.seq:
+                self.table = table
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
         self._planned_held = set(self.gate.held)
         self._plan_app = await self.front_bundle()
+        # A hold can start and clear during the table wait. Check the actual
+        # images, including history from before capture resumed.
+        if self.frame_ready:
+            frames = [f for f in frames if self.frame_ready(f)]
+        if not frames or frames[-1] is not frame or (self.elements and self.frames_held and self.frames_held()):
+            self.table = None
+            return None
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -1984,7 +2001,7 @@ class Brain:
         replan_task = None
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
-            replan_task = asyncio.create_task(self._replan_watch(request_t))
+            replan_task = asyncio.create_task(self._replan_watch(frame))
         text_parts: list[str] = []
 
         done_queued = False
@@ -2277,22 +2294,55 @@ class Brain:
             )
         return False
 
-    async def _replan_watch(self, request_t: float) -> None:
-        """Mid-stream stale-plan detection: an unexpected screen change (not
-        right after our own action) triggers a `needs_replan` question."""
-        checked_seq = 0
-        base = self.ring.newest()  # what the planner was shown
+    async def _replan_watch(self, base: Frame) -> None:
+        """Check for unexpected changes since the frame shown to the planner."""
+        checked: Frame | None = base
         while True:
             await asyncio.sleep(0.1)
             f = self.ring.newest()
-            if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
+            if f is None or f is checked:
                 continue
-            if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
+            if self._frames_held_now(f):
+                checked = None
                 continue
-            checked_seq = f.seq
-            if self._small_change(f, base):
-                continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
+            # Capture may have paused and resumed between polls. The first
+            # ready frame's changed flag and rectangle describe a comparison
+            # with a potentially held frame, not the view the planner saw.
+            if checked is None or self._frames_held_now(checked):
+                recovered = True
+                changes = [f] if self._last_dispatch_t is None or f.t - self._last_dispatch_t >= 1.0 else []
+            else:
+                recovered = False
+                if f.seq <= checked.seq:
+                    continue
+                # A duplicate, caret or animation can follow a large change between
+                # polls. Inspect retained changes but ask once on the newest image.
+                pending = (f,) if f.seq == checked.seq + 1 else self.ring.latest(sys.maxsize)
+                f = pending[-1]
+                changes = [
+                    candidate
+                    for candidate in pending
+                    if candidate.seq > checked.seq
+                    and candidate.changed
+                    and not self._frames_held_now(candidate)
+                    and (self._last_dispatch_t is None or candidate.t - self._last_dispatch_t >= 1.0)
+                    and not self._small_change(candidate, base)
+                ]
+            checked = f
+            if not changes or self._frames_held_now(f):
+                continue
+            if (
+                (recovered or not f.changed)
+                and f.jpeg == base.jpeg
+                and (f.width, f.height) == (base.width, base.height)
+                and f.meta.get("windows") == base.meta.get("windows")
+            ):
+                continue  # back at the planner's view
+            if (
+                not recovered
+                and all(self._already_changing(change) for change in changes)
+                and await self._same_elements(f, base)
+            ):
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
                 # holds, and no frame goes to a model. A change in a new area
@@ -2301,6 +2351,8 @@ class Brain:
                 # leaves the table as it was.
                 self.replans_skipped += 1
                 self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
+                continue
+            if self._frames_held_now(f):  # capture may have paused during the table check
                 continue
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
@@ -2724,7 +2776,11 @@ class Brain:
                 self._hold.set()
                 self._hold = None
             try:
-                n, stopped = await turn_task
+                outcome = await turn_task
+                if outcome is None:
+                    turn -= 1  # retry through _wait_frames without spending a planner turn
+                    continue
+                n, stopped = outcome
             except Exception as exc:
                 unreadable = self._model_failed and unreadable_reply(exc)
                 if unreadable and not reread and self._turn_commands == 0 and not self.killswitch.stopped:

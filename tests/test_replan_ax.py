@@ -101,8 +101,7 @@ def _watch(brain, tables, rects=(BANNER, BANNER, BANNER)):
 
     async def go():
         brain._last_dispatch_t = None
-        request_t = brain.clock.now()
-        watch = asyncio.create_task(brain._replan_watch(request_t))
+        watch = asyncio.create_task(brain._replan_watch(brain.ring.newest()))
         for seq, table, rect in zip(range(2, 2 + len(tables)), tables, rects):
             await asyncio.sleep(0.12)
             brain.ring.push(_frame(seq, brain.clock.now(), rect=rect), seq=seq)
