@@ -2026,8 +2026,10 @@ def cmd_serve(args):
     if not 0 <= args.port <= 65535:
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
+    # An IPv6 literal needs brackets in the client's URL, but not in the bind address.
+    url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
     print(
-        f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
+        f"brain listening on ws://{url_host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
         flush=True,
     )
     try:

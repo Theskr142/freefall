@@ -263,9 +263,9 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
 
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
-pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in another terminal and leave it open, \
-     or start Freefall from the Start menu. If you pass --brain with another port, give the brain the same port \
-     (freefall-brain.cmd --port N).";
+pub const START_HINT: &str = "Run freefall-brain.cmd (MSI) or freefall serve (source) in another terminal and leave it open. \
+     Match the host and port in --brain, e.g. add --host ::1 --port 8799 for ws://[::1]:8799/v1/session. \
+     For the default address you can also use the Start menu.";
 
 #[cfg(test)]
 mod tests {

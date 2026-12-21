@@ -209,6 +209,13 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
 
+  When starting a brain by hand, pass its printed WebSocket URL to
+  `--brain`. For example, to check an IPv6 loopback connection on a free
+  port, run `freefall-brain.cmd --host ::1 --port 8799` (from source,
+  `freefall serve --host ::1 --port 8799`). In a second terminal run
+  `freefall-windows --fake --brain ws://[::1]:8799/v1/session`. The brackets
+  belong only in the URL. Passing just `--port` leaves the brain on IPv4.
+
 - **The brain proves it is ours.** A brain the client or the Start menu entry
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
   entry makes it with the bundled Python). Every client run sends a fresh
