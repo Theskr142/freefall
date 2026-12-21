@@ -727,6 +727,17 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
             line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
             fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
             return line, fix if selected else None
+        untrusted = chatgpt.untrusted_codex(cfg)
+        if untrusted:
+            return (
+                f"Codex CLI found at {untrusted} but not trusted: its file or folder is writable by other users",
+                (
+                    "Move Codex to a folder only you and administrators can write to, or fix its "
+                    "permissions, then try again."
+                )
+                if selected
+                else None,
+            )
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
             chatgpt.INSTALL_HINT if selected else None,
