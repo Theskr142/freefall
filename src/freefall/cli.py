@@ -18,6 +18,7 @@ from typing import TextIO
 
 from . import __version__, app_status
 from .config import Config, ConfigError, load_config, normalize_language, split_spec
+from .providers import provider_spec_error
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -471,7 +472,9 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
     """Plain words: the selected model, and whether its key is available. Never a key value."""
     lines = []
     key_vendor = _key_vendor(cfg.provider)
-    if key_vendor is None:
+    if provider_spec_error(cfg.provider):
+        lines.append(f"Selected model: {cfg.provider} (invalid provider setting)")
+    elif key_vendor is None:
         lines.append(f"Selected model: {cfg.provider} (needs no key)")
     else:
         env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
@@ -605,7 +608,9 @@ def _model_fixes(
 ) -> None:
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
-    if not usable and sys.platform == "win32":
+    if error := provider_spec_error(cfg.provider):
+        fixes.append(error)
+    elif not usable and sys.platform == "win32":
         fixes.append(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
             "For an offline demo run freefall run --provider fake:demo --text hi"

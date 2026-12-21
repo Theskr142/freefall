@@ -4,8 +4,9 @@ import httpx
 import pytest
 
 from freefall import cli
+from freefall.capture import displays
 from freefall.cli import doctor_fixes, main
-from freefall.config import Config
+from freefall.config import Config, ConfigError
 
 ALL_OK = [
     ("Screen Recording", "ok", ""),
@@ -42,6 +43,8 @@ def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
     real = cli._local_servers
     monkeypatch.setattr(cli, "_local_servers", lambda cfg: real(cfg, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(cli, "_perm_checks", lambda: ALL_OK)
+    monkeypatch.setattr(displays, "list_displays", lambda: [])
+    monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     monkeypatch.setattr(cli, "_port_open", lambda host, port: True)
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))
@@ -86,6 +89,54 @@ def test_doctor_flags_selected_local_provider_that_cannot_serve(monkeypatch, cap
 def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, capsys, tmp_path, vendor):
     out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", lambda request: httpx.Response(200, json=MODELS))
     assert "All good" in out
+
+
+@pytest.mark.parametrize(
+    "spec, reason",
+    [
+        ("ollama:", "needs a model"),
+        ("lmstudio", "needs a model"),
+        ("vllm:   ", "needs a model"),
+        ("openai:", "needs a model"),
+        ("olama:fixture", "unknown provider vendor"),
+    ],
+)
+def test_doctor_reports_invalid_specs_even_when_servers_are_up(monkeypatch, capsys, tmp_path, spec, reason):
+    from freefall import providers
+
+    def no_provider(*args, **kwargs):
+        pytest.fail("checking a provider spec should not start a provider")
+
+    monkeypatch.setattr(providers, "instantiate", no_provider)
+    with pytest.raises(ConfigError, match=reason) as error:
+        providers.get_provider(spec)
+    out = _doctor(monkeypatch, capsys, tmp_path, spec, lambda request: httpx.Response(200, json=MODELS))
+    out = " ".join(out.split())  # Doctor wraps long messages to the terminal width.
+    assert "All good" not in out and "To fix (1):" in out
+    assert " ".join(str(error.value).split()) in out
+    assert "invalid provider setting" in out
+    assert "olama key" not in out
+
+
+@pytest.mark.parametrize("spec", ["fake:", "chatgpt:", "codex:", "ollama:qwen:7b"])
+def test_doctor_keeps_allowed_default_models_and_model_tags(monkeypatch, capsys, tmp_path, spec):
+    models = {"object": "list", "data": [{"id": "qwen:7b"}]}
+    out = _doctor(monkeypatch, capsys, tmp_path, spec, lambda request: httpx.Response(200, json=models))
+    assert "All good" in out
+
+
+def test_invalid_spec_keeps_unrelated_permission_advice():
+    fixes = doctor_fixes([("Microphone", "DENIED", "")], set(), set(), Config(provider="ollama:"))
+    assert any("Microphone" in fix for fix in fixes)
+    assert any("needs a model" in fix for fix in fixes)
+    assert not any("OPENROUTER_API_KEY" in fix for fix in fixes)
+
+
+def test_invalid_terminal_spec_keeps_the_apps_missing_key_advice():
+    fixes = doctor_fixes(ALL_OK, set(), set(), Config(provider="ollama:"), app=("Anthropic", False))
+    assert len(fixes) == 2
+    assert "needs a model" in fixes[0]
+    assert "ANTHROPIC_API_KEY" in fixes[1]
 
 
 def test_doctor_fix_names_the_server_and_another_local_one(monkeypatch):

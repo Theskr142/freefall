@@ -9,7 +9,17 @@ from typing import Any
 from ..config import Config, ConfigError, split_spec
 from .base import Frame, Message, Provider, ProviderError, StreamTiming, ToolSpec
 
-__all__ = ["get_provider", "VENDORS", "Provider", "Message", "Frame", "ToolSpec", "StreamTiming", "ProviderError"]
+__all__ = [
+    "get_provider",
+    "provider_spec_error",
+    "VENDORS",
+    "Provider",
+    "Message",
+    "Frame",
+    "ToolSpec",
+    "StreamTiming",
+    "ProviderError",
+]
 
 # vendor alias -> module name inside freefall.providers
 VENDORS: dict[str, str] = {
@@ -54,14 +64,22 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     raise ValueError(f"{module.__name__} has no create() or *{suffix} class")
 
 
+def provider_spec_error(spec: str) -> str | None:
+    """Check the configured name without loading a provider or making a request."""
+    vendor, model = split_spec(spec)
+    if vendor not in VENDORS:
+        return f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}"
+    if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
+        return f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>"
+    return None
+
+
 def get_provider(spec: str, config: Config | None = None, platform: str | None = None) -> Provider:
     config = config or Config()
+    if error := provider_spec_error(spec):
+        raise ConfigError(error)
     vendor, model = split_spec(spec)
-    mod_name = VENDORS.get(vendor)
-    if mod_name is None:
-        raise ConfigError(f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}")
-    if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
-        raise ConfigError(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
+    mod_name = VENDORS[vendor]
     try:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
