@@ -170,6 +170,7 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+const NO_MICROPHONE: &str = "this client has no microphone backend";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
 /// Push-to-talk failures end the run too: nothing was transcribed, so no task will come.
@@ -312,6 +313,14 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    // Refuse audio that cannot work before connecting: no frame leaves for a
+    // run that could never start. The microphone itself opens after consent.
+    let file = match &a.voice {
+        Some(Voice::File(path)) => Some((path, voice::read_file(path)?)),
+        Some(Voice::Mic) if hooks.mic.is_none() => return Err(NO_MICROPHONE.into()),
+        None if a.live && hooks.mic.is_none() => return Err(NO_MICROPHONE.into()),
+        _ => None,
+    };
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
@@ -396,32 +405,31 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    let start = Instant::now();
     let outcome = if a.live {
-        let mic: OpenMic = match &a.voice {
-            Some(Voice::File(path)) => {
-                let path = path.clone();
-                Box::new(move || voice::file_source(&path))
-            }
-            _ => hooks.mic.take().ok_or("this client has no microphone backend")?,
+        let mic: OpenMic = match file {
+            Some((_, samples)) => Box::new(move || Ok(voice::file_source(samples))),
+            None => hooks.mic.take().ok_or(NO_MICROPHONE)?,
         };
-        live(&mut c, a, mic, control.as_deref(), &mut output, || start.elapsed())
+        live(&mut c, a, mic, control.as_deref(), &mut output)
     } else {
+        // --seconds is the task's time. Talking has its own limit, MAX_TALK.
+        let mut start = Instant::now();
         match &a.voice {
-            Some(v) => {
-                let mut source = match v {
-                    Voice::File(path) => {
+            Some(_) => {
+                let mut source = match file {
+                    Some((path, samples)) => {
                         output(format!("voice: sending {path} as push to talk"));
-                        voice::file_source(path)?
+                        voice::file_source(samples)
                     }
-                    Voice::Mic => {
-                        let open = hooks.mic.take().ok_or("this client has no microphone backend")?;
+                    None => {
+                        let open = hooks.mic.take().ok_or(NO_MICROPHONE)?;
                         let source = open()?;
                         output("voice: listening; speak, then press Enter to send (Esc twice cancels)".into());
                         source
                     }
                 };
                 talk(&mut c, &mut source, control.as_deref(), &mut output)?;
+                start = Instant::now();
             }
             None => c.send_text(a.text.as_deref().unwrap_or_default())?,
         }
@@ -540,14 +548,13 @@ fn talk<T: Transport>(
 /// Live: the screen and the microphone stream to the Live model, which
 /// talks back (transcripts, and its voice with `--speak`) and acts through
 /// the same commands as a task, until Enter, Esc twice, the brain ends it, or
-/// `--seconds`.
+/// `--seconds` after it is on.
 fn live<T: Transport>(
     c: &mut Client<T>,
     a: &Args,
     open: OpenMic,
     control: Option<&Control>,
     output: &mut impl FnMut(String),
-    mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     c.live_start(a.live_provider.clone(), a.speak)?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -572,13 +579,15 @@ fn live<T: Transport>(
             _ => {}
         }
     };
+    let start = Instant::now();
     let mut mic = open()?;
     let budget = Duration::from_secs(a.seconds);
     let every = Duration::from_secs_f64(1.0 / fps);
-    let (mut last_frame, mut mic_done_at) = (Duration::ZERO, None);
+    // None: a fresh frame goes out at once, the first one predates the wait.
+    let (mut last_frame, mut mic_done_at) = (None, None);
     let mut ended_by_brain = false;
     loop {
-        let now = elapsed();
+        let now = start.elapsed();
         if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
             break;
         }
@@ -613,9 +622,9 @@ fn live<T: Transport>(
             Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
             _ => {}
         }
-        if elapsed().saturating_sub(last_frame) >= every {
+        if last_frame.is_none_or(|t| start.elapsed().saturating_sub(t) >= every) {
             c.capture_once()?;
-            last_frame = elapsed();
+            last_frame = Some(start.elapsed());
         }
     }
     if !ended_by_brain {
@@ -664,7 +673,8 @@ fn wait_for_task<T: Transport>(
     output: &mut impl FnMut(String),
     spoken: bool,
 ) -> Result<(), String> {
-    let mut last_frame = Duration::ZERO;
+    // After talking a fresh frame goes out at once, not a second later.
+    let mut last_frame = (!spoken).then_some(Duration::ZERO);
     let mut title = String::new();
     let mut label = String::new();
     loop {
@@ -714,9 +724,9 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if last_frame.is_none_or(|t| now.saturating_sub(t) >= Duration::from_secs(1)) {
             c.capture_once()?;
-            last_frame = elapsed();
+            last_frame = Some(elapsed());
         }
     }
     Err(TASK_TIMEOUT.into())
