@@ -29,9 +29,13 @@ from typing import Callable, Iterable
 
 import httpx
 
+from .utterance import heard_speech
+from .vad import rms_dbfs
+
 RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
+WHISPER_S = 30  # onnx-asr gives Whisper the first 30 s of a recording and drops the rest without an error
 
 
 UNSUPPORTED = (
@@ -366,6 +370,28 @@ class Model:
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 
+def whisper_pieces(pcm: bytes, rate: int) -> list[bytes]:
+    """The recording in pieces Whisper hears to the end, each cut in a pause.
+
+    A cut goes in the quietest 0.1 s of a 5 s stretch that ends by the limit.
+    What is left is halved once it fits in two pieces: Whisper guesses the
+    language and the words badly from a second or two of sound. A piece without
+    any sound is left out, because Whisper writes words for silence too."""
+    pcm = pcm[: len(pcm) // 2 * 2]
+    limit = WHISPER_S * rate * 2
+    if len(pcm) <= limit:
+        return [pcm]
+    window, half_search = rate // 10 * 2, rate * 5 // 2 * 2
+    pieces = []
+    while len(pcm) > limit:
+        middle = min(len(pcm) // 4 * 2, limit - half_search)
+        starts = range(middle - half_search, middle + half_search - window + 1, window // 4 * 2)
+        cut = min(starts, key=lambda i: rms_dbfs(pcm[i : i + window])) + window // 4 * 2
+        pieces.append(pcm[:cut])
+        pcm = pcm[cut:]
+    return [piece for piece in (*pieces, pcm) if heard_speech(piece, rate)]
+
+
 _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
@@ -378,7 +404,10 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
             _model = Model(spec)
-        return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
+        if pcm is None:
+            return ""
+        pieces = whisper_pieces(pcm, rate) if MODELS[spec].kind == "whisper" else [pcm]
+        return " ".join(filter(None, (_model.transcribe(piece, rate, language_hint) for piece in pieces)))
 
 
 def preload(spec: str) -> None:
