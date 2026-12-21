@@ -337,6 +337,7 @@ class DexterPointer:
     async def _play(self, ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result):
         hz = cfg.control_hz
         steps = _Steps(cfg.request_stride)
+        last_frame_id = -1
         queue: asyncio.Queue = asyncio.Queue()
         failed: list[str] = []
         requested_at: dict[int, float] = {}
@@ -396,7 +397,9 @@ class DexterPointer:
                     result.step_ms.append((time.perf_counter() - sent) * 1000)
                 result.inference_ms.append(value.inference_ms)
                 result.steps += 1
-                steps.take(value, frame_now())
+                # A reply can arrive in the tick whose observation we just
+                # sent. Scheduling row zero there would skip it on the next tick.
+                steps.take(value, max(frame_now(), last_frame_id + 1))
                 last = value.step_status in ("complete", "impossible")
                 # A held press is sent only when it comes up. In a step marked
                 # complete, its release is still sent (the drag); a press still
@@ -433,7 +436,6 @@ class DexterPointer:
         recv_task = asyncio.create_task(receiver())
         seq = frame.seq
         cached: tuple = (None, b"")
-        last_frame_id = -1
         try:
             while True:
                 if ending:
