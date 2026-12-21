@@ -293,7 +293,7 @@ For a single request, leave out `--continuous`.
 
 ```bash
 freefall run --voice --provider gemini:gemini-3.1-flash-lite           # microphone
-freefall run --voice-file hello.wav --provider gemini:gemini-3.1-flash-lite
+freefall run --voice-file "~/Voice Notes/hello.wav" --provider gemini:gemini-3.1-flash-lite   # ~ also works in PowerShell
 freefall run --voice-file hola.wav --stt whisper-local --stt-language es   # voice stays on this Mac (below)
 freefall replay runs/                                                  # timing table of the last run
 ```
