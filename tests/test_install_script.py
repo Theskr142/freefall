@@ -34,6 +34,33 @@ def write_sums(release: Path, entries: dict[str, str]) -> None:
     (release / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in entries.items()), encoding="utf-8")
 
 
+def installer_shell(platform: str = sys.platform) -> str:
+    if platform != "win32":
+        return "sh"
+    if shell := shutil.which("sh"):
+        return shell
+    git = shutil.which("git")
+    if git:
+        # Git for Windows can expose cmd/git.exe or mingw64/bin/git.exe.
+        directory = Path(git).resolve().parent
+        root = directory.parent
+        prefixes = {"mingw32", "mingw64", "ucrt64", "clangarm64", "usr"}
+        if directory.name.lower() == "bin" and root.name.lower() in prefixes:
+            root = root.parent
+        for bundled in (root / "bin" / "sh.exe", root / "usr" / "bin" / "sh.exe"):
+            if bundled.is_file():
+                return str(bundled)
+    pytest.fail("Installer tests need sh. Install Git for Windows or add sh to PATH.")
+
+
+def run_script(shell: str, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess:
+    directory = Path(shell).parent
+    if directory.parent.name.lower() == "usr" and directory.name.lower() == "bin":
+        # Git's usr/bin/sh.exe needs its sibling tools (mktemp, awk, ...) on the child PATH.
+        env = {**env, "PATH": str(directory) + os.pathsep + env["PATH"]}
+    return subprocess.run([shell, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=timeout)
+
+
 def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.CompletedProcess:
     tmpdir = tmp_path / "t"
     tmpdir.mkdir(exist_ok=True)
@@ -46,7 +73,7 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
         "FREEFALL_NO_OPEN": "1",
         **extra,
     }
-    return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+    return run_script(installer_shell(), env, 120)
 
 
 def leftovers(tmp_path: Path) -> list[Path]:
@@ -124,6 +151,57 @@ def linux_release(tmp_path):
     release.mkdir()
     (release / APPIMAGE).write_bytes(b"\x7fELF fake appimage\n")
     return release
+
+
+@pytest.mark.parametrize(
+    "git_dir, shell_dir",
+    [
+        ("cmd", "bin"),
+        ("cmd", "usr/bin"),
+        ("mingw64/bin", "bin"),
+        ("mingw64/bin", "usr/bin"),
+        ("mingw32/bin", "usr/bin"),
+        ("ucrt64/bin", "usr/bin"),
+        ("clangarm64/bin", "usr/bin"),
+        ("usr/bin", "usr/bin"),
+    ],
+)
+def test_windows_shell_lookup(tmp_path, monkeypatch, git_dir, shell_dir):
+    root = tmp_path / "Git for Windows"
+    git = root / git_dir / "git.exe"
+    git.parent.mkdir(parents=True)
+    git.touch()
+    bundled = root / shell_dir / "sh.exe"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.touch()
+    tools = {"git": str(git)}
+    monkeypatch.setattr(shutil, "which", tools.get)
+    assert installer_shell("win32") == str(bundled.resolve())
+    tools["sh"] = str(tmp_path / "other" / "sh.exe")
+    assert installer_shell("win32") == tools["sh"]
+
+
+def test_installer_shell_without_a_bundled_shell(tmp_path, monkeypatch):
+    tools = {"git": str(tmp_path / "cmd" / "git.exe")}
+    monkeypatch.setattr(shutil, "which", tools.get)
+    assert installer_shell("linux") == "sh"
+    with pytest.raises(pytest.fail.Exception, match="Installer tests need sh"):
+        installer_shell("win32")
+
+
+def test_usr_bin_tools_are_available_only_to_the_installer(tmp_path, monkeypatch):
+    directory = tmp_path / "Git for Windows" / "usr" / "bin"
+    env = {"PATH": "original"}
+    child_paths = []
+
+    def record_path(command, **kwargs):
+        child_paths.append(kwargs["env"]["PATH"])
+
+    monkeypatch.setattr(subprocess, "run", record_path)
+    run_script(str(directory / "sh.exe"), env, 120)
+    run_script("sh", env, 120)
+    assert child_paths == [str(directory) + os.pathsep + "original", "original"]
+    assert env == {"PATH": "original"}
 
 
 def test_shellcheck_clean():
@@ -235,5 +313,5 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     if "{{REPO_SLUG}}" not in SCRIPT.read_text(encoding="utf-8"):
         pytest.skip("rendered copy")
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "FREEFALL_OS": "Linux"}
-    r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+    r = run_script(installer_shell(), env, 30)
     assert r.returncode != 0 and "unrendered template" in r.stderr
