@@ -2265,7 +2265,7 @@ def cmd_speech_model(args):
         if not local_speech.python_supported():
             raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
         if not runtime:
-            raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
+            raise local_speech.LocalSpeechError(local_speech.problem(args.model) or local_speech.NO_RUNTIME)
         local_speech.install(args.model, progress)
     except local_speech.LocalSpeechError as exc:
         print(f"error {exc}", flush=True)
