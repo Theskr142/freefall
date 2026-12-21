@@ -2159,6 +2159,17 @@ def _pipe_poller(stream):
     return poll
 
 
+def _serve_message(text: str, *, error: bool = False) -> None:
+    stream = sys.stderr if error else sys.stdout
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        # A redirected Windows log may not be able to represent the Python path.
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(safe, file=stream, flush=True)
+
+
 def cmd_serve(args):
     from .server import serve
 
@@ -2169,36 +2180,35 @@ def cmd_serve(args):
         from .safety.egress import keep_unnamed_local
 
         cfg.kept_local += keep_unnamed_local(cfg, "this brain sends data only to hosted services you named")
-    print(interpreter_line(), flush=True)
+    _serve_message(interpreter_line())
     if cfg.provider_note:
-        print(f"note: {cfg.provider_note}", flush=True)
+        _serve_message(f"note: {cfg.provider_note}")
     for note in serve_notes(cfg):
-        print(f"note: {note}", flush=True)
+        _serve_message(f"note: {note}")
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
         local_speech.preload(
-            cfg.stt, on_problem=lambda why: print(f"note: push to talk will not work yet. {why}", flush=True)
+            cfg.stt, on_problem=lambda why: _serve_message(f"note: push to talk will not work yet. {why}")
         )
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
         try:
-            print(
+            _serve_message(
                 f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(used only by clients with a target app)",
-                flush=True,
+                "(used only by clients with a target app)"
             )
         except PointerError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            _serve_message(f"error: {exc}", error=True)
             return 2
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
     # a host that cannot be resolved reaches it as socket.gaierror: both are
     # values the user typed, so say which one is wrong instead of crashing.
     if not 0 <= args.port <= 65535:
-        print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
+        _serve_message(f"error: port must be 0-65535, got {args.port}", error=True)
         return 2
 
     listening = False
@@ -2206,9 +2216,8 @@ def cmd_serve(args):
     def ready(port: int) -> None:
         nonlocal listening
         listening = True
-        print(
-            f"brain listening on ws://{args.host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
-            flush=True,
+        _serve_message(
+            f"brain listening on ws://{args.host}:{port}/v1/session (provider={cfg.provider} decider={cfg.decider})"
         )
 
     try:
@@ -2220,22 +2229,22 @@ def cmd_serve(args):
         if sys.platform == "win32":
             # asyncio can rebuild WSAEACCES as EACCES without the WinError.
             if code in (10013, errno.EACCES):
-                print(f"error: Windows denied access to port {args.port}. Try another --port.", file=sys.stderr)
+                _serve_message(f"error: Windows denied access to port {args.port}. Try another --port.", error=True)
                 return 2
             if code in (10049, errno.EADDRNOTAVAIL):
-                print(f"error: cannot bind {args.host}:{args.port}. Choose a local --host.", file=sys.stderr)
+                _serve_message(f"error: cannot bind {args.host}:{args.port}. Choose a local --host.", error=True)
                 return 2
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno == errno.EADDRINUSE or (sys.platform == "win32" and code == 10048):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
-            print(
+            _serve_message(
                 f"error: port {args.port} is already in use. Another brain may be running "
                 f"(check with: {check}), or pass --port.",
-                file=sys.stderr,
+                error=True,
             )
             return 2
         if isinstance(exc, socket.gaierror):
-            print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
+            _serve_message(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", error=True)
             return 2
         raise
     except KeyboardInterrupt:
