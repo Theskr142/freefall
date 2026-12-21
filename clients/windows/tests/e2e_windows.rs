@@ -25,6 +25,7 @@ use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
+use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
 
 const SECRET: &str = "fixture-secret-7f3a";
@@ -1005,4 +1006,60 @@ fn rows_scrolled_out_of_view_are_not_read() {
         nodes < 3000,
         "the scrolled-out rows used none of the read: {nodes} nodes"
     );
+}
+
+/// `open` finds the app on the real Start menu and starts it, and the entry
+/// of a command line is known for what it is.
+#[test]
+fn an_app_opens_from_the_start_menu() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let menu = win::apps::start_menu().unwrap();
+    let shell = menu
+        .iter()
+        .find(|app| app.target.to_lowercase().ends_with(r"\cmd.exe"))
+        .expect("the Start menu lists the command prompt with its target");
+    let renamed = StartApp {
+        name: "Calculator".into(),
+        ..shell.clone()
+    };
+    assert_eq!(apps::find("Calculator", &[renamed], &[]), Err(Refusal::NeverOpened));
+
+    assert!(win::find_target("notepad").is_err(), "Notepad already runs");
+    // The runner's account is an administrator: with `win::apps::elevated()` nothing would open.
+    let pid = win::apps::open("notepad", &[], false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let target = loop {
+        match win::find_target("notepad") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &target.pid.to_string()])
+        .output();
+    assert_eq!(pid, Some(target.pid), "the process is the app's own");
+}
+
+/// The same for a packaged app: the process id is the app's, not a helper's.
+#[test]
+fn a_packaged_app_opens_from_the_start_menu() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let added = ["Settings".to_string()];
+    let pid = win::apps::open("Settings", &added, false)
+        .unwrap()
+        .expect("a process id");
+    let listed = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+    let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+    assert!(listed.contains("SystemSettings.exe"), "{listed}");
 }
