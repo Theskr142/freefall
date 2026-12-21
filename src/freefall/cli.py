@@ -1017,6 +1017,7 @@ def watch_foreground(executor, platform: str | None = None) -> None:
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
+    from .act.win_keyboard_focus import focused_brain
     from .brain import Brain, BrainConfig, Printer, timing_table
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
@@ -1116,7 +1117,7 @@ async def _run_async(args, cfg: Config) -> int:
             confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
             fast_path=cfg.risk_fast_path,
         )
-        return Brain(
+        brain = focused_brain(Brain)(
             provider=provider,
             decider=decider,
             ring=ring,
@@ -1144,6 +1145,7 @@ async def _run_async(args, cfg: Config) -> int:
                 show_events=not args.quiet,
             ),
         )
+        return brain
 
     brain = new_brain()
     monitor = None
