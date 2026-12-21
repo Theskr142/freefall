@@ -2803,6 +2803,10 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
+                # The user may have clicked elsewhere, and the lines of a
+                # dropped turn never ran: the next key is not checked against
+                # the field they planned.
+                self._focus = None
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
                 # Check again from the top: Esc twice (or the time limit)
                 # while the user was busy ends the run here, before a new turn
