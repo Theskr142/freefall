@@ -115,9 +115,9 @@ the brain's last lines and starts it again with your Settings, once in five
 minutes. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
-characters. Talk (or Ctrl+Alt+Space) records until it
-is pressed again; Live runs until it is pressed again; Drive is not
-offered; each confirmation the brain asks for
+characters. Talk (or Ctrl+Alt+Space) records from the moment the status
+says Listening until it is pressed again; Live runs until it is pressed
+again; Drive is not offered; each confirmation the brain asks for
 is denied, as in the headless client. Settings also hold the Live
 model and its key, and the speech-to-text for Talk. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in

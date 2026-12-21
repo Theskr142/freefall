@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::media::{self, MediaKind};
 use freefall_client_core::protocol::{encode, ev};
-use freefall_client_core::runner::{RunHooks, parse_args, run_with_output};
+use freefall_client_core::runner::{LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::{fakes, voice};
 use serde_json::json;
@@ -222,6 +222,36 @@ fn a_microphone_that_fails_while_talking_starts_nothing_and_says_why() {
     assert!(error.contains("nothing was started"), "{error}");
     assert!(run.seen.iter().any(|s| matches!(s, Seen::Audio(_))), "{:?}", run.seen);
     assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+}
+
+#[test]
+fn listening_is_said_only_once_the_microphone_is_on() {
+    for (mode, listening) in [("--voice", TALK_LISTENING), ("--live", LIVE_LISTENING)] {
+        let on = run(&[mode, "--seconds", "2"], true, failing_mic(5));
+        assert!(
+            on.lines.iter().any(|l| l.starts_with(listening)),
+            "{mode}: {:?}",
+            on.lines
+        );
+        let mut hooks = failing_mic(5);
+        hooks.mic = Some(Box::new(|| Err("microphone: no device.".into())));
+        let off = run(&[mode, "--seconds", "2"], true, hooks);
+        assert_eq!(off.result, Err("microphone: no device.".into()));
+        assert!(
+            !off.lines.iter().any(|l| l.contains("listening")),
+            "{mode}: {:?}",
+            off.lines
+        );
+    }
+}
+
+#[test]
+fn a_talk_without_a_microphone_takes_no_screen() {
+    let mut hooks = failing_mic(5);
+    hooks.mic = Some(Box::new(|| Err("microphone: no device.".into())));
+    let run = run(&["--voice", "--seconds", "2"], true, hooks);
+    assert_eq!(run.grabs, 0);
+    assert!(!run.seen.contains(&Seen::Frame), "{:?}", run.seen);
 }
 
 #[test]
