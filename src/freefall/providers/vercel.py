@@ -99,7 +99,7 @@ class VercelProvider(OpenAICompatibleProvider):
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError("no base URL for vercel")
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
         finish_reason = None
         async for ev in sse_json(
@@ -130,6 +130,7 @@ class VercelProvider(OpenAICompatibleProvider):
                     fn = tc.get("function") or {}
                     slot["name"] += fn.get("name") or ""
                     slot["arguments"] += fn.get("arguments") or ""
+                self.timing.mark_stop(choice.get("finish_reason"))
                 if choice.get("finish_reason") == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")

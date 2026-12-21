@@ -389,6 +389,29 @@ def merge_feedback(previous: list[str], updates: list[str]) -> list[str]:
     return previous + [note for note in updates if note not in previous]
 
 
+def _ended_early(timing, parser: LineParser, mouse_held: bool = False, rejected: bool = False) -> bool:
+    """The reply did not end normally (no stop event, or one for another
+    reason than a finished reply), and the unfinished last line in `parser`
+    would act: a command that changes something, or a `move` while a mouse
+    button is held, which extends the drag. Parsed on a copy, so the real
+    parser's line count and prose stay as they are when the line does not run.
+
+    When the service stopped the reply for its content, also a line that would
+    not run anyway and be quoted back to the model as rejected (a filter often
+    cuts inside a quoted text) or as skipped after a `rejected` line."""
+    if getattr(timing, "finished", None) is not False or not parser.buffer.strip():
+        return False
+    probe = replace(parser, prose=[])
+    # replace skips init=False fields. A draft inside <think> is not a command to resend.
+    probe.thinking = parser.thinking
+    for p in probe.flush():
+        if isinstance(p, Command) and (p.verb in MUTATING or p.verb == "move" and mouse_held):
+            return True
+        if not timing.may_resend and (rejected or isinstance(p, Rejected)):
+            return True
+    return False
+
+
 class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
@@ -1972,9 +1995,18 @@ class Brain:
         # skipped like lines after `done`; the turn goes on.
         rejected = False
         skipped: list[str] = []
+        # A mouse button down, from an earlier turn or a `hold mouse` line
+        # queued in this reply: a `move` then drags. From an earlier turn, it
+        # is known as `_lets_go` knows it (the app client's executor does not
+        # record the button, so the gate's report counts), or by the executor.
+        mouse_held = (
+            self._held_at is not None
+            or self.gate.mouse_held()
+            or getattr(getattr(self.executor, "held", None), "button", None) is not None
+        )
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued, rejected, mouse_held
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -2012,6 +2044,8 @@ class Brain:
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
+                if p.verb in ("hold", "release") and p.args.get("key") in ("mouse", "all"):
+                    mouse_held = p.verb == "hold"
                 if p.verb == "done":
                     done_queued = True
 
@@ -2072,6 +2106,30 @@ class Brain:
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."
                     )
+                elif _ended_early(getattr(self.provider, "timing", None), parser, mouse_held, rejected):
+                    # The stream closed before its stop event, or the reply was
+                    # stopped for another reason (a content filter): it may have
+                    # been cut anywhere, so an unfinished last line that acts
+                    # does not run (`click #1` could be `click #12`). A reply
+                    # that finished still runs a last line without a newline,
+                    # and so do `done` and `say` here.
+                    cut = parser.buffer.strip()
+                    parser.buffer = ""
+                    self.print(f"reply ended early: {cut[:80]!r} did not run")
+                    self._log("reply_ended_early", turn=turn, raw=cut)
+                    if self.provider.timing.may_resend:
+                        self.feedback.append(
+                            f"Your reply ended before it was finished, so its last line {cut[:80]!r} did not run. "
+                            "Resend that command if it is still needed."
+                        )
+                    else:
+                        # Stopped for its content: never ask for that line
+                        # again, and do not quote it back.
+                        self.feedback.append(
+                            "The model service stopped your last reply before it was finished, so its unfinished "
+                            "last line did not run. Do not write that line again. Look at the new screenshot and "
+                            "continue the task another way."
+                        )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
 
