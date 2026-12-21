@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import sys
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -29,18 +28,27 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..platforms import resolve_platform
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+
+def live_prompt(platform: str | None = None) -> str:
+    """Use the client's keyboard, falling back to the brain's platform for older clients."""
+    platform = resolve_platform(platform)
+    computer = {"macos": "Mac", "windows": "Windows PC", "linux": "Linux desktop"}[platform]
+    return _LIVE_TEMPLATE.format(computer=computer, mod="cmd" if platform == "macos" else "ctrl")
+
+
+_LIVE_TEMPLATE = """You are Freefall, a voice and screen assistant on the user's {computer}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {mod}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -53,6 +61,8 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+LIVE_PROMPT = live_prompt()
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -411,7 +421,7 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        await self.backend.connect(live_prompt(getattr(self.s, "platform", None)), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),

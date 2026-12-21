@@ -6,11 +6,13 @@ import base64
 import json
 import math
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image
 
+from freefall import platforms
 from freefall.config import Config
 from freefall.elements import ElementStore
 from freefall.live import Resolver, make_backend, match_ax
@@ -1207,6 +1209,31 @@ def test_live_act_blocks_another_turn_until_it_finishes():
     assert second[0].startswith("busy")
     assert done[-1].startswith("press escape") and "(ok" in done[-1]
     assert busy[0].startswith("busy") and not busy[0].startswith("press")
+
+
+@pytest.mark.parametrize("brain_os, fallback", [("darwin", "macos"), ("win32", "windows")])
+def test_live_prompt_matches_the_session_platform(monkeypatch, brain_os, fallback):
+    monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform=brain_os))
+
+    async def run():
+        cfg = Config(provider="fake", decider="fake", grounder="")
+        sessions = {p: Session(cfg) for p in ("windows", "macos", "linux", None)}
+        try:
+            for platform, session in sessions.items():
+                client = {"platform": platform} if platform else {}
+                await session.create({"mode": "dry-run", "modes": ["dry-run"], **client})
+            await asyncio.gather(*(s.live_start("fake:fixture") for s in sessions.values()))
+            return {p: s.live.backend.system for p, s in sessions.items()}
+        finally:
+            await asyncio.gather(*(s.close() for s in sessions.values()))
+
+    prompts = asyncio.run(run())
+    assert "user's Windows PC" in prompts["windows"] and "press ctrl+a" in prompts["windows"]
+    assert "user's Mac" in prompts["macos"] and "press cmd+a" in prompts["macos"]
+    assert "user's Linux desktop" in prompts["linux"] and "press ctrl+a" in prompts["linux"]
+    assert "cmd+a" not in prompts["windows"] and "cmd+a" not in prompts["linux"]
+    assert "ctrl+a" not in prompts["macos"]
+    assert prompts[None] == prompts[fallback]
 
 
 def test_live_batch_holds_the_turn_between_lines():
