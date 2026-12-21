@@ -1700,7 +1700,7 @@ def cmd_bench(args) -> int:
     if args.provider:
         for _ in range(args.provider_n):
             _, message = asyncio.run(_ping(args.provider, cfg))
-            print(f"{args.provider}: {message}")
+            emit(f"{args.provider}: {message}")
     return 0
 
 
@@ -1713,21 +1713,21 @@ def cmd_models(args) -> int:
     try:
         cat = catalog.load(args.catalog_vendor, cfg, refresh=args.refresh)
     except (catalog.CatalogError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        emit(f"error: {exc}", file=sys.stderr)
         return 1
     models = cat.filtered(vision=args.vision, tools=args.tools)
     if args.json:
         print(json.dumps(catalog.to_json(cat, models), indent=1))
         return 0
     wants = " and ".join(w for w, on in (("take images", args.vision), ("call tools", args.tools)) if on)
-    print(
+    emit(
         f"{cat.vendor} models{' that ' + wants if wants else ''}: {len(models)} of {len(cat.models)} "
         f"(catalog from {cat.date}, {cat.source})"
     )
     for m in models:
         mark = "  tested with Freefall" if m.tested else ""
         caps = ",".join(c for c, on in (("images", m.vision), ("tools", m.tools)) if on) or "-"
-        print(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
+        emit(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
     if not args.vision or not args.tools:
         print(f"Freefall needs both: freefall models --provider {cat.vendor} --vision --tools")
     return 0
