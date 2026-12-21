@@ -785,6 +785,8 @@ class Brain:
         name = cmd.args.get("id")
         takes_slot = bool(cmd.args.get("keep")) and draw.base_verb(cmd.verb) not in ("clear", "erase")
         takes_slot = takes_slot and not (name and name in self.draw_budget.kept)
+        if cmd.args.get("keep") and cmd.args.get("id") in self.draw_budget.kept:
+            timing.extra["draw_replacement"] = True  # the old drawing still owns this slot until sent
         why = self._draw_refusal(cmd)
         if why is None:
             if takes_slot:
@@ -1145,7 +1147,9 @@ class Brain:
             self.gate.held.update(held)
         if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
-        if cmd.verb in draw.ALL_DRAW_VERBS:
+        if cmd.verb == "done":
+            self._done_summary = None  # this line did not complete, so replan on the new frame
+        if timing.extra.get("draw_checked") and not timing.extra.get("draw_replacement"):
             self.draw_budget.release(cmd)
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
             self._planned_held.discard("mouse")  # the button never went down
@@ -1171,6 +1175,23 @@ class Brain:
             return await self.gate.finalize(cmd, assessed)
         finally:
             self.gate.confirm = confirm
+
+    async def _finalize_or_discard(
+        self, cmd: Command, assessed: Verdict, timing: ActionTiming, held: set[str]
+    ) -> Verdict | None:
+        """Discard a pending line before an obsolete confirmation can open.
+        _finalize still handles a terminal answer that arrives during the prompt.
+        """
+        if self._stopping():
+            timing.extra["verdict"] = assessed.action
+            self._skip_stopped(cmd, timing, held)
+            return None
+        verdict = await self._finalize(cmd, assessed)
+        if verdict.action != "deny" and self._stopping():
+            timing.extra["verdict"] = verdict.action
+            self._skip_stopped(cmd, timing, held)
+            return None
+        return verdict
 
     async def _ask_terminal(self, confirm, c: Command, v: Verdict) -> bool:
         """One terminal confirmation (the gate's, or `_ask_to_adopt`'s). While
@@ -1371,6 +1392,9 @@ class Brain:
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            timing.extra["skipped"] = "interrupted"
+            if timing.extra.get("draw_checked") and not timing.extra.get("draw_replacement"):
+                self.draw_budget.release(cmd)
             if assessment is not None:
                 assessment.cancel()
             return
@@ -1464,7 +1488,9 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize(cmd, await assessment)
+            verdict = await self._finalize_or_discard(cmd, await assessment, timing, held)
+            if verdict is None:
+                return
         timing.extra["verdict"] = verdict.action
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
@@ -1516,11 +1542,19 @@ class Brain:
             # client did not fall back to a click or keys at the element's
             # centre (`ax_only`). Check the line the normal way (the decider,
             # and the user if it asks), then send it without the flag.
+            if self._stopping():
+                # A takeover while the field refused focus: the retry never
+                # happens. No re-check, no prompt, no re-send; the line is
+                # discarded and the turn replans.
+                self._skip_stopped(cmd, timing, held)
+                return
             self.print(f"  {cmd.raw}: AX focus failed, checking it the normal way")
             self._log("fast_path_fallback", line=cmd.raw)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
-            verdict = await self._finalize(cmd, again)
+            verdict = await self._finalize_or_discard(cmd, again, timing, held)
+            if verdict is None:
+                return
             timing.extra["verdict"] = verdict.action
             timing.extra["risk_backend"] = verdict.backend
             if verdict.risk is not None:
@@ -1927,6 +1961,8 @@ class Brain:
                 if reader.done() and (reader.cancelled() or reader.exception() is not None):
                     return
                 await self._dispatch(cmd, timing, frame, assessment, plan)
+                if timing.extra.get("skipped") and self.timings and self.timings[-1] is timing:
+                    self.timings.pop()  # a line that never ran leaves no timing record
                 if (self._refused_turn or self.killswitch.stopped) and not stopped and not reader.done():
                     # The rest of this turn cannot run. A silent provider must
                     # not spend the remaining budget on an abandoned plan.
