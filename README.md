@@ -62,8 +62,7 @@ Each report covers the commit shown and links to its job logs.
 | [#2009](https://github.com/walidboulanouar/freefall/pull/2009) | c238ed80 | [No new test failures](./2009/README.md) |
 | [#1993](https://github.com/walidboulanouar/freefall/pull/1993) | 027dfd78 | [No new test failures](./1993/README.md) |
 | [#1990](https://github.com/walidboulanouar/freefall/pull/1990) | cc279411 | [No new test failures](./1990/README.md) |
-| [#1970](https://github.com/walidboulanouar/freefall/pull/1970) | 410e9f03 | [Awaiting checks](./1970/README.md) |
-| [#1969](https://github.com/walidboulanouar/freefall/pull/1969) | 14cc8447 | [No new test failures](./1969/README.md) |
+| [#1970](https://github.com/walidboulanouar/freefall/pull/1970) | 410e9f03 | [No new test failures](./1970/README.md) |
 | [#1962](https://github.com/walidboulanouar/freefall/pull/1962) | c422be9f | [No new test failures](./1962/README.md) |
 | [#1939](https://github.com/walidboulanouar/freefall/pull/1939) | ed72c4f8 | [No new test failures](./1939/README.md) |
 | [#1930](https://github.com/walidboulanouar/freefall/pull/1930) | d298d5ba | [No new test failures](./1930/README.md) |
