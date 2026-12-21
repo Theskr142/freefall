@@ -71,7 +71,7 @@ def test_interruption_during_field_retry_discards_the_original_line(monkeypatch,
         ['type #1 "sample"\n', 'done "fresh"\n'], platform="macos", app_client=True, dry_run=False
     )
     brain.elements = ElementStore()
-    brain.elements.put(table(FIELD, size=(1280, 831)))
+    brain.elements.put(table(FIELD, seq=brain.ring.newest().seq, size=(1280, 831)))
     decider.answers["risk"] = 4
     assess = brain.gate.assess
     calls = []

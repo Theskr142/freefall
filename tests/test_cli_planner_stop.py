@@ -106,9 +106,11 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
                 assert "result: stopped" in output and monitor.killswitch.reason in output
                 events = read_run(next(tmp_path.glob("*.jsonl")))
                 assert [e["status"] for e in events if e["type"] == "run_done"] == ["stopped"]
-                if stage == "capture loss at EOF":
-                    assert "result: stopped after 1 turn(s), 0 command(s)" in output
-                    assert next(e["turns"] for e in events if e["type"] == "run_done") == 1
+                # The turn counts even when it is cancelled before its first line.
+                assert "result: stopped after 1 turn(s)" in output
+                assert next(e["turns"] for e in events if e["type"] == "run_done") == 1
+                if stage in {"first token", "capture loss at EOF"}:
+                    assert "after 1 turn(s), 0 command(s)" in output
             assert closed.is_set() and not monitors
             if stage == "dragging":
                 assert at_close == ["mouse_move", "mouse_down", "mouse_drag", "mouse_drag", "mouse_up"]

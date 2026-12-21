@@ -992,7 +992,7 @@ async def _run_planner(brain, task_text: str, stop):
         "stopped",
         summary=brain.killswitch.reason or "stopped",
         timings=timings,
-        turns=max((t.turn for t in timings), default=0),
+        turns=brain.turns,  # a turn can be cancelled before its first line
         commands=len({(t.turn, t.index) for t in timings}),
     )
     if brain.telemetry:

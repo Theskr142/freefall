@@ -550,6 +550,7 @@ class Brain:
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
+        self.turns = 0  # planner turns this run started; a cancelled run returns no result to read them from
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -2983,7 +2984,7 @@ class Brain:
                 self.print(f"stopped: {result.error}")
                 break
             turn += 1
-            result.turns = turn
+            result.turns = self.turns = turn
             early = None
             if (
                 self._turn_mutated

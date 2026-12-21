@@ -126,7 +126,7 @@ def test_after_a_takeover_a_key_is_not_checked_against_the_field_planned_before(
         brain.provider.chunk = 1024
         frame = brain.ring.newest()
         brain.elements = ElementStore()
-        brain.elements.put(table(FIELD, size=(frame.width, frame.height)))
+        brain.elements.put(table(FIELD, seq=frame.seq, size=(frame.width, frame.height)))
         asked = []
 
         async def confirm(cmd, verdict):
