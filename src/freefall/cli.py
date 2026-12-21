@@ -1617,8 +1617,7 @@ def cmd_replay(args) -> int:
     if args.run is None:
         args.run = load_config().runs_dir
 
-    from .brain import timing_table
-    from .clock import ActionTiming
+    from .clock import ActionTiming, timing_header
     from .telemetry import RunRecordError, iter_run
 
     # A quoted path can reach the command with a literal leading tilde.
@@ -1637,12 +1636,44 @@ def cmd_replay(args) -> int:
             return 1
         path = latest
     events = []
+    timings = []
+    event_error: Exception | None = None
+    timing_error: Exception | None = None
+    seen = False
     incomplete = False
     try:
         for event in iter_run(path):
-            events.append(event)
+            # Only retain printable rows. A corrupt later record must still suppress output.
+            seen = True
+            kind = event["type"]
+            if event_error is not None or (kind == "timing" and timing_error is not None):
+                continue
+            try:
+                if kind == "session":
+                    events.append(
+                        f"session: provider={event.get('provider')} decider={event.get('decider')} live={event.get('live')}"
+                    )
+                elif kind == "turn":
+                    events.append(f"[{event['t']:7.3f}] turn {event['turn']} frame #{event['frame_seq']}")
+                elif kind == "turn_done":
+                    events.extend(
+                        f"           | {line}" for line in (event.get("text") or "").splitlines() if line.strip()
+                    )
+                elif kind == "timing":
+                    timings.append(
+                        ActionTiming(**{k: event.get(k) for k in ActionTiming.__dataclass_fields__}).table_row()
+                    )
+                elif kind == "run_done":
+                    events.append(f"[{event['t']:7.3f}] {event['status']}: {event.get('summary', '')}")
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+                # Finish validating the log before reporting a formatting failure.
+                # Replay prints the events first, then the entire timing table.
+                if kind == "timing":
+                    timing_error = exc.with_traceback(None)
+                else:
+                    event_error = exc.with_traceback(None)
     except RunRecordError as exc:
-        if not exc.unterminated or not events:
+        if not exc.unterminated or not seen:
             emit(f"cannot replay {path}: {exc}", file=sys.stderr)
             return 1
         incomplete = True
@@ -1653,25 +1684,17 @@ def cmd_replay(args) -> int:
     except OSError as exc:
         emit(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
         return 1
-    timings = []
     emit(f"replay {path}")
-    for ev in events:
-        kind = ev["type"]
-        if kind == "session":
-            emit(f"session: provider={ev.get('provider')} decider={ev.get('decider')} live={ev.get('live')}")
-        elif kind == "turn":
-            emit(f"[{ev['t']:7.3f}] turn {ev['turn']} frame #{ev['frame_seq']}")
-        elif kind == "turn_done":
-            for line in (ev.get("text") or "").splitlines():
-                if line.strip():
-                    emit(f"           | {line}")
-        elif kind == "timing":
-            fields = {k: ev.get(k) for k in ActionTiming.__dataclass_fields__}
-            timings.append(ActionTiming(**fields))
-        elif kind == "run_done":
-            emit(f"[{ev['t']:7.3f}] {ev['status']}: {ev.get('summary', '')}")
+    for line in events:
+        emit(line)
+    if event_error is not None:
+        raise event_error
+    if timing_error is not None:
+        raise timing_error
     if timings:
-        emit("\n" + timing_table(timings))
+        emit("\n" + timing_header())
+        for row in timings:
+            emit(row)
     return 1 if incomplete else 0
 
 

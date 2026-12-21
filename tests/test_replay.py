@@ -85,3 +85,74 @@ def test_replay_error_with_unencodable_path(tmp_path):
         assert main(["replay", str(path)]) == 1
         message = buf.getvalue().decode("cp1252")
     assert r"\u4f60\u597d.jsonl" in message and "line 1" in message
+
+
+def test_replay_releases_hidden_context_and_timing_metadata_while_reading(tmp_path, monkeypatch, capsys):
+    import gc
+    import weakref
+
+    from freefall import telemetry
+
+    class Payload(str):
+        pass
+
+    def records(path):
+        context = Payload("screen context")
+        metadata = Payload("extra details")
+        refs = weakref.ref(context), weakref.ref(metadata)
+        yield {"type": "turn", "t": 1, "turn": 1, "frame_seq": 7, "context": context}
+        yield {"type": "timing", "turn": 1, "index": 1, "command": "wait 10", "extra": {"details": metadata}}
+        del context, metadata
+        yield {"type": "run_done", "t": 2, "status": "done"}
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        assert not capsys.readouterr().out  # A malformed later line must still suppress output.
+
+    monkeypatch.setattr(telemetry, "iter_run", records)
+    assert main(["replay", str(tmp_path / "log.jsonl")]) == 0
+    output = capsys.readouterr().out
+    assert output.index("turn 1 frame #7") < output.index("done:") < output.index("wait 10")
+    assert "screen context" not in output and "extra details" not in output
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "turn", "turn": 1, "frame_seq": 7, "t": "unknown"},
+        {"type": "timing", "turn": 1, "index": 1, "command": None},
+    ],
+)
+def test_replay_reports_corrupt_tail_before_formatting_errors(tmp_path, capsys, record):
+    path = tmp_path / "corrupt.jsonl"
+    path.write_text('{"type":"session"}\n' + json.dumps(record) + '\n{"type":\n', encoding="utf-8")
+
+    assert main(["replay", str(path)]) == 1
+    captured = capsys.readouterr()
+    assert "cannot replay" in captured.err and "line 3" in captured.err
+    assert not captured.out
+
+
+def test_replay_recognizes_complete_records_even_if_none_are_printed(tmp_path, capsys):
+    path = tmp_path / "interrupted.jsonl"
+    path.write_bytes(b'{"type":"decision"}\n{"type":')
+    assert main(["replay", str(path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == f"replay {path}\n"
+    assert "warning:" in captured.err and "line 2" in captured.err
+
+
+def test_replay_preserves_run_done_summary_output(tmp_path, capsys):
+    path = tmp_path / "summaries.jsonl"
+    records = [
+        {"type": "run_done", "t": 1, "status": "done", "summary": "finished", "error": "unused"},
+        {"type": "run_done", "t": 2, "status": "error", "summary": "", "error": "timeout"},
+        {"type": "run_done", "t": 3, "status": "stopped", "summary": ""},
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    assert main(["replay", str(path)]) == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "[  1.000] done: finished",
+        "[  2.000] error: ",
+        "[  3.000] stopped: ",
+    ]
