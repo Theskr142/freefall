@@ -2134,8 +2134,11 @@ class Brain:
                 failed = disp_task.done() and not disp_task.cancelled() and disp_task.exception() is exc
                 self._model_failed = not failed
                 detail = error_text(exc, limit=500)
-                self.print(f"provider error: {detail[:300]}")
-                self._log("provider_error", error=detail)
+                # A dispatcher failure is the computer's (Windows refusing
+                # SendInput, say), not the model's: the line says which.
+                label, event = ("action failed", "action_error") if failed else ("provider error", "provider_error")
+                self.print(f"{label}: {detail[:300]}")
+                self._log(event, error=detail)
             stopped = True
             children = [reader, disp_task, *assessments, *watchers]
             for child in children:
