@@ -135,10 +135,17 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
             }
             PlannedEvent::Unicode { text } => {
                 let typed = keys::typed(text);
-                let last_char = typed.iter().rposition(|p| matches!(p, keys::Typed::Unit(_)));
+                let is_char = |p: &keys::Typed| matches!(p, keys::Typed::Unit(_));
+                let first_char = typed.iter().position(is_char);
+                let last_char = typed.iter().rposition(is_char);
                 for (i, piece) in typed.into_iter().enumerate() {
+                    if i > 0 && Some(i) == first_char {
+                        out.push(Msg::Sleep { ms: LEADING_KEYS_MS });
+                    }
                     match piece {
-                        keys::Typed::Key(vk) if Some(i) < last_char => out.push(Msg::TypedKey { vk }),
+                        keys::Typed::Key(vk) if first_char < Some(i) && Some(i) < last_char => {
+                            out.push(Msg::TypedKey { vk });
+                        }
                         keys::Typed::Key(vk) => {
                             out.push(Msg::Key { msg: WM_KEYDOWN, vk });
                             out.push(Msg::Key { msg: WM_KEYUP, vk });
@@ -153,7 +160,12 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     Ok(out)
 }
 
-/// The messages (msg, wParam, lParam) of a Return or Tab with more text behind it.
+/// How long an app gets to take the Returns and Tabs a text starts with, before
+/// the first character is posted behind them. They stay ordinary keys: a key
+/// from the line before can still be waiting, and its character has to come first.
+const LEADING_KEYS_MS: u64 = 50;
+
+/// The messages (msg, wParam, lParam) of a Return or Tab inside a text.
 /// An app makes the character of a posted key only when it takes the key, and
 /// that character goes behind everything already posted: "a\nb" arrived as
 /// "ab\n". So the character is posted here, in its place, and the key carries
@@ -307,13 +319,17 @@ mod tests {
     #[test]
     fn unicode_newlines_and_tabs_emit_key_messages() {
         let got = messages(&[PlannedEvent::Unicode {
-            text: "a\r\n\tb\n".into(),
+            text: "\ta\r\n\tb\n".into(),
         }])
         .unwrap();
         let key = |msg, vk| Msg::Key { msg, vk };
         assert_eq!(
             got,
             vec![
+                // The app may still have the line before: an ordinary key, and time to take it.
+                key(WM_KEYDOWN, keys::VK_TAB),
+                key(WM_KEYUP, keys::VK_TAB),
+                Msg::Sleep { ms: LEADING_KEYS_MS },
                 Msg::Char { unit: b'a' as u16 },
                 Msg::TypedKey { vk: keys::VK_RETURN },
                 Msg::TypedKey { vk: keys::VK_TAB },
