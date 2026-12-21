@@ -4,9 +4,9 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
-| [#2649](https://github.com/walidboulanouar/freefall/pull/2649) | ebbfda3a | [Awaiting checks](./2649/README.md) |
+| [#2649](https://github.com/walidboulanouar/freefall/pull/2649) | ebbfda3a | [Review needed](./2649/README.md) |
 | [#2635](https://github.com/walidboulanouar/freefall/pull/2635) | 3728c287 | [No new test failures](./2635/README.md) |
-| [#2623](https://github.com/walidboulanouar/freefall/pull/2623) | c705be03 | [Awaiting checks](./2623/README.md) |
+| [#2623](https://github.com/walidboulanouar/freefall/pull/2623) | c705be03 | [No new test failures](./2623/README.md) |
 | [#2621](https://github.com/walidboulanouar/freefall/pull/2621) | bb92e04f | [No new test failures](./2621/README.md) |
 | [#2609](https://github.com/walidboulanouar/freefall/pull/2609) | 6785821f | [No new test failures](./2609/README.md) |
 | [#2607](https://github.com/walidboulanouar/freefall/pull/2607) | 54edf6f4 | [No new test failures](./2607/README.md) |
@@ -194,7 +194,7 @@ Each report covers the commit shown and links to its job logs.
 | [#473](https://github.com/walidboulanouar/freefall/pull/473) | 753fb353 | [No new test failures](./473/README.md) |
 | [#468](https://github.com/walidboulanouar/freefall/pull/468) | ed528fbe | [No new test failures](./468/README.md) |
 | [#467](https://github.com/walidboulanouar/freefall/pull/467) | 68d7cf32 | [Review needed](./467/README.md) |
-| [#466](https://github.com/walidboulanouar/freefall/pull/466) | e4e3d71e | [Awaiting checks](./466/README.md) |
+| [#466](https://github.com/walidboulanouar/freefall/pull/466) | e4e3d71e | [No new test failures](./466/README.md) |
 | [#465](https://github.com/walidboulanouar/freefall/pull/465) | 914a1757 | [No new test failures](./465/README.md) |
 | [#459](https://github.com/walidboulanouar/freefall/pull/459) | 4ce67069 | [No new test failures](./459/README.md) |
 | [#457](https://github.com/walidboulanouar/freefall/pull/457) | 84d3ea1f | [No new test failures](./457/README.md) |
