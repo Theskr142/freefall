@@ -196,6 +196,7 @@ fn dry_run_explains_takeover_without_logging_the_command() {
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
+    assert_eq!(*h.window_queries.borrow(), 0);
     assert_eq!(brain.expect("media")["seq"], json!(1));
     let meta = brain.expect("media.frame.meta");
     assert_eq!((meta["width"].clone(), meta.get("region")), (json!(1280), None));
@@ -224,6 +225,36 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     assert_eq!(r[5]["error"], json!("no_target_app"));
     assert!(h.posted.borrow().is_empty(), "dry-run never posts");
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
+}
+
+#[test]
+fn changing_only_the_truncation_flag_publishes_a_new_element_table() {
+    use freefall_client_core::privacy::MAX_ELEMENTS;
+
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut capture = || {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    let item = button("Next", [10, 10, 30, 20], true);
+    h.tree.borrow_mut().resize(MAX_ELEMENTS, item.clone());
+    let first = capture();
+    assert!(first.get("truncated").is_none());
+
+    h.tree.borrow_mut().push(item);
+    let more = capture();
+    assert_eq!(more["truncated"], true);
+    assert_eq!(more["elements"], first["elements"]);
+    assert_ne!(more["table"], first["table"]);
+    assert_eq!(capture()["unchanged"], true);
+
+    h.tree.borrow_mut().pop();
+    let fewer = capture();
+    assert_eq!(fewer["elements"], first["elements"]);
+    assert!(fewer.get("truncated").is_none());
+    assert_ne!(fewer["table"], more["table"]);
 }
 
 #[test]
@@ -342,6 +373,7 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     brain.expect("media");
     brain.expect("media.frame.meta");
     assert_eq!(brain.expect("ax.elements")["unchanged"], json!(true));
+    assert_eq!(*h.window_queries.borrow(), 2);
 
     let el = |n| json!({"table": "t1", "n": n});
     let r = command(
