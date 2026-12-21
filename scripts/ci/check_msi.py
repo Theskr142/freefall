@@ -16,7 +16,9 @@ what the sources say. It fails unless the package has:
   - the Start menu entry "Freefall" running freefall.cmd;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
-  - the upgrade code of every earlier release, so it upgrades in place.
+  - the upgrade code of every earlier release, so it upgrades in place;
+  - an Upgrade row that also replaces an installed build of the same version:
+    community builds share upstream's version number.
 On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 (msitools).
 
@@ -59,7 +61,11 @@ TABLES = (
     "InstallUISequence",
     "CustomAction",
     "Property",
+    "Upgrade",
 )
+# Upgrade.Attributes bits.
+ONLY_DETECT = 0x002  # finds the installed product, does not remove it
+VERSION_MAX_INCLUSIVE = 0x200
 VC_RUNTIME = re.compile(r"^(vcruntime\d+(_\d+)?|msvcp\d+(_\w+)?|vccorlib\d+|concrt\d+)\.dll$", re.IGNORECASE)
 
 Table = list[dict[str, str]]
@@ -247,6 +253,15 @@ def problems(tables: dict[str, Table]) -> list[str]:
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
         out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
+
+    if not any(
+        u.get("UpgradeCode", "").upper() == UPGRADE_CODE
+        and u.get("VersionMax")
+        and u["VersionMax"] == props.get("ProductVersion")
+        and int(u.get("Attributes") or 0) & (VERSION_MAX_INCLUSIVE | ONLY_DETECT) == VERSION_MAX_INCLUSIVE
+        for u in tables.get("Upgrade", [])
+    ):
+        out.append("Upgrade table: an installed build of the same version would stay next to this one")
     return out
 
 
