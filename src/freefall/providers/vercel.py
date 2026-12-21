@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator, Sequence
 from ..commands import quote
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import FINISHED_REASONS, Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
@@ -121,8 +121,7 @@ class VercelProvider(OpenAICompatibleProvider):
                     fn = tc.get("function") or {}
                     slot["name"] += fn.get("name") or ""
                     slot["arguments"] += fn.get("arguments") or ""
-                if choice.get("finish_reason") in FINISHED_REASONS:
-                    self.timing.finished = True
+                self.timing.mark_stop(choice.get("finish_reason"))
                 if choice.get("finish_reason") == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")

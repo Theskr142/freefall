@@ -355,18 +355,25 @@ def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
 
 
-def _ended_early(timing, parser: LineParser, mouse_held: bool = False) -> bool:
+def _ended_early(timing, parser: LineParser, mouse_held: bool = False, rejected: bool = False) -> bool:
     """The reply did not end normally (no stop event, or one for another
     reason than a finished reply), and the unfinished last line in `parser`
     would act: a command that changes something, or a `move` while a mouse
     button is held, which extends the drag. Parsed on a copy, so the real
-    parser's line count and prose stay as they are when the line does not run."""
+    parser's line count and prose stay as they are when the line does not run.
+
+    When the service stopped the reply for its content, also a line that would
+    not run anyway and be quoted back to the model as rejected (a filter often
+    cuts inside a quoted text) or as skipped after a `rejected` line."""
     if getattr(timing, "finished", None) is not False or not parser.buffer.strip():
         return False
     probe = replace(parser, prose=[])
-    return any(
-        isinstance(p, Command) and (p.verb in MUTATING or p.verb == "move" and mouse_held) for p in probe.flush()
-    )
+    for p in probe.flush():
+        if isinstance(p, Command) and (p.verb in MUTATING or p.verb == "move" and mouse_held):
+            return True
+        if not timing.may_resend and (rejected or isinstance(p, Rejected)):
+            return True
+    return False
 
 
 class FrameSource(Protocol):
@@ -1973,7 +1980,7 @@ class Brain:
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."
                     )
-                elif _ended_early(getattr(self.provider, "timing", None), parser, mouse_held):
+                elif _ended_early(getattr(self.provider, "timing", None), parser, mouse_held, rejected):
                     # The stream closed before its stop event, or the reply was
                     # stopped for another reason (a content filter): it may have
                     # been cut anywhere, so an unfinished last line that acts
@@ -1984,10 +1991,19 @@ class Brain:
                     parser.buffer = ""
                     self.print(f"reply ended early: {cut[:80]!r} did not run")
                     self._log("reply_ended_early", turn=turn, raw=cut)
-                    self.feedback.append(
-                        f"Your reply ended before it was finished, so its last line {cut[:80]!r} did not run. "
-                        "Resend that command if it is still needed."
-                    )
+                    if self.provider.timing.may_resend:
+                        self.feedback.append(
+                            f"Your reply ended before it was finished, so its last line {cut[:80]!r} did not run. "
+                            "Resend that command if it is still needed."
+                        )
+                    else:
+                        # Stopped for its content: never ask for that line
+                        # again, and do not quote it back.
+                        self.feedback.append(
+                            "The model service stopped your last reply before it was finished, so its unfinished "
+                            "last line did not run. Do not write that line again. Look at the new screenshot and "
+                            "continue the task another way."
+                        )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)

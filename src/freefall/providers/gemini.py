@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import FINISHED_REASONS, Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
 def default_thinking(model: str) -> dict | None:
@@ -141,8 +141,7 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
-                        if cand.get("finishReason") in FINISHED_REASONS:
-                            self.timing.finished = True
+                        self.timing.mark_stop(cand.get("finishReason"))
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                     usage = ev.get("usageMetadata")

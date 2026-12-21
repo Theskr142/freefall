@@ -164,6 +164,11 @@ def unreadable_reply(exc: BaseException) -> bool:
 # and Gemini finishReason. The token limit ("length", "MAX_TOKENS") is reported
 # as `truncated` instead; any other reason means the reply was cut short.
 FINISHED_REASONS = frozenset({"stop", "tool_calls", "function_call", "STOP"})
+# Stop reasons of a reply that failed for a technical reason: writing the same
+# line again is fine, as after a dropped stream. Every other reason counts as
+# the service stopping the reply because of its content (content_filter,
+# SAFETY, RECITATION, one not known here): the model is not asked for it again.
+FAILED_REASONS = frozenset({"insufficient_system_resource", "error"})
 
 
 @dataclass
@@ -185,6 +190,19 @@ class StreamTiming:
     # the reply was stopped for another reason (a content filter, an aborted
     # request), so the loop does not run an unfinished last line that acts.
     finished: bool | None = None
+    # The stop reason, as sent. None: the stream closed without one.
+    stop_reason: str | None = None
+
+    def mark_stop(self, reason: object) -> None:
+        if isinstance(reason, str) and reason:
+            self.stop_reason = reason
+            if reason in FINISHED_REASONS:
+                self.finished = True
+
+    @property
+    def may_resend(self) -> bool:
+        """May the model be asked to write its unfinished last line again?"""
+        return self.stop_reason is None or self.stop_reason in FAILED_REASONS
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

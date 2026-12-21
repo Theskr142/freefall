@@ -3,7 +3,8 @@ finish_reason, no finishReason) may have been cut anywhere: `click 640 300`
 cut to `click 640 3`, or `press #12` cut to `press #1`, is a valid command the
 model never meant. The finished lines still run; the unfinished last line runs
 only when it does not act. A reply that did send its stop event still runs a
-last line without a newline, as before."""
+last line without a newline, as before. The model is asked to resend the line
+after a dropped stream, and never after a content filter stopped the reply."""
 
 import asyncio
 import json
@@ -99,6 +100,7 @@ def test_a_reply_that_ends_early_does_not_run_its_cut_last_line(mock, monkeypatc
     assert ("reply_ended_early", {"turn": 1, "raw": "click 640 3"}) in logged
     assert len(told) == 2
     assert "ended before it was finished" in told[1] and "'click 640 3' did not run" in told[1]
+    assert "Resend that command if it is still needed" in told[1]  # a dropped stream: the line may be sent again
     assert result.summary == "ok"  # turn 2's done ran
 
 
@@ -138,20 +140,82 @@ def test_a_reply_that_ends_early_before_any_newline_runs_nothing(mock, monkeypat
     "spec, reason",
     [
         ("openrouter:some/model", "content_filter"),
-        ("ollama:some-model", "insufficient_system_resource"),
         ("vercel:google/gemini-3.1-flash-lite", "content_filter"),
         ("gemini:gemini-3.1-flash-lite", "SAFETY"),
         ("gemini:gemini-3.1-flash-lite", "RECITATION"),
+        ("gemini:gemini-3.1-flash-lite", "PROHIBITED_CONTENT"),
         ("gemini:gemini-3.1-flash-lite", "OTHER"),
+        ("openrouter:some/model", "a_reason_not_known_here"),
     ],
 )
-def test_a_reply_stopped_for_another_reason_does_not_run_its_cut_last_line(mock, monkeypatch, spec, reason):
-    """A stop event that is not a finished reply (a content filter, an aborted
-    request) also leaves the last line unfinished."""
+def test_a_reply_stopped_for_its_content_is_not_asked_for_again(mock, monkeypatch, spec, reason):
+    """A content filter also leaves the last line unfinished: it does not run,
+    and the model is neither asked to resend it nor shown it again."""
     _, backend, logged, told = run(mock, monkeypatch, spec, TEXT, ended_early=False, reason=reason)
     assert _clicks(backend) == 1
     assert ("reply_ended_early", {"turn": 1, "raw": "click 640 3"}) in logged
-    assert "ended before it was finished" in told[1]
+    assert "stopped your last reply" in told[1] and "Do not write that line again" in told[1]
+    assert "Resend" not in told[1] and "'click 640 3'" not in told[1]
+
+
+FILTERS = [
+    ("openrouter:some/model", "content_filter"),
+    ("vercel:google/gemini-3.1-flash-lite", "content_filter"),
+    ("gemini:gemini-3.1-flash-lite", "SAFETY"),
+]
+
+
+@pytest.mark.parametrize("spec, reason", FILTERS)
+@pytest.mark.parametrize("before", ["", "click 640 300\n"], ids=["alone", "after-a-click"])
+@pytest.mark.parametrize("last", ['type "zqx filtered', 'open "zqx filtered', 'task add "zqx filtered'])
+def test_a_line_a_filter_cut_inside_a_quote_is_not_quoted_back(mock, monkeypatch, spec, reason, before, last):
+    """The open quote makes it a rejected line, which is normally named to the model."""
+    _, backend, logged, told = run(mock, monkeypatch, spec, before + last, ended_early=False, reason=reason)
+    assert _clicks(backend) == (1 if before else 0)
+    assert ("reply_ended_early", {"turn": 1, "raw": last}) in logged
+    assert "Do not write that line again" in told[1]
+    assert "zqx" not in told[1] and "rejected" not in told[1] and "no valid command lines" not in told[1]
+
+
+@pytest.mark.parametrize("spec, reason", FILTERS)
+@pytest.mark.parametrize("last", ['say "zqx filtered', "say zqx filtered", "type zqx filtered"])
+def test_a_filtered_line_after_a_rejected_line_is_not_quoted_back(mock, monkeypatch, spec, reason, last):
+    """The finished rejected line is still named; the cut one is not listed as skipped."""
+    _, _, _, told = run(mock, monkeypatch, spec, f'type "open\n{last}', ended_early=False, reason=reason)
+    assert "rejected 'type \"open'" in told[1] and "Do not write that line again" in told[1]
+    assert "zqx" not in told[1]
+
+
+@pytest.mark.parametrize("spec", list(ADAPTERS))
+@pytest.mark.parametrize("ended_early", [True, False])
+def test_other_replies_still_name_a_rejected_last_line(mock, monkeypatch, spec, ended_early):
+    """A dropped stream and a normal stop: the model needs to know what was wrong."""
+    _, _, logged, told = run(mock, monkeypatch, spec, 'type "zqx cut', ended_early=ended_early)
+    assert "rejected 'type \"zqx cut'" in told[1] and "Do not write that line again" not in told[1]
+    assert not any(kind == "reply_ended_early" for kind, _ in logged)
+
+
+@pytest.mark.parametrize("spec", ["openrouter:some/model", "vercel:google/gemini-3.1-flash-lite"])
+@pytest.mark.parametrize("reason", ["insufficient_system_resource", "error", ""])
+def test_a_reply_that_failed_for_a_technical_reason_may_be_resent(mock, monkeypatch, spec, reason):
+    """The host ran out of resources, or sent an empty reason: like a dropped
+    stream, the model may write the line again."""
+    env, deltas, stop, _ = ADAPTERS[spec]
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        first = len(calls) == 1
+        return body(deltas(TEXT if first else 'done "ok"\n') + stop(reason if first else "stop"), done=True)
+
+    mock(handler)
+    brain, _, backend, _ = _live(TEXT, max_turns=2)
+    brain.provider = get_provider(spec, cfg_with(monkeypatch, **env))
+    asyncio.run(brain.run("click the button"))
+    told = calls[1].content.decode()
+    assert _clicks(backend) == 1
+    assert "'click 640 3' did not run" in told and "Resend that command if it is still needed" in told
+    assert "Do not write that line again" not in told
 
 
 @pytest.mark.parametrize("reason", ["stop", "tool_calls", "function_call"])
