@@ -17,8 +17,9 @@ pub const RATE: u32 = 24_000;
 /// A push to talk longer than this is cut here (the brain's MAX_TALK_S is 120).
 pub const MAX_TALK: Duration = Duration::from_secs(110);
 
-/// Samples captured since the last read, and whether the source has ended
-/// (a file played out, a microphone that failed).
+/// Samples captured since the last read, and whether the source has ended (a
+/// file played out). A microphone that fails is an error, never an end: what
+/// was said is cut off.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Chunk {
     pub samples: Vec<i16>,

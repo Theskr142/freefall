@@ -120,11 +120,16 @@ fn run(extra: &[&str], finishes: bool, hooks: RunHooks) -> Run {
     let result = run_with_output("fixture", &args, backends, hooks, |l| lines.push(l));
     let took = start.elapsed();
     let grabs = *handles.grabs.borrow();
+    let mut seen: Vec<Seen> = log.try_iter().collect();
+    if seen.contains(&Seen::Connected) {
+        // The connection is closed: the brain reads what is left and ends.
+        seen.extend(log.iter());
+    }
     Run {
         result,
         lines,
         grabs,
-        seen: log.try_iter().collect(),
+        seen,
         took,
     }
 }
@@ -188,6 +193,42 @@ fn escape_twice_cancels_while_talking() {
     );
     assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
     assert!(run.took < Duration::from_secs(5), "{:?}", run.took);
+}
+
+/// A microphone that gives 20 ms of sound `reads` times and then fails.
+fn failing_mic(reads: u32) -> RunHooks {
+    let mut left = reads;
+    let source: voice::AudioSource = Box::new(move || {
+        if left == 0 {
+            return Err("microphone: unplugged.".into());
+        }
+        left -= 1;
+        let samples = vec![1000; 480];
+        Ok(voice::Chunk { samples, done: false })
+    });
+    let (_, nothing_typed) = channel();
+    RunHooks {
+        mic: Some(Box::new(move || Ok(source))),
+        control: Some(voice::Control::from(nothing_typed)),
+        ..RunHooks::fake()
+    }
+}
+
+#[test]
+fn a_microphone_that_fails_while_talking_starts_nothing_and_says_why() {
+    let run = run(&["--voice", "--seconds", "2"], true, failing_mic(5));
+    let error = run.result.unwrap_err();
+    assert!(error.starts_with("microphone: unplugged."), "{error}");
+    assert!(error.contains("nothing was started"), "{error}");
+    assert!(run.seen.iter().any(|s| matches!(s, Seen::Audio(_))), "{:?}", run.seen);
+    assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+}
+
+#[test]
+fn a_microphone_that_fails_ends_live_and_says_why() {
+    let run = run(&["--live", "--seconds", "20"], true, failing_mic(5));
+    assert_eq!(run.result, Err("microphone: unplugged.".into()), "{:?}", run.lines);
+    assert!(run.took < LIMIT, "{:?}", run.took);
 }
 
 #[test]

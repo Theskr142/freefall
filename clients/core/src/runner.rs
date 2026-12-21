@@ -503,6 +503,8 @@ fn talk<T: Transport>(
     control: Option<&Control>,
     output: &mut impl FnMut(String),
 ) -> Result<(), String> {
+    // Half a sentence is not a task: the brain drops what it got when this run ends.
+    let mut source = || source().map_err(|e| format!("{e} What you said was cut off, so nothing was started."));
     let start = Instant::now();
     let (mut samples, mut peak) = (0usize, 0f32);
     let mut last_frame = Duration::ZERO;
