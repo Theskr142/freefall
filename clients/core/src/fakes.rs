@@ -94,6 +94,7 @@ impl Accessibility for FakeAccessibility {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
             AxAction::Insert(_) => "ax-insert",
+            AxAction::Replace(_) => "ax-value",
         })
     }
 }

@@ -108,7 +108,7 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
             }
             PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
                 if MODIFIER_NAMES.contains(&key.to_ascii_lowercase().as_str()) {
-                    return Err("bad_command: shortcuts with modifiers need drive mode on Windows".into());
+                    return Err("background_modifiers: shortcuts with modifiers need drive mode on Windows".into());
                 }
                 let vk = match keys::virtual_key(key)? {
                     Vk::Code(vk) => vk,
@@ -227,7 +227,11 @@ mod tests {
             PlannedEvent::KeyDown { key: "control".into() },
             PlannedEvent::KeyDown { key: "s".into() },
         ];
-        assert!(messages(&ev).unwrap_err().contains("drive mode"));
+        let e = messages(&ev).unwrap_err();
+        assert!(
+            e.starts_with("background_modifiers:") && e.contains("drive mode"),
+            "{e}"
+        );
     }
 
     #[test]

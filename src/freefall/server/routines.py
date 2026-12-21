@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..brain.loop import RunResult
 from ..clock import ActionTiming
 from ..tasks.routines import Routine, RoutineError
+from ..platforms import resolve_platform
 from .dispatch import recoverable
 
 
@@ -120,7 +121,7 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         if error:
             # The ordinary dispatcher waits for a newer frame on stale_target.
             # Only explicit, unposted refusals can hand off to the planner.
-            if error == "stale_target" or recoverable(error, session.mode):
+            if error == "stale_target" or recoverable(error, session.mode, resolve_platform(session.platform)):
                 return None
             return RunResult("stopped", "routine action failed")
         if index < len(routine.steps) and not brain.cfg.dry_run:
