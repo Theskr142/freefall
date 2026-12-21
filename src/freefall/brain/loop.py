@@ -377,11 +377,16 @@ class Printer:
         self.out = out or sys.stdout
 
     def __call__(self, msg: str) -> None:
-        self.out.write(f"[{self.clock.now():7.3f}] {msg}\n")
-        self.out.flush()
+        self.raw(f"[{self.clock.now():7.3f}] {msg}")
 
     def raw(self, msg: str) -> None:
-        self.out.write(msg + "\n")
+        line = msg + "\n"
+        try:
+            self.out.write(line)
+        except UnicodeEncodeError:
+            # A redirected Windows stream can use a legacy code page.
+            encoding = getattr(self.out, "encoding", None) or "ascii"
+            self.out.write(line.encode(encoding, errors="backslashreplace").decode(encoding))
         self.out.flush()
 
 

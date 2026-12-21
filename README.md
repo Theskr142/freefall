@@ -249,6 +249,8 @@ freefall run --dry-run --text "search for Jev in the browser" \
   --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
 ```
 
+When you redirect `freefall run` on Windows, characters the output encoding can't represent appear as escapes such as `\u4e2d` for `中`. The request, commands and saved run log keep the original text.
+
 When the dry run looks right, go live. Freefall asks you to confirm first. Press **Esc twice** within one second to stop everything; touching the mouse or keyboard pauses the agent.
 
 ```bash
