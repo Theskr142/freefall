@@ -39,15 +39,15 @@ fn main() {
 mod app {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::sync::{Arc, Mutex};
 
     use freefall_client_core::owner::{self, Place};
     use freefall_windows::brain::{self, StartedBrain};
+    use freefall_windows::runs::{Client, Runs, Start};
     use freefall_windows::tray as t;
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
@@ -67,6 +67,7 @@ mod app {
     // Edit control messages (winuser.h), without the Win32_UI_Controls feature.
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
+    const EM_SETLIMITTEXT: u32 = 0x00C5;
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_EVENT: u32 = WM_APP + 2;
     /// The timer that retries adding the notification area icon.
@@ -113,12 +114,40 @@ mod app {
         },
         BrainFailed(String),
         Line(String),
-        Consent {
-            question: String,
-            args: Vec<String>,
-            kind: t::Kind,
-        },
-        Done(String),
+        Consent(Consent),
+        /// The request with this number is over.
+        Done(u64, String),
+    }
+
+    /// A request whose connection check passed: what to ask, and what a yes
+    /// starts, on the brain the question names.
+    struct Consent {
+        number: u64,
+        question: String,
+        url: String,
+        token: Option<String>,
+        args: Vec<String>,
+        kind: t::Kind,
+    }
+
+    /// A client process the tray started.
+    struct Process {
+        child: Child,
+        /// Enter ends a talk or Live, yes/no answers a confirmation.
+        input: Option<ChildStdin>,
+    }
+
+    impl Client for Process {
+        fn kill(&mut self) {
+            let _ = self.child.kill();
+        }
+        fn ended(&mut self) -> Option<Option<i32>> {
+            match self.child.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => Some(status.code()),
+                Err(_) => Some(None),
+            }
+        }
     }
 
     struct App {
@@ -131,9 +160,10 @@ mod app {
         url: Option<String>,
         token: Option<String>,
         status: String,
-        running: Arc<Mutex<Option<Child>>>,
-        /// The running client's stdin: Enter ends a talk or Live, yes/no answers a confirmation.
-        stdin: Arc<Mutex<Option<ChildStdin>>>,
+        /// The one request at a time, from its press to the end of its client.
+        runs: Runs<Process>,
+        /// The latest request's number.
+        request: u64,
         /// What the running client does (Talk and Live toggle their buttons).
         active: Option<t::Kind>,
         /// On a brain this tray did not start, which its saved Settings miss.
@@ -213,8 +243,8 @@ mod app {
     /// The app state, or None while it is already in use: Windows calls the
     /// window procedure again from inside our own calls (an edit control's
     /// WM_COMMAND notification during EM_REPLACESEL, a modal MessageBox's
-    /// loop). Those nested messages are not ones the tray acts on; events
-    /// that arrive meanwhile wait in the channel (see the consent box).
+    /// loop). Those nested messages are not ones the tray acts on. The consent
+    /// question is asked outside it, so Stop, Quit and Settings work meanwhile.
     fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
     }
@@ -497,11 +527,30 @@ mod app {
         cmd
     }
 
+    /// Start `cmd` as a client that Stop can reach. Its output comes back
+    /// apart, so reading it does not hold up a Stop.
+    fn spawn(cmd: &mut Command, keep_input: bool) -> io::Result<(Process, ChildStdout, ChildStderr)> {
+        let mut child = cmd.spawn()?;
+        let input = child.stdin.take().filter(|_| keep_input);
+        match (child.stdout.take(), child.stderr.take()) {
+            (Some(out), Some(err)) => Ok((Process { child, input }, out, err)),
+            _ => {
+                let _ = child.kill();
+                Err(io::Error::other("its output cannot be read"))
+            }
+        }
+    }
+
+    const STOPPED_FIRST: &str = "Stopped before the task started: nothing was shared.";
+
     /// First a connection check, which names where the screen goes; the
     /// window then asks, and only a yes starts the run.
+    #[allow(clippy::too_many_arguments)] // everything one request carries
     fn check_then_ask(
         hwnd: isize,
         send: Sender<Event>,
+        runs: Runs<Process>,
+        number: u64,
         url: String,
         token: Option<String>,
         args: Vec<String>,
@@ -509,74 +558,88 @@ mod app {
         kind: t::Kind,
     ) {
         std::thread::spawn(move || {
-            let out = client(&["--brain".into(), url.clone()], &token, &url).output();
-            let ev = match out {
-                Ok(o) if o.status.success() => {
-                    let text = String::from_utf8_lossy(&o.stdout).to_string();
-                    let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
-                    Event::Consent {
-                        question: t::consent_question(&who, &private, kind, token.is_none()),
-                        args,
-                        kind,
+            let mut cmd = client(&["--brain".into(), url.clone()], &token, &url);
+            let mut pipes = None;
+            let started = runs.check(number, || {
+                let (process, out, err) = spawn(&mut cmd, false)?;
+                pipes = Some((out, err));
+                Ok(process)
+            });
+            let done = match (started, pipes) {
+                (Start::Started, Some((mut out, mut err))) => {
+                    let errors = std::thread::spawn(move || {
+                        let mut bytes = Vec::new();
+                        let _ = err.read_to_end(&mut bytes);
+                        bytes
+                    });
+                    let mut bytes = Vec::new();
+                    let _ = out.read_to_end(&mut bytes);
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    let errors = errors.join().unwrap_or_default();
+                    let code = runs.wait(number);
+                    if runs.stopped(number) {
+                        STOPPED_FIRST.into()
+                    } else if code == Some(0) {
+                        let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
+                        let consent = Consent {
+                            number,
+                            question: t::consent_question(&who, &private, kind, token.is_none()),
+                            url,
+                            token,
+                            args,
+                            kind,
+                        };
+                        return post(hwnd, Event::Consent(consent), &send);
+                    } else {
+                        format!(
+                            "The connection check failed: {text}{}",
+                            String::from_utf8_lossy(&errors)
+                        )
                     }
                 }
-                Ok(o) => Event::Done(format!(
-                    "The connection check failed: {}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )),
-                Err(e) => Event::Done(format!("Cannot start freefall-windows.exe next to the tray: {e}")),
+                (Start::Failed(e), _) => format!("Cannot start freefall-windows.exe next to the tray: {e}"),
+                _ => STOPPED_FIRST.into(),
             };
-            post(hwnd, ev, &send);
+            runs.give_up(number);
+            post(hwnd, Event::Done(number, done), &send);
         });
     }
 
-    fn run_task(
-        hwnd: isize,
-        send: Sender<Event>,
-        url: String,
-        token: Option<String>,
-        args: Vec<String>,
-        slot: Arc<Mutex<Option<Child>>>,
-        input: Arc<Mutex<Option<ChildStdin>>>,
-    ) {
+    fn run_task(hwnd: isize, send: Sender<Event>, runs: Runs<Process>, c: Consent) {
         std::thread::spawn(move || {
-            let mut child = match client(&args, &token, &url).spawn() {
-                Ok(c) => c,
-                Err(e) => return post(hwnd, Event::Done(format!("cannot start the client: {e}")), &send),
-            };
-            *input.lock().unwrap() = child.stdin.take();
-            let out = child.stdout.take();
-            let err = child.stderr.take();
-            *slot.lock().unwrap() = Some(child);
-            let s2 = send.clone();
-            let errs = std::thread::spawn(move || {
-                if let Some(e) = err {
-                    for l in BufReader::new(e).lines().map_while(Result::ok) {
-                        post(hwnd, Event::Line(l), &s2);
+            let mut cmd = client(&c.args, &c.token, &c.url);
+            let mut pipes = None;
+            let started = runs.run(c.number, || {
+                let (process, out, err) = spawn(&mut cmd, true)?;
+                pipes = Some((out, err));
+                Ok(process)
+            });
+            let done = match (started, pipes) {
+                (Start::Started, Some((out, err))) => {
+                    let s2 = send.clone();
+                    let errs = std::thread::spawn(move || {
+                        for l in BufReader::new(err).lines().map_while(Result::ok) {
+                            post(hwnd, Event::Line(l), &s2);
+                        }
+                    });
+                    for l in BufReader::new(out).lines().map_while(Result::ok) {
+                        post(hwnd, Event::Line(l), &send);
+                    }
+                    let _ = errs.join();
+                    // Stop reaches the client until it has ended.
+                    match runs.wait(c.number) {
+                        Some(0) => "Done.".to_string(),
+                        Some(1) => {
+                            "Stopped (the brain stopped the task, time ran out, or it failed: see above).".into()
+                        }
+                        Some(code) => format!("The client exited with code {code}."),
+                        None => "Stopped.".into(),
                     }
                 }
-            });
-            if let Some(o) = out {
-                for l in BufReader::new(o).lines().map_while(Result::ok) {
-                    post(hwnd, Event::Line(l), &send);
-                }
-            }
-            let _ = errs.join();
-            let code = slot
-                .lock()
-                .unwrap()
-                .take()
-                .and_then(|mut c| c.wait().ok())
-                .and_then(|s| s.code());
-            input.lock().unwrap().take();
-            let done = match code {
-                Some(0) => "Done.".to_string(),
-                Some(1) => "Stopped (the brain stopped the task, time ran out, or it failed: see above).".into(),
-                Some(c) => format!("The client exited with code {c}."),
-                None => "Stopped.".into(),
+                (Start::Failed(e), _) => format!("cannot start the client: {e}"),
+                _ => STOPPED_FIRST.into(),
             };
-            post(hwnd, Event::Done(done), &send);
+            post(hwnd, Event::Done(c.number, done), &send);
         });
     }
 
@@ -636,10 +699,27 @@ mod app {
         }
     }
 
+    /// Add a line to the log. Past `t::LOG_MAX` the oldest lines go.
     fn append_log(task: HWND, line: &str) {
         let log = item(task, ID_LOG);
-        let len = unsafe { GetWindowTextLengthW(log) } as usize;
-        let s = wide(&format!("{line}\r\n"));
+        let s = wide(&format!("{}\r\n", t::log_line(line)));
+        let mut len = unsafe { GetWindowTextLengthW(log) } as usize;
+        if len + s.len() > t::LOG_MAX {
+            let mut text = vec![0u16; len + 1];
+            let n = unsafe { GetWindowTextW(log, &mut text) } as usize;
+            let cut = t::log_cut(&text[..n]);
+            let none = [0u16];
+            unsafe {
+                SendMessageW(log, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(cut as isize)));
+                SendMessageW(
+                    log,
+                    EM_REPLACESEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(none.as_ptr() as isize)),
+                );
+                len = GetWindowTextLengthW(log) as usize;
+            }
+        }
         unsafe {
             SendMessageW(log, EM_SETSEL, Some(WPARAM(len)), Some(LPARAM(len as isize)));
             SendMessageW(log, EM_REPLACESEL, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
@@ -669,6 +749,25 @@ mod app {
                 None,
                 None,
             )
+        }
+    }
+
+    /// The log. An edit control takes 30,000 characters unless told
+    /// otherwise, and then ignores every further line without a word.
+    unsafe fn log_box(hwnd: HWND) {
+        unsafe {
+            let log = control(
+                hwnd,
+                w!("EDIT"),
+                "",
+                WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32) | WS_BORDER | WS_VSCROLL,
+                12,
+                142,
+                728,
+                250,
+                ID_LOG,
+            );
+            SendMessageW(log, EM_SETLIMITTEXT, Some(WPARAM(2 * t::LOG_MAX)), Some(LPARAM(0)));
         }
     }
 
@@ -783,17 +882,7 @@ mod app {
                 18,
                 ID_STATUS,
             );
-            control(
-                hwnd,
-                w!("EDIT"),
-                "",
-                WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32) | WS_BORDER | WS_VSCROLL,
-                12,
-                142,
-                728,
-                250,
-                ID_LOG,
-            );
+            log_box(hwnd);
         }
     }
 
@@ -973,17 +1062,29 @@ mod app {
         nid.szTip[..tip.len()].copy_from_slice(&tip);
     }
 
+    /// Stop the request, wherever it is: its connection check, its question
+    /// or its client. No client starts for it after this.
     fn stop_task(app: &App) {
-        if let Some(c) = app.running.lock().unwrap().as_mut() {
-            let _ = c.kill();
+        if !app.runs.stop() || app.runs.tell(|_| ()).is_some() {
+            return;
+        }
+        // Not started yet: an open question is answered with No.
+        unsafe {
+            let question = GetLastActivePopup(app.task);
+            if question != app.task {
+                let _ = PostMessageW(Some(question), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0));
+            }
         }
     }
 
     /// One line to the running client: Enter ends a talk or Live, yes/no answers a confirmation.
     fn tell_client(app: &App, line: &str) -> bool {
-        let mut slot = app.stdin.lock().unwrap();
-        let Some(input) = slot.as_mut() else { return false };
-        writeln!(input, "{line}").and_then(|_| input.flush()).is_ok()
+        app.runs
+            .tell(|p| match p.input.as_mut() {
+                Some(input) => writeln!(input, "{line}").and_then(|_| input.flush()).is_ok(),
+                None => false,
+            })
+            .unwrap_or(false)
     }
 
     fn set_buttons(app: &App) {
@@ -1004,18 +1105,21 @@ mod app {
     /// Run, Talk or Live. Pressing Talk or Live again while it runs sends
     /// Enter to the client: the talk is sent, Live stops.
     fn start_request(app: &mut App, kind: t::Kind) {
-        if app.running.lock().unwrap().is_some() {
-            if kind != t::Kind::Text && app.active == Some(kind) {
-                tell_client(app, "");
-                if kind == t::Kind::Talk {
-                    append_log(app.task, "Sent; transcribing.");
-                    set_status(app, "Transcribing what you said...");
-                    app.active = None; // a second press does nothing more
-                    set_buttons(app);
-                }
-                return;
+        let running = app.runs.tell(|_| ()).is_some();
+        if running && kind != t::Kind::Text && app.active == Some(kind) {
+            tell_client(app, "");
+            if kind == t::Kind::Talk {
+                append_log(app.task, "Sent; transcribing.");
+                set_status(app, "Transcribing what you said...");
+                app.active = None; // a second press does nothing more
+                set_buttons(app);
             }
-            return append_log(app.task, "A task is running: stop it first.");
+            return;
+        }
+        // A double click, or a press while the connection check runs or the
+        // question is open, starts nothing more.
+        if app.runs.busy() {
+            return append_log(app.task, "A task is starting or running: stop it first.");
         }
         let Some(url) = app.url.clone() else {
             return append_log(app.task, "The brain is not ready yet.");
@@ -1037,6 +1141,8 @@ mod app {
             Ok(a) => a,
             Err(e) => return append_log(app.task, &e),
         };
+        let Some(number) = app.runs.begin() else { return };
+        app.request = number;
         append_log(
             app.task,
             &match kind {
@@ -1048,6 +1154,8 @@ mod app {
         check_then_ask(
             app.tray.0 as isize,
             app.send.clone(),
+            app.runs.clone(),
+            number,
             url,
             app.token.clone(),
             args,
@@ -1095,6 +1203,8 @@ mod app {
         unsafe {
             let _ = ShowWindow(app.settings, SW_HIDE);
         }
+        // A request made with the old settings ends here, started or not.
+        stop_task(app);
         // Stop our brain (dropping it stops it) and start one with the new settings.
         app.brain = None;
         app.url = None;
@@ -1129,43 +1239,48 @@ mod app {
             }
             // Only shown: confirmations are denied in this build.
             Event::Line(l) => append_log(app.task, &l),
-            Event::Consent { question, args, kind } => {
-                if ask(app.task, &question, MB_YESNO | MB_ICONQUESTION) {
-                    set_status(
-                        app,
-                        match kind {
-                            t::Kind::Talk => "Listening: speak, then press Send (or Ctrl+Alt+Space).",
-                            t::Kind::Live => "Live: talk to it; Stop Live or Esc twice ends it.",
-                            t::Kind::Text => "Running. Esc twice stops everything.",
-                        },
-                    );
-                    app.active = Some(kind);
-                    set_buttons(app);
-                    let url = app.url.clone().unwrap_or_default();
-                    run_task(
-                        app.tray.0 as isize,
-                        app.send.clone(),
-                        url,
-                        app.token.clone(),
-                        args,
-                        app.running.clone(),
-                        app.stdin.clone(),
-                    );
-                } else {
-                    append_log(app.task, "Not started: nothing was shared.");
-                }
-                // Events that came while the box was open were left in the channel.
-                unsafe {
-                    let _ = PostMessageW(Some(app.tray), WM_EVENT, WPARAM(0), LPARAM(0));
-                }
-            }
-            Event::Done(s) => {
+            Event::Done(number, s) => {
                 append_log(app.task, &s);
-                app.active = None;
-                set_buttons(app);
-                set_ready(app);
+                // The next request may already have its own buttons and status.
+                if number == app.request {
+                    app.active = None;
+                    set_buttons(app);
+                    // Not while the brain restarts, after a Settings save.
+                    if app.url.is_some() {
+                        set_ready(app);
+                    }
+                }
             }
+            // Asked outside `with_app` (see WM_EVENT).
+            Event::Consent(_) => {}
         }
+    }
+
+    /// Ask, and start the client on a yes. Called outside `with_app`, so that
+    /// Stop, Quit and a Settings save still work while the question is open;
+    /// each of them ends the request, and then a yes starts nothing.
+    fn ask_consent(c: Consent) {
+        let Some((task, stopped)) = with_app(|a| (a.task, a.runs.stopped(c.number))) else {
+            return;
+        };
+        let yes = !stopped && ask(task, &c.question, MB_YESNO | MB_ICONQUESTION);
+        with_app(|app| {
+            if !yes || app.runs.stopped(c.number) {
+                app.runs.give_up(c.number);
+                return append_log(app.task, "Not started: nothing was shared.");
+            }
+            set_status(
+                app,
+                match c.kind {
+                    t::Kind::Talk => "Listening: speak, then press Send (or Ctrl+Alt+Space).",
+                    t::Kind::Live => "Live: talk to it; Stop Live or Esc twice ends it.",
+                    t::Kind::Text => "Running. Esc twice stops everything.",
+                },
+            );
+            app.active = Some(c.kind);
+            set_buttons(app);
+            run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c);
+        });
     }
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1183,8 +1298,7 @@ mod app {
                 if what == WM_LBUTTONUP {
                     with_app(|a| show(a.task));
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
-                    let (status, running) =
-                        with_app(|a| (a.status.clone(), a.running.lock().unwrap().is_some())).unwrap_or_default();
+                    let (status, running) = with_app(|a| (a.status.clone(), a.runs.busy())).unwrap_or_default();
                     tray_menu(hwnd, &status, running, starts_at_sign_in());
                 }
                 LRESULT(0)
@@ -1192,8 +1306,13 @@ mod app {
             WM_EVENT => {
                 loop {
                     let ev = with_app(|a| a.events.try_recv().ok()).flatten();
-                    let Some(ev) = ev else { break };
-                    with_app(|a| on_event(a, ev));
+                    match ev {
+                        Some(Event::Consent(c)) => ask_consent(c),
+                        Some(ev) => {
+                            with_app(|a| on_event(a, ev));
+                        }
+                        None => break,
+                    }
                 }
                 LRESULT(0)
             }
@@ -1380,8 +1499,8 @@ mod app {
                     url: None,
                     token: None,
                     status: "Starting the brain...".into(),
-                    running: Arc::new(Mutex::new(None)),
-                    stdin: Arc::new(Mutex::new(None)),
+                    runs: Runs::new(),
+                    request: 0,
                     active: None,
                     reused: false,
                 })
@@ -1427,5 +1546,89 @@ mod app {
             let _ = CloseHandle(single);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn log_text(parent: HWND) -> String {
+            text_of(item(parent, ID_LOG))
+        }
+
+        /// The real edit control, in a window that is never shown.
+        #[test]
+        fn the_log_takes_lines_past_the_edit_controls_own_limit_and_stays_bounded() {
+            let line = |n: usize| format!("line {n:05} {}", "x".repeat(70));
+            let parent = unsafe {
+                let style = WINDOW_EX_STYLE::default();
+                let parent = CreateWindowExW(
+                    style,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    780,
+                    440,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                log_box(parent);
+                parent
+            };
+            // About 99,600 characters: the control's own limit is 30,000.
+            for n in 0..1_200 {
+                append_log(parent, &line(n));
+            }
+            let text = log_text(parent);
+            assert_eq!(text.lines().count(), 1_200);
+            assert!(text.starts_with(&line(0)) && text.ends_with(&format!("{}\r\n", line(1_199))));
+            // Days later: the oldest lines are gone, the newest are there.
+            for n in 1_200..6_000 {
+                append_log(parent, &line(n));
+            }
+            let text = log_text(parent);
+            assert!(text.len() <= t::LOG_MAX, "{}", text.len());
+            assert!(text.len() > t::LOG_MAX / 2, "{}", text.len());
+            assert!(
+                text.starts_with("line 0") && !text.starts_with(&line(0)),
+                "{}",
+                &text[..10]
+            );
+            assert!(text.ends_with(&format!("{}\r\n", line(5_999))));
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+
+        /// `cmd.exe` as the client: Stop ends a real process, and a check's
+        /// client gets no input to wait on.
+        #[test]
+        fn stop_ends_a_real_client_process() {
+            let cmd = |line: &str| {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/d", "/c", line])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW);
+                cmd
+            };
+            let runs: Runs<Process> = Runs::new();
+            let n = runs.begin().unwrap();
+            // Reads a line that never comes: only a closed input lets it end.
+            let started = runs.check(n, || spawn(&mut cmd("set /p x= & exit 0"), false).map(|(p, _, _)| p));
+            assert!(matches!(started, Start::Started));
+            assert_eq!(runs.wait(n), Some(0));
+            let started = runs.run(n, || spawn(&mut cmd("set /p x= & exit 0"), true).map(|(p, _, _)| p));
+            assert!(matches!(started, Start::Started));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(runs.tell(|p| p.ended()), Some(None), "it waits for its input");
+            assert!(runs.stop());
+            assert_eq!(runs.wait(n), Some(1), "ended by Stop, not by itself");
+            assert!(!runs.busy());
+        }
     }
 }

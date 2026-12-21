@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod runs;
 pub mod tray;
 pub mod uia;
 pub mod winlist;

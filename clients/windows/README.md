@@ -84,7 +84,11 @@ Private app, Run and Stop, a log) and Settings (the planner as
 token and runs each task with `freefall-windows` next to it, so consent,
 the disclosure, Private mode, Esc twice and the owner proof are the client's.
 Before a task it runs a connection check and asks, in a dialog, with the
-hosted services the brain named. Talk (or Ctrl+Alt+Space) records until it
+hosted services the brain named. One task at a time: a second press while
+one is being checked, asked about or running starts nothing. Stop (and Quit,
+or saving Settings) ends it at any of those points, so a task you stopped
+before it started never starts. The log keeps the latest 150,000 to 200,000
+characters. Talk (or Ctrl+Alt+Space) records until it
 is pressed again; Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for
 is denied, as in the headless client. Settings also hold the Live
