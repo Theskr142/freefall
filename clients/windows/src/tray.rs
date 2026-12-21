@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use freefall_client_core::runner::{LIVE_LISTENING, TALK_LISTENING};
+
 /// The modes the task window offers, in its order. Drive is not offered:
 /// this build refuses it.
 pub const MODES: [(&str, &str); 3] = [
@@ -190,6 +192,29 @@ pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified:
         "{warning}This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
          {recipients}\n\nEsc twice stops everything. Start the task?"
     )
+}
+
+/// The status once the user said yes. The client still connects and opens the
+/// microphone, and hears nothing before that.
+pub fn started_status(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Text => "Running. Esc twice stops everything.",
+        Kind::Talk => "Turning the microphone on: speak when this says Listening.",
+        Kind::Live => "Connecting Live: talk when this says Live is on.",
+    }
+}
+
+/// The status when the client's `line` says the microphone is on.
+pub fn listening_status(kind: Kind, line: &str) -> Option<&'static str> {
+    match kind {
+        Kind::Talk if line.starts_with(TALK_LISTENING) => {
+            Some("Listening: speak, then press Send (or Ctrl+Alt+Space).")
+        }
+        Kind::Live if line.starts_with(LIVE_LISTENING) => {
+            Some("Live is on: talk to it; Stop Live or Esc twice ends it.")
+        }
+        _ => None,
+    }
 }
 
 /// The client next to the tray (`bin\` in an install, `target\<profile>\`
@@ -455,6 +480,28 @@ pub fn forget_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_shows_only_when_the_client_says_the_microphone_is_on() {
+        let talk = "voice: listening; speak, then press Enter to send (Esc twice cancels)";
+        let live = "live: listening; talk to it";
+        assert!(!started_status(Kind::Talk).starts_with("Listening"));
+        assert!(!started_status(Kind::Live).starts_with("Live is on"));
+        assert!(listening_status(Kind::Talk, talk).unwrap().starts_with("Listening"));
+        assert!(listening_status(Kind::Live, live).unwrap().starts_with("Live is on"));
+        // What the user or the model said never counts, nor does another kind's line.
+        for line in [
+            "task: voice: listening",
+            "you: live: listening",
+            "live: on with fake",
+            "",
+        ] {
+            assert_eq!(listening_status(Kind::Talk, line), None, "{line}");
+            assert_eq!(listening_status(Kind::Live, line), None, "{line}");
+        }
+        assert_eq!(listening_status(Kind::Live, talk), None);
+        assert_eq!(listening_status(Kind::Text, talk), None);
+    }
 
     #[test]
     fn only_a_held_enter_is_left_out() {

@@ -164,6 +164,10 @@ const NO_MICROPHONE: &str = "this client has no microphone backend";
 const REFUSED_REQUEST: [&str; 5] = ["missing_key", "dry_run_only", "audio", "audio_empty", "audio_busy"];
 /// The prefix of a confirmation question on stdout (the tray looks for it).
 pub const CONFIRM_PREFIX: &str = "confirm-request:";
+/// How the line starts that says the microphone is on (the tray looks for it):
+/// words spoken before it are not heard.
+pub const TALK_LISTENING: &str = "voice: listening";
+pub const LIVE_LISTENING: &str = "live: listening";
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -442,6 +446,18 @@ fn run_session(
     if let Some(open) = hooks.opener.take() {
         c.set_opener(open);
     }
+    // For a talk the microphone comes first: without one no screen is sent, and
+    // what the user says while the first frame is taken is kept.
+    let mic = if a.voice == Some(Voice::Mic) && !a.live {
+        let open = hooks.mic.take().ok_or(NO_MICROPHONE)?;
+        let source = open()?;
+        output(format!(
+            "{TALK_LISTENING}; speak, then press Enter to send (Esc twice cancels)"
+        ))?;
+        Some(source)
+    } else {
+        None
+    };
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line)?;
@@ -475,12 +491,7 @@ fn run_session(
                         progress(format!("voice: sending {path} as push to talk"));
                         voice::file_source(samples)
                     }
-                    None => {
-                        let open = hooks.mic.take().ok_or(NO_MICROPHONE)?;
-                        let source = open()?;
-                        progress("voice: listening; speak, then press Enter to send (Esc twice cancels)".into());
-                        source
-                    }
+                    None => mic.ok_or(NO_MICROPHONE)?,
                 };
                 talk(&mut c, &mut source, control.as_deref(), &mut progress)?;
                 start = Instant::now();
@@ -674,6 +685,7 @@ fn live<T: Transport>(
     };
     let start = Instant::now();
     let mut mic = open()?;
+    output(format!("{LIVE_LISTENING}; talk to it"));
     let budget = Duration::from_secs(a.seconds);
     let every = Duration::from_secs_f64(1.0 / fps);
     // None: a fresh frame goes out at once, the first one predates the wait.
