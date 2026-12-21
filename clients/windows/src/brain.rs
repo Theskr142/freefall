@@ -73,7 +73,18 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_while(cmd, addr, wait, &|| true)
+    }
+
+    /// [`Self::start`], giving up (and stopping the brain) as soon as
+    /// `wanted` says false.
+    pub fn start_while(
+        mut cmd: Command,
+        addr: SocketAddr,
+        wait: Duration,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -96,6 +107,12 @@ impl StartedBrain {
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
         loop {
+            if !wanted() {
+                brain.stop();
+                return Err(format!(
+                    "the brain on {addr} was stopped before it listened: it is no longer wanted."
+                ));
+            }
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.stop();
                 return Err(format!(
@@ -129,6 +146,11 @@ impl StartedBrain {
     pub fn recent(&self, n: usize) -> Vec<String> {
         let lines = self.output.lock().unwrap_or_else(|e| e.into_inner());
         lines[lines.len().saturating_sub(n)..].to_vec()
+    }
+
+    /// Whether the brain has exited. Never waits.
+    pub fn gone(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     /// When the brain has exited during the run: why, with its output.
@@ -210,14 +232,46 @@ pub struct Ensured {
 /// How long one probe of the brain port may take.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 
+/// Set (to anything) by a launcher whose user chose the brain's settings, as
+/// the tray does: its clients use the brain that runs at `--brain` and never
+/// start one of their own. Such a brain would not have those settings, and
+/// the planner among them decides which company gets the screen.
+pub const RUNNING_ONLY_ENV: &str = "FREEFALL_RUNNING_BRAIN_ONLY";
+
+/// The brain that already runs at `url`, or an error. `given`: the launcher
+/// handed this client an owner token; `token`: the one it gave for `url`.
+fn running_only(url: &str, given: bool, token: Option<String>) -> Result<Ensured, String> {
+    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    if given && token.is_none() {
+        return Err(format!(
+            "the owner token this client was given is not for the brain at {addr}: nothing was shared."
+        ));
+    }
+    if !listening(addr) {
+        return Err(format!(
+            "the brain at {addr} no longer runs, and this client does not start another: nothing was shared."
+        ));
+    }
+    Ok(Ensured {
+        started: None,
+        url: url.to_string(),
+        owner_token: token,
+    })
+}
+
 /// Before a run. A launcher (the Start menu entry) that started a brain for
 /// `url` gave its token in the environment: while something listens there,
 /// that brain must prove it. Otherwise,
 /// in an install, start the bundled brain with a fresh owner token when
 /// nothing listens at `url`, or on the next free port when another program
 /// (not a Freefall brain) holds it. A Freefall brain someone else runs is
-/// used as it is, unverified. Outside an install nothing is started.
+/// used as it is, unverified. Outside an install nothing is started, nor
+/// under [`RUNNING_ONLY_ENV`].
 pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> {
+    if std::env::var_os(RUNNING_ONLY_ENV).is_some() {
+        let given = std::env::var_os(owner::TOKEN_ENV).is_some();
+        return running_only(url, given, owner::from_env(url));
+    }
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
@@ -349,6 +403,47 @@ mod tests {
         let gone = "ws://127.0.0.1:1/v1/session";
         let ensured = ensure_with(gone, exe, START_WAIT, token).unwrap();
         assert!(ensured.started.is_none() && ensured.owner_token.is_none());
+    }
+
+    #[test]
+    fn a_running_only_client_takes_the_running_brain_or_nothing() {
+        let token = Some("a".repeat(64));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let used = running_only(&url, true, token.clone()).unwrap();
+        assert!(used.started.is_none());
+        assert_eq!((used.url.as_str(), &used.owner_token), (url.as_str(), &token));
+        // A brain the launcher found running: it proves nothing, as before.
+        assert_eq!(running_only(&url, false, None).unwrap().owner_token, None);
+        // A token for another address is never dropped for an unverified run.
+        assert!(
+            running_only(&url, true, None)
+                .err()
+                .unwrap()
+                .contains("not for the brain")
+        );
+        // (Port 1: nothing listens there, and no other test can take it.)
+        for (given, token) in [(true, token), (false, None)] {
+            let err = running_only("ws://127.0.0.1:1/v1/session", given, token).err().unwrap();
+            assert!(
+                err.contains("no longer runs") && err.contains("nothing was shared"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_nobody_wants_any_more_is_stopped_at_once() {
+        // This test program again, listing its tests: any program that starts
+        // will do, since the start gives up before it looks at it.
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--list");
+        let start = Instant::now();
+        let err = StartedBrain::start_while(cmd, free_addr(), START_WAIT, &|| false)
+            .err()
+            .unwrap();
+        assert!(err.contains("no longer wanted"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10), "not waited out");
     }
 
     #[test]

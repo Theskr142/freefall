@@ -26,6 +26,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod runs;
+pub mod starts;
 pub mod tray;
 pub mod uia;
 pub mod winlist;

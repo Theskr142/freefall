@@ -109,7 +109,11 @@ Before a task it runs a connection check and asks, in a dialog, with the
 hosted services the brain named. One task at a time: a second press while
 one is being checked, asked about or running starts nothing. Stop (and Quit,
 or saving Settings) ends it at any of those points, so a task you stopped
-before it started never starts. The log keeps the latest 150,000 to 200,000
+before it started never starts. If its brain stops, the tray says so, shows
+the brain's last lines and starts it again with your Settings, once in five
+minutes. Until it is ready no task starts: the clients it runs
+(`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
+would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Alt+Space) records until it
 is pressed again; Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for

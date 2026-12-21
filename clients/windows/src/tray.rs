@@ -8,6 +8,7 @@
 //! starts one brain with an owner token and hands the token to every run.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The modes the task window offers, in its order. Drive is not offered:
 /// this build refuses it.
@@ -224,6 +225,18 @@ pub fn brain_settings_args(provider: &str, stt: &str) -> Vec<String> {
     }
     args
 }
+
+/// After the tray's brain stopped by itself: whether to start it again now.
+/// Once, and then not again for a while, so a brain that keeps stopping does
+/// not start over and over. `last`: how long ago the tray last did this.
+pub fn start_lost_brain_again(last: Option<Duration>) -> bool {
+    last.is_none_or(|d| d >= LOST_BRAIN_PAUSE)
+}
+
+pub const LOST_BRAIN_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// How often the tray looks whether its brain still runs.
+pub const BRAIN_CHECK_MS: u32 = 2000;
 
 /// The status line while the tray uses a brain it did not start.
 pub const REUSED_STATUS: &str = "Ready, on a brain this tray did not start (see the log). Esc twice stops a task.";
@@ -481,6 +494,14 @@ mod tests {
         assert_eq!(log_line(&"é".repeat(LOG_LINE)), "é".repeat(LOG_LINE));
         let cut = log_line(&"é".repeat(LOG_LINE + 1));
         assert_eq!(cut, format!("{}... (cut)", "é".repeat(LOG_LINE)));
+    }
+
+    #[test]
+    fn a_lost_brain_starts_again_once_and_not_over_and_over() {
+        assert!(start_lost_brain_again(None));
+        assert!(!start_lost_brain_again(Some(Duration::from_secs(3))));
+        assert!(!start_lost_brain_again(Some(LOST_BRAIN_PAUSE - Duration::from_secs(1))));
+        assert!(start_lost_brain_again(Some(LOST_BRAIN_PAUSE)));
     }
 
     #[test]
