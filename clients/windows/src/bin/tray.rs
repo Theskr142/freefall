@@ -263,8 +263,13 @@ mod app {
     }
 
     pub fn error_box(text: &str) {
+        error_box_over(None, text);
+    }
+
+    /// With an owner, that window takes no clicks until the box is closed.
+    fn error_box_over(owner: Option<HWND>, text: &str) {
         let text = wide(text);
-        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Freefall"), MB_ICONERROR | MB_OK) };
+        unsafe { MessageBoxW(owner, PCWSTR(text.as_ptr()), w!("Freefall"), MB_ICONERROR | MB_OK) };
     }
 
     fn post(hwnd: isize, ev: Event, send: &Sender<Event>) {
@@ -1387,8 +1392,8 @@ mod app {
             WM_COMMAND => {
                 let id = wp.0 & 0xFFFF;
                 if id == ID_SAVE {
-                    if let Some(Err(e)) = with_app(on_save) {
-                        error_box(&e);
+                    if let Some((settings, Err(e))) = with_app(|a| (a.settings, on_save(a))) {
+                        error_box_over(Some(settings), &e);
                     }
                     return LRESULT(0);
                 }
@@ -1683,59 +1688,115 @@ mod app {
             unsafe { DestroyWindow(parent) }.unwrap();
         }
 
-        /// A real question. Its owner is activated again while it is open, as a
-        /// click on the tray icon does; Stop still finds it and answers No.
-        #[test]
-        fn stop_answers_the_open_question_after_its_window_was_activated_again() {
-            let owner = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    w!("Freefall test"),
-                    WS_OVERLAPPED,
-                    0,
-                    0,
-                    300,
-                    200,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .unwrap();
-            show(owner);
-            assert_eq!(open_question(owner), None, "nothing asked yet");
-            let task = owner.0 as isize;
-            let stop = std::thread::spawn(move || {
-                let task = HWND(task as *mut c_void);
-                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
-                let mut question = None;
-                for _ in 0..100 {
-                    question = open_question(task);
-                    if question.is_some() {
-                        break;
-                    }
-                    pause();
+        /// Tests that open real boxes: only with FREEFALL_WINDOWS_E2E=1, as
+        /// tests/e2e_windows.rs. CI's end to end step runs them by this name.
+        mod desktop {
+            use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+            use super::*;
+
+            fn given_desktop() -> bool {
+                let given = std::env::var("FREEFALL_WINDOWS_E2E").as_deref() == Ok("1");
+                if !given {
+                    eprintln!("skipped: set FREEFALL_WINDOWS_E2E=1 on a Windows desktop you can give to the test");
                 }
-                let Some(first) = question else {
+                given
+            }
+
+            fn test_window() -> HWND {
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("STATIC"),
+                        w!("Freefall test"),
+                        WS_OVERLAPPED,
+                        0,
+                        0,
+                        300,
+                        200,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .unwrap()
+            }
+
+            /// A real question. Its owner is activated again while it is open, as a
+            /// click on the tray icon does; Stop still finds it and answers No.
+            #[test]
+            fn stop_answers_the_open_question_after_its_window_was_activated_again() {
+                if !given_desktop() {
+                    return;
+                }
+                let owner = test_window();
+                show(owner);
+                assert_eq!(open_question(owner), None, "nothing asked yet");
+                let task = owner.0 as isize;
+                let stop = std::thread::spawn(move || {
+                    let task = HWND(task as *mut c_void);
+                    let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+                    let mut question = None;
+                    for _ in 0..100 {
+                        question = open_question(task);
+                        if question.is_some() {
+                            break;
+                        }
+                        pause();
+                    }
+                    let Some(first) = question else {
+                        // Never leave the test waiting for an answer.
+                        let any = unsafe { FindWindowW(w!("#32770"), w!("Freefall")) };
+                        any.into_iter().for_each(|q| answer(q, IDYES));
+                        return false;
+                    };
+                    pause();
+                    show(task);
+                    pause();
+                    let found = open_question(task) == Some(first);
+                    // Yes ends the test when the question was lost.
+                    answer(first, if found { IDNO } else { IDYES });
+                    found
+                });
+                let yes = ask(owner, "Synthetic question: start?", MB_YESNO | MB_ICONQUESTION);
+                assert!(stop.join().unwrap(), "the question was found");
+                assert!(!yes);
+                unsafe { DestroyWindow(owner) }.unwrap();
+            }
+
+            /// The box about a failed Save keeps Settings from another Save.
+            #[test]
+            fn an_error_box_holds_its_window_until_it_is_closed() {
+                if !given_desktop() {
+                    return;
+                }
+                let owner = test_window();
+                show(owner);
+                let window = owner.0 as isize;
+                let close = std::thread::spawn(move || {
+                    let window = HWND(window as *mut c_void);
+                    let mut found = None;
+                    for _ in 0..100 {
+                        found = open_question(window);
+                        if found.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let held = found.is_some() && !unsafe { IsWindowEnabled(window) }.as_bool();
                     // Never leave the test waiting for an answer.
-                    let any = unsafe { FindWindowW(w!("#32770"), w!("Freefall")) };
-                    any.into_iter().for_each(|q| answer(q, IDYES));
-                    return false;
-                };
-                pause();
-                show(task);
-                pause();
-                let found = open_question(task) == Some(first);
-                // Yes ends the test when the question was lost.
-                answer(first, if found { IDNO } else { IDYES });
-                found
-            });
-            let yes = ask(owner, "Synthetic question: start?", MB_YESNO | MB_ICONQUESTION);
-            assert!(stop.join().unwrap(), "the question was found");
-            assert!(!yes);
-            unsafe { DestroyWindow(owner) }.unwrap();
+                    let open = found.or_else(|| unsafe { FindWindowW(w!("#32770"), w!("Freefall")) }.ok());
+                    if let Some(open) = open {
+                        unsafe { PostMessageW(Some(open), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+                    }
+                    held
+                });
+                error_box_over(Some(owner), "Synthetic error.");
+                assert!(close.join().unwrap(), "the box holds its window");
+                assert!(unsafe { IsWindowEnabled(owner) }.as_bool());
+                unsafe { DestroyWindow(owner) }.unwrap();
+            }
         }
 
         /// `cmd.exe` as the client: Stop ends a real process, and a check's

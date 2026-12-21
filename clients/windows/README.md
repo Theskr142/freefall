@@ -169,6 +169,9 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
+The tray's `desktop::` tests (`src/bin/tray.rs`) open real message boxes and
+need the same variable; the same CI step runs them.
+
 ## Windows CI coverage
 
 The [CI workflow](../../.github/workflows/ci.yml) runs Clippy and the Rust
