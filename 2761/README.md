@@ -3,3 +3,6 @@
 Revision [3aea37a3](https://github.com/Theskr142/freefall/commit/3aea37a3222b43d0f08ea053f4fae7680264fc37).
 
 [Open the fork checks](https://github.com/Theskr142/freefall/actions/workflows/fork-pr-checks.yml)
+
+These Python checks run on the contributor fork and cover only the revision shown.
+Existing failures have the same test IDs on both revisions.
