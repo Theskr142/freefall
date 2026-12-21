@@ -44,10 +44,12 @@ mod app {
     use std::path::PathBuf;
     use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Instant;
 
     use freefall_client_core::owner::{self, Place};
     use freefall_windows::brain::{self, StartedBrain};
     use freefall_windows::runs::{Client, Runs, Start};
+    use freefall_windows::starts::Brains;
     use freefall_windows::tray as t;
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
@@ -72,6 +74,8 @@ mod app {
     const WM_EVENT: u32 = WM_APP + 2;
     /// The timer that retries adding the notification area icon.
     const TIMER_ICON: usize = 1;
+    /// The timer that looks whether the tray's brain still runs.
+    const TIMER_BRAIN: usize = 2;
 
     // Menu and control ids.
     const ID_TASK: usize = 1;
@@ -104,19 +108,21 @@ mod app {
 
     /// Worker threads talk to the window through these.
     enum Event {
-        BrainReady {
-            url: String,
-            token: Option<String>,
-            brain: Option<StartedBrain>,
-            note: String,
-            // A brain the tray did not start, which its saved Settings miss.
-            unapplied: bool,
-        },
-        BrainFailed(String),
+        /// What the brain start with this number came to.
+        Brain(u64, Result<Ready, String>),
         Line(String),
         Consent(Consent),
         /// The request with this number is over.
         Done(u64, String),
+    }
+
+    /// A brain to run on. The tray keeps one it started in `App::brains`.
+    struct Ready {
+        url: String,
+        token: Option<String>,
+        note: String,
+        // A brain the tray did not start, which its saved Settings miss.
+        unapplied: bool,
     }
 
     /// A request whose connection check passed: what to ask, and what a yes
@@ -156,7 +162,10 @@ mod app {
         settings: HWND,
         events: Receiver<Event>,
         send: Sender<Event>,
-        brain: Option<StartedBrain>,
+        brains: Brains<StartedBrain>,
+        /// When the tray last started a brain again that had stopped by itself.
+        again: Option<Instant>,
+        /// Where to run: only while a brain is ready.
         url: Option<String>,
         token: Option<String>,
         status: String,
@@ -222,7 +231,7 @@ mod app {
                 stop_task(a);
             }
             if step.stop_brain {
-                drop(a.brain.take());
+                a.brains.stop();
             }
         });
         if step.close_tray {
@@ -437,18 +446,50 @@ mod app {
         })
     }
 
-    /// Start (or find) the brain on a worker thread; the answer comes back as an event.
-    fn start_brain(hwnd: isize, send: Sender<Event>) {
-        std::thread::spawn(move || {
-            let ev = match start_brain_now() {
-                Ok(ev) => ev,
-                Err(e) => Event::BrainFailed(e),
-            };
-            post(hwnd, ev, &send);
+    /// Stop the brain and start (or find) one with the saved Settings, on a
+    /// worker thread; the answer comes back as an event. Until then nothing runs.
+    fn start_brain(app: &mut App) {
+        app.url = None;
+        app.token = None;
+        app.reused = false;
+        let (hwnd, send) = (app.tray.0 as isize, app.send.clone());
+        app.brains.restart(start_brain_now, move |number, result| {
+            post(hwnd, Event::Brain(number, result), &send);
         });
     }
 
-    fn start_brain_now() -> Result<Event, String> {
+    /// Whether the brain the window runs on still answers. One the tray
+    /// started has not exited; one it found still takes connections.
+    fn brain_is_up(app: &App) -> bool {
+        let Some(url) = &app.url else { return false };
+        match app.brains.with(|b| b.gone()) {
+            Some(gone) => !gone,
+            None => freefall_client_core::transport::loopback_addr(url).is_ok_and(brain::listening),
+        }
+    }
+
+    /// The brain stopped by itself. Nothing runs until one with the saved
+    /// Settings is ready: a client must not find or start another in its place.
+    fn brain_lost(app: &mut App) {
+        stop_task(app);
+        append_log(app.task, "The brain stopped. The last lines it printed:");
+        for l in app.brains.with(|b| b.recent(20)).unwrap_or_default() {
+            append_log(app.task, &format!("brain: {l}"));
+        }
+        if t::start_lost_brain_again(app.again.map(|i| i.elapsed())) {
+            app.again = Some(Instant::now());
+            set_status(app, "The brain stopped. Starting it again...");
+            start_brain(app);
+        } else {
+            app.brains.stop();
+            app.url = None;
+            app.token = None;
+            set_status(app, "The brain keeps stopping: see the log, fix Settings, then Save.");
+            show(app.task);
+        }
+    }
+
+    fn start_brain_now(wanted: &dyn Fn() -> bool) -> Result<(Option<StartedBrain>, Ready), String> {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], PORT).into();
         let place = owner::place(addr, &|a| owner::listener(a, std::time::Duration::from_secs(1)))?;
         let provider = load_provider();
@@ -463,13 +504,13 @@ mod app {
                     note.push_str("\r\n");
                     note.push_str(n);
                 }
-                return Ok(Event::BrainReady {
+                let ready = Ready {
                     url: owner::url(addr),
                     token: None,
-                    brain: None,
                     note,
                     unapplied: notice.is_some(),
-                });
+                };
+                return Ok((None, ready));
             }
             Place::Start { addr, moved } => (addr, moved),
         };
@@ -490,7 +531,7 @@ mod app {
             }
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let started = StartedBrain::start(cmd, addr, brain::START_WAIT)?;
+        let started = StartedBrain::start_while(cmd, addr, brain::START_WAIT, wanted)?;
         let mut note = format!("Brain ready on {addr}");
         if !provider.is_empty() {
             note.push_str(&format!(" (planner {provider})"));
@@ -501,13 +542,13 @@ mod app {
         if let Some(m) = moved {
             note.push_str(&format!("\r\n{m}"));
         }
-        Ok(Event::BrainReady {
+        let ready = Ready {
             url: owner::url(addr),
             token: Some(token),
-            brain: Some(started),
             note,
             unapplied: false,
-        })
+        };
+        Ok((Some(started), ready))
     }
 
     // ---- Runs ----
@@ -520,6 +561,9 @@ mod app {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env_remove(owner::TOKEN_ENV).env_remove(owner::BRAIN_ENV);
+        // The tray's brain has the user's Settings. A client that started its
+        // own would run on the default planner without a word.
+        cmd.env(brain::RUNNING_ONLY_ENV, "1");
         if let Some(tok) = token {
             cmd.env(owner::TOKEN_ENV, tok).env(owner::BRAIN_ENV, url);
         }
@@ -1124,6 +1168,10 @@ mod app {
         let Some(url) = app.url.clone() else {
             return append_log(app.task, "The brain is not ready yet.");
         };
+        if !brain_is_up(app) {
+            brain_lost(app);
+            return append_log(app.task, "Not started. Try again when the brain is ready.");
+        }
         let task = text_of(item(app.task, ID_TEXT));
         let private = text_of(item(app.task, ID_PRIVATE));
         let sel = unsafe { SendMessageW(item(app.task, ID_MODE), CB_GETCURSEL, None, None) }.0;
@@ -1205,34 +1253,34 @@ mod app {
         }
         // A request made with the old settings ends here, started or not.
         stop_task(app);
-        // Stop our brain (dropping it stops it) and start one with the new settings.
-        app.brain = None;
-        app.url = None;
-        app.token = None;
+        // Stop our brain, started or still starting, and start one with the new settings.
+        app.again = None;
         set_status(app, "Restarting the brain...");
-        start_brain(app.tray.0 as isize, app.send.clone());
+        start_brain(app);
+    }
+
+    /// Every BRAIN_CHECK_MS and after each task: never say Ready without a
+    /// brain. Only one the tray started; one it found is looked at per task.
+    fn check_brain(app: &mut App) {
+        if app.url.is_some() && app.brains.with(|b| b.gone()) == Some(true) {
+            brain_lost(app);
+        }
     }
 
     fn on_event(app: &mut App, ev: Event) {
         match ev {
-            Event::BrainReady {
-                url,
-                token,
-                brain,
-                note,
-                unapplied,
-            } => {
-                app.url = Some(url);
-                app.token = token;
-                app.brain = brain;
-                app.reused = unapplied;
-                for l in note.split("\r\n") {
+            // A newer start replaced this one while its answer was on the way.
+            Event::Brain(number, _) if !app.brains.is_latest(number) => {}
+            Event::Brain(_, Ok(ready)) => {
+                app.url = Some(ready.url);
+                app.token = ready.token;
+                app.reused = ready.unapplied;
+                for l in ready.note.split("\r\n") {
                     append_log(app.task, l);
                 }
                 set_ready(app);
             }
-            Event::BrainFailed(e) => {
-                app.reused = false;
+            Event::Brain(_, Err(e)) => {
                 append_log(app.task, &format!("The brain did not start: {e}"));
                 set_status(app, "No brain: see the log, fix Settings, then Save.");
                 show(app.task);
@@ -1245,9 +1293,10 @@ mod app {
                 if number == app.request {
                     app.active = None;
                     set_buttons(app);
-                    // Not while the brain restarts, after a Settings save.
+                    // Not while the brain restarts or after it failed.
                     if app.url.is_some() {
                         set_ready(app);
+                        check_brain(app);
                     }
                 }
             }
@@ -1267,6 +1316,12 @@ mod app {
         with_app(|app| {
             if !yes || app.runs.stopped(c.number) {
                 app.runs.give_up(c.number);
+                return append_log(app.task, "Not started: nothing was shared.");
+            }
+            // It may have stopped while the question was open.
+            if !brain_is_up(app) {
+                app.runs.give_up(c.number);
+                brain_lost(app);
                 return append_log(app.task, "Not started: nothing was shared.");
             }
             set_status(
@@ -1326,7 +1381,7 @@ mod app {
                     ID_TASK => show(a.task),
                     ID_SETTINGS => show(a.settings),
                     ID_BRAIN_LOG => {
-                        let lines = a.brain.as_ref().map(|b| b.recent(40)).unwrap_or_default();
+                        let lines = a.brains.with(|b| b.recent(40)).unwrap_or_default();
                         append_log(a.task, "--- brain log (last lines) ---");
                         for l in &lines {
                             append_log(a.task, &format!("brain: {l}"));
@@ -1349,6 +1404,16 @@ mod app {
                     }
                     _ => {}
                 });
+                // Events that came while an error box was open wait in the channel.
+                if id == ID_SAVE {
+                    unsafe {
+                        let _ = PostMessageW(Some(tray_hwnd()), WM_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_BRAIN => {
+                with_app(check_brain);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ICON => {
@@ -1494,8 +1559,9 @@ mod app {
                     task,
                     settings,
                     events,
-                    send: send.clone(),
-                    brain: None,
+                    send,
+                    brains: Brains::new(),
+                    again: None,
                     url: None,
                     token: None,
                     status: "Starting the brain...".into(),
@@ -1524,7 +1590,8 @@ mod app {
                 show(task);
                 let _ = UpdateWindow(task);
             }
-            start_brain(tray.0 as isize, send);
+            with_app(start_brain);
+            SetTimer(Some(tray), TIMER_BRAIN, t::BRAIN_CHECK_MS, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1535,12 +1602,13 @@ mod app {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            // Dropping the app stops the brain it started. A task still running
-            // (the session ended while a box was open) is stopped first. Then a
+            // A task still running (the session ended while a box was open) is
+            // stopped first, then the brain, started or still starting. Then a
             // new launch may start at once.
             APP.with(|a| {
                 if let Some(app) = a.borrow_mut().take() {
                     stop_task(&app);
+                    app.brains.stop();
                 }
             });
             let _ = CloseHandle(single);
