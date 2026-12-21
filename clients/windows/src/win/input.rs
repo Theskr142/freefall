@@ -336,6 +336,7 @@ impl WinInput {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
@@ -349,8 +350,9 @@ mod tests {
     use super::*;
 
     /// A text control that is never shown, in this process, on a thread with
-    /// an ordinary message loop that spends `each` on every message.
-    fn editor(class: PCWSTR, each: Duration) -> HWND {
+    /// an ordinary message loop that spends `each` on every message and takes
+    /// none while `busy` is held.
+    fn editor(class: PCWSTR, each: Duration, busy: Arc<Mutex<()>>) -> HWND {
         let class = class.0 as usize;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -365,6 +367,7 @@ mod tests {
                 tx.send(h.0 as isize).unwrap();
                 let mut m = MSG::default();
                 while GetMessageW(&mut m, None, 0, 0).as_bool() {
+                    drop(busy.lock());
                     std::thread::sleep(each);
                     // No key is down for this thread, whatever is held on the real
                     // keyboard: with Ctrl, a Return or Tab becomes something else.
@@ -400,7 +403,7 @@ mod tests {
         for each in [Duration::ZERO, Duration::from_millis(1)] {
             for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
                 for lines in [&["one line"][..], &["line one\nline two"], &["Name\tValue"], &mail] {
-                    let h = editor(class, each);
+                    let h = editor(class, each, Arc::default());
                     for line in lines {
                         let msgs = background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap();
                         msgs.iter().for_each(|m| post_typed(h, m).unwrap());
@@ -408,6 +411,35 @@ mod tests {
                     let want = lines.concat();
                     assert_eq!(arrived(h, want.chars().count()), want, "{name}, {each:?} a message");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_starts_with_a_key_waits_behind_the_last_key_of_the_line_before() {
+        // A rich edit takes a Return before the characters waiting in front of it,
+        // so its Tab and Return change places whatever is posted: not tried here.
+        let both = [["a\n", "\tb"], ["a\t", "\nb"]];
+        for (name, class, pairs) in [
+            ("EDIT", w!("EDIT"), &both[..]),
+            ("rich edit", w!("RICHEDIT50W"), &both[..1]),
+        ] {
+            for lines in pairs {
+                let busy = Arc::new(Mutex::new(()));
+                let h = editor(class, Duration::ZERO, busy.clone());
+                let mut held = Some(busy.lock().unwrap());
+                for (n, line) in lines.iter().enumerate() {
+                    for m in background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap() {
+                        if n == 1 && matches!(m, Msg::Char { unit } if unit == b'b' as u16) {
+                            // The app takes everything it has before the b comes.
+                            held = None;
+                            arrived(h, 3);
+                        }
+                        post_typed(h, &m).unwrap();
+                    }
+                }
+                drop(held);
+                assert_eq!(arrived(h, 4), lines.concat(), "{name}");
             }
         }
     }
