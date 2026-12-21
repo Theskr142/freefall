@@ -63,7 +63,9 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self, *args: object, status: int | None = None, retry_after: float | None = None, code: object = None
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
@@ -71,6 +73,9 @@ class ProviderError(RuntimeError):
         # seconds, when there was one (blip_delay and next_step read them).
         self.status = status
         self.retry_after = retry_after
+        # The code of an error event inside a stream that began with HTTP 200
+        # (Gemini, Chat Completions servers such as OpenRouter), as sent.
+        self.code = code
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
@@ -102,11 +107,17 @@ def _chain(exc: BaseException):
 
 
 def _status(e: BaseException) -> int | None:
-    status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
-    if status is None and isinstance(e, ProviderError):
-        m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
-        status = int(m.group(1)) if m else None
-    return status
+    if not isinstance(e, ProviderError):
+        return None
+    status = getattr(e, "status", None)
+    if status is not None:
+        return status
+    if getattr(e, "code", None) is not None:
+        # An error event inside a stream: its own code decides, never an
+        # "HTTP 529" that its message quotes.
+        return stream_status(e.code)
+    m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
+    return int(m.group(1)) if m else None
 
 
 def _network(e: BaseException) -> bool:
