@@ -98,6 +98,17 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
+# Turns in a row whose every line was refused before a run stops as stuck
+# (public #1226): a refused line never reaches the client, so the screen
+# cannot change and more turns only repeat the refusal.
+REFUSED_TURNS_LIMIT = 3
+REFUSED_STUCK = "every line was refused"
+# Told after an app opened in Background mode (the client said `open: app`).
+BACKGROUND_OPENED = (
+    "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
+    "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
+    "again to bring it forward; carry on with the task, or write done if opening it was the task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -507,6 +518,7 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1495,6 +1507,12 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            if self.cfg.background and res.opened_kind == "app":
+                # Background never brings an app forward, so the next
+                # screenshot still shows the old app in front. Without this a
+                # model opened the app again and again ("switch to safari"
+                # repeated for 23 s, public benchmark).
+                self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -2011,7 +2029,17 @@ class Brain:
         progress, not stuck."""
         acts = self._turn_actions
         if not acts:
+            # A refused line is never recorded as an action, so a planner that
+            # keeps writing one (`press win+r` in Background mode) used to burn
+            # every turn and end as max_turns with nothing sent (public #1226).
+            if self._refused_turn and not self.cfg.guide:
+                self._refused_streak += 1
+                if self._refused_streak >= REFUSED_TURNS_LIMIT:
+                    result.status = "stuck"
+                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        self._refused_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -2153,6 +2181,23 @@ class Brain:
                     )
             self._last_mutating_cmd = None
         return no_change
+
+    async def screen_moved(self) -> bool | None:
+        """After the last action line that ran: True when a changed frame
+        shows it (or one was counted since), False when newer frames came and
+        none changed, None when no newer frame came at all (cannot tell).
+        Waits at most app_response_timeout_s. Used where nothing else checks
+        the screen afterwards: an instant scroll (public benchmark, "scroll
+        down" reported done while the page stayed still)."""
+        if self._last_dispatch_t is None or self._seq_at_mutation is None:
+            return None
+        changed = await self.ring.wait_change_after(
+            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+        )
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+            return True
+        newest = self.ring.newest()
+        return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
