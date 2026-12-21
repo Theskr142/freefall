@@ -7,6 +7,7 @@ import json
 
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
+from freefall.telemetry import Telemetry, read_run
 
 from test_server import ack, client, send, until
 
@@ -181,32 +182,24 @@ def test_only_user_started_tasks_are_marked_for_memory(monkeypatch):
     asyncio.run(run())
 
 
-def test_memory_stays_out_of_run_logs(monkeypatch):
-    from freefall.brain.loop import Brain
-
+def test_memory_stays_out_of_run_logs(monkeypatch, tmp_path):
     planner = FakeProvider(script='done "ok"\n')
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-    logged = []
-    real = Brain._log
-
-    def capture(self, type_, **fields):
-        logged.append((type_, fields))
-        return real(self, type_, **fields)
-
-    monkeypatch.setattr(Brain, "_log", capture)
 
     async def run():
         async with client() as (ws, s):
+            s.telemetry = Telemetry(tmp_path, s.clock)
             await send(ws, "memory.set", text="Stated preferences: I use Arc")
             await send(ws, "input.text.append", text="summarize this page for me")
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
             await until(ws, "task.updated", state="done")
+            return s.telemetry.path
 
-    asyncio.run(run())
+    logged = read_run(asyncio.run(run()))
     assert "I use Arc" in prompt_text(planner)  # the model got it
-    turns = [f for t, f in logged if t == "turn"]
+    turns = [e for e in logged if e["type"] == "turn"]
     assert turns and all("I use Arc" not in f["context"] and "User memory" not in f["context"] for f in turns)
-    assert all("I use Arc" not in json.dumps(f, default=str) for _, f in logged)
+    assert "I use Arc" not in json.dumps(logged)
 
 
 def test_insert_is_validated_and_waits_for_a_running_task():
