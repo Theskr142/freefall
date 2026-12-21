@@ -65,6 +65,10 @@ pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain s
      so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
      then start Freefall again";
 
+/// What the brain may send before the first frame: normally just a label.
+const CONSENT_MESSAGES: usize = 64;
+const CONSENT_BYTES: usize = 1024 * 1024;
+
 fn closed(reason: Option<String>) -> String {
     match reason {
         Some(r) => format!("brain closed the session: {r}"),
@@ -407,12 +411,12 @@ impl<T: Transport> Client<T> {
                 .spawn_scoped(scope, move || {
                     // Normally just the initial label. Bound both bytes and
                     // message count even if the question stays open indefinitely.
-                    let mut remaining = 1024 * 1024;
+                    let mut remaining = CONSENT_BYTES;
                     loop {
                         match transport.recv(Duration::from_millis(50))? {
                             Some(Incoming::Closed) => return Err(closed(transport.close_reason())),
                             Some(Incoming::Text(text)) => {
-                                if pending.len() >= 64 || text.len() > remaining {
+                                if pending.len() >= CONSENT_MESSAGES || text.len() > remaining {
                                     return Err("too much data while waiting for consent".into());
                                 }
                                 remaining -= text.len();
@@ -431,6 +435,34 @@ impl<T: Transport> Client<T> {
             drop(done);
             decision.and(reader.join().expect("consent reader panicked"))
         })
+    }
+
+    /// One bounded pass over what the brain already sent, before the first
+    /// frame: a close queued behind a label stops the run here. A close that
+    /// arrives later is handled where it arrives.
+    pub(crate) fn closed_before_capture(&mut self) -> Result<(), String> {
+        let mut remaining = CONSENT_BYTES.saturating_sub(self.pending.iter().map(String::len).sum());
+        let mut seen = self.pending.len();
+        loop {
+            let incoming = self.t.recv(Duration::ZERO)?;
+            if incoming.is_some() {
+                seen += 1;
+            }
+            match incoming {
+                None => return Ok(()),
+                Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+                _ if seen > CONSENT_MESSAGES => return Err("too much data while waiting for consent".into()),
+                Some(Incoming::Text(text)) => {
+                    if text.len() > remaining {
+                        return Err("too much data while waiting for consent".into());
+                    }
+                    remaining -= text.len();
+                    self.pending.push_back(text);
+                }
+                // As in pump, audio is unused by this client.
+                Some(Incoming::Binary(_)) => {}
+            }
+        }
     }
 
     /// Receive and handle at most one message, and carry on after a `wait`
@@ -853,5 +885,55 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn the_pass_before_the_first_frame_keeps_order_and_its_budget() {
+        use crate::transport::mem_pair;
+
+        let too_much = Err("too much data while waiting for consent".to_string());
+        // `pending`: what the consent reader already queued. `queued`: what the
+        // brain already sent. Whole messages, so nothing depends on timing.
+        let pass = |pending: &[String], queued: &[String], close: bool| {
+            let (transport, mut brain) = mem_pair();
+            for text in queued {
+                brain.send_text(text.clone()).unwrap();
+            }
+            let mut c = Client::new(ClientConfig::new("test"), transport, crate::fakes::backends(None).0);
+            c.pending.extend(pending.iter().cloned());
+            if close {
+                drop(brain);
+                (c.closed_before_capture(), Vec::from(std::mem::take(&mut c.pending)))
+            } else {
+                let result = c.closed_before_capture();
+                drop(brain);
+                (result, Vec::from(std::mem::take(&mut c.pending)))
+            }
+        };
+        let x = |n: usize| "x".repeat(n);
+        let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+
+        // In wire order after what the reader queued; nothing left to read is fine.
+        let (result, pending) = pass(&s(&["a"]), &s(&["b", "c"]), false);
+        assert_eq!(result, Ok(()));
+        assert_eq!(pending, s(&["a", "b", "c"]));
+        assert_eq!(pass(&[], &[], false).0, Ok(()));
+
+        // A close behind a text stops the run; the text was still kept.
+        let (result, pending) = pass(&[], &s(&["label"]), true);
+        assert_eq!(result, Err("brain closed the session".to_string()));
+        assert_eq!(pending, s(&["label"]));
+
+        // Bytes: exactly the budget is fine, one more is refused, counted
+        // together with what the reader queued.
+        assert_eq!(pass(&[], &[x(CONSENT_BYTES)], false).0, Ok(()));
+        assert_eq!(pass(&[], &[x(CONSENT_BYTES + 1)], false).0, too_much);
+        assert_eq!(pass(&[x(CONSENT_BYTES - 10)], &[x(10)], false).0, Ok(()));
+        assert_eq!(pass(&[x(CONSENT_BYTES - 10)], &[x(11)], false).0, too_much);
+
+        // Messages: the same combined count.
+        let reader = vec![x(1); CONSENT_MESSAGES - 1];
+        assert_eq!(pass(&reader, &[x(1)], false).0, Ok(()));
+        assert_eq!(pass(&reader, &[x(1), x(1)], false).0, too_much);
     }
 }
