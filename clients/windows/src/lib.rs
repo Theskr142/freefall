@@ -65,6 +65,27 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+fn parse_command(args: &[String]) -> Result<Option<Args>, String> {
+    runner::parse_with_local(args, "--check-capture")
+}
+
+#[test]
+fn local_flag_is_only_special_in_option_position() {
+    let parse = |args: &[&str]| parse_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(parse(&["--check-capture"]), Ok(None));
+    let request = parse(&["--text", "--check-capture"]).unwrap().unwrap();
+    assert_eq!(request.text.as_deref(), Some("--check-capture"));
+    let private = parse(&["--private", "--check-capture", "--fake"]).unwrap().unwrap();
+    assert_eq!(private.private.as_deref(), Some("--check-capture"));
+    assert_eq!(
+        parse(&["--text", "--check-capture", "--help"]).unwrap_err(),
+        runner::USAGE
+    );
+    for args in [["--fake", "--check-capture"], ["--check-capture", "--fake"]] {
+        assert_eq!(parse(&args).unwrap_err(), "use --check-capture on its own");
+    }
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
@@ -73,10 +94,14 @@ pub fn main() -> i32 {
         println!("freefall-windows {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let a = match parse_command(&args) {
+        Ok(None) => return runner::exit_code(check_capture()),
+        Ok(Some(a)) => a,
         Err(e) => {
             eprintln!("{e}");
+            if e.ends_with(runner::USAGE) {
+                eprintln!("       freefall-windows --check-capture    check support locally without taking a frame");
+            }
             return 2;
         }
     };
@@ -90,6 +115,19 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+#[cfg(windows)]
+fn check_capture() -> Result<(), String> {
+    win::init()?;
+    win::capture::check_support()?;
+    println!("Windows.Graphics.Capture reports support in this session. No frame was captured.");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_capture() -> Result<(), String> {
+    Err("--check-capture requires Windows".into())
 }
 
 /// A real run, with the bundled brain started first when none listens
