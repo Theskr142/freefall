@@ -417,6 +417,10 @@ impl<T: Transport> Client<T> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
+        if self.t.behind() {
+            self.log.push("no frame: the brain has not read the last one".into());
+            return Ok(false);
+        }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
