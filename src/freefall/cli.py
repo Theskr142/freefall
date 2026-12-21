@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import errno
 import json
 import os
@@ -679,6 +678,9 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for the pointer lane. Sends no frames."""
     if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
         return "off (optional: FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)", None
+
+    import asyncio
+
     from .point import PointerError, pointer_url
     from .point.dexter import cleartext_remote
     from .point.dexter import probe as dexter_probe
@@ -739,6 +741,9 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
                 "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
             )
         return line, fix
+
+    import asyncio
+
     base = cfg.base_url_unchecked(LOCAL_VENDOR)
     status = asyncio.run((probe or probe_local)(base))
     line = f"{cfg.stt}, audio stays on this Mac: {status}{lang}"
@@ -859,6 +864,9 @@ def cmd_doctor(args) -> int:
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
+
+    import asyncio
+
     _print_doctor_line("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:
@@ -953,8 +961,10 @@ def watch_user_input(brain, executor, loop):
     return on_user_input
 
 
-async def _run_planner(brain, task_text: str, stop: asyncio.Event):
-    """Wake a stopped CLI run even if no more tokens arrive."""
+async def _run_planner(brain, task_text: str, stop):
+    """Wake a stopped CLI run (the asyncio.Event `stop`) even if no more tokens arrive."""
+    import asyncio
+
     from .brain import RunResult
 
     if not stop.is_set() and not brain.killswitch.stopped:
@@ -1086,6 +1096,9 @@ async def _run_async(args, cfg: Config) -> int:
         out(f"capture unavailable: {exc}")
         tele.close()
         return 2
+
+    import asyncio
+
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
@@ -1387,6 +1400,8 @@ async def _run_async(args, cfg: Config) -> int:
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
+    import asyncio
+
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1593,6 +1608,8 @@ def cmd_run(args) -> int:
                 return 2
     from .safety.acting import AgentActing
 
+    import asyncio
+
     try:
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
@@ -1703,6 +1720,9 @@ def cmd_bench(args) -> int:
     if args.target == "live" and sys.platform == "win32":
         print("bench live requires the macOS app", file=sys.stderr)
         return 2
+
+    import asyncio
+
     if args.target == "live":
         from .bench_live import bench_live
 
@@ -1942,9 +1962,9 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
-    from .update import add_parser as add_update_parser
+    from ._update_cli import add_parser as add_update_parser
 
-    add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
+    add_update_parser(sub)
 
     notes = sub.add_parser("notes", help="per-app notes: instructions the model follows in one app only")
     notes.add_argument("--config", help="TOML config path")
@@ -2246,6 +2266,9 @@ def cmd_serve(args):
         _serve_message(f"note: {note}")
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
+
+    import asyncio
+
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
