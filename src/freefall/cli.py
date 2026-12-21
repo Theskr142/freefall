@@ -73,9 +73,18 @@ def report_lines(text: str, first: str = "", rest: str | None = None) -> list[st
     return out or [first]
 
 
+def _print_doctor_line(text: str = "") -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        # A redirected Windows stream may not support every diagnostic character.
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(encoding, errors="backslashreplace").decode(encoding))
+
+
 def print_report(text: str, first: str = "", rest: str | None = None) -> None:
     for line in report_lines(text, first, rest):
-        print(line)
+        _print_doctor_line(line)
 
 
 def emit(text: str, *, file: TextIO | None = None) -> None:
@@ -802,7 +811,7 @@ def cmd_doctor(args) -> int:
             capture_fix = str(exc)
             if cfg.exclude_bundle_ids:
                 capture_fix += " Remove exclude_bundle_ids from the config file or FREEFALL_EXCLUDE_BUNDLE_IDS, or drop --exclude-app."
-    print(f"freefall {__version__} doctor\n")
+    _print_doctor_line(f"freefall {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
     perms = _perm_checks()
     for name, status, why in perms:
@@ -811,25 +820,25 @@ def cmd_doctor(args) -> int:
         print_report(why, first=f"  {name:<17} {status:<14} ", rest=" " * 32)
     app_lines, app_fixes, has_app = ([], [], False) if sys.platform != "darwin" else app_status.check()
     if app_lines:
-        print()
+        _print_doctor_line()
         for line in app_lines:
             lead = line[: len(line) - len(line.lstrip())]
             print_report(line.lstrip(), first=lead, rest=lead + "    ")
     try:
         from .capture.displays import cursor_position, list_displays
 
-        print("\nDisplays:")
+        _print_doctor_line("\nDisplays:")
         unit = "px" if sys.platform == "win32" else "pt"
         for d in list_displays():
             main = " main" if d.is_main else ""
-            print(
+            _print_doctor_line(
                 f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
             )
         cx, cy = cursor_position()
-        print(f"  cursor at ({cx:.0f},{cy:.0f})")
+        _print_doctor_line(f"  cursor at ({cx:.0f},{cy:.0f})")
     except Exception as exc:
-        print(f"\nDisplays: error {exc}")
-    print()
+        _print_doctor_line(f"\nDisplays: error {exc}")
+    _print_doctor_line()
     print_report("Provider keys (env var names only, values never printed):")
     for vendor in (
         "openai",
@@ -845,7 +854,7 @@ def cmd_doctor(args) -> int:
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
-    print("\nLocal OpenAI-compatible servers:")
+    _print_doctor_line("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:
         print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
@@ -853,13 +862,13 @@ def cmd_doctor(args) -> int:
 
     for line in data_folder_report(cfg.data_dir):
         if line.startswith("\n"):
-            print()
+            _print_doctor_line()
         if line.startswith("  "):
             # A store row: its columns stay, its last words wrap under them.
             print_report(line.strip(), first="  ", rest="    ")
         else:
             print_report(line.strip(), rest="  ")
-    print()
+    _print_doctor_line()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
     selection = (None, None) if sys.platform == "win32" else app_selection()
     for line in selected_key_report(cfg, *selection):
@@ -872,11 +881,11 @@ def cmd_doctor(args) -> int:
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
     if args.ping:
-        print("\nPing (tiny text requests, provider charges may apply):")
+        _print_doctor_line("\nPing (tiny text requests, provider charges may apply):")
         specs = args.ping_spec or _ping_specs(cfg)
         for spec in specs:
             ok, message = asyncio.run(_ping(spec, cfg))
-            print(f"  {spec:<40} {message}")
+            _print_doctor_line(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
@@ -898,7 +907,7 @@ def cmd_doctor(args) -> int:
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
-            print(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
+            _print_doctor_line(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
     if point_fix:
@@ -908,12 +917,14 @@ def cmd_doctor(args) -> int:
     if plan_fix:
         fixes.append(plan_fix)
     for note in doctor_notes(cfg):
-        print()
+        _print_doctor_line()
         print_report(f"Note: {note}", rest="  ")
     if not fixes:
-        print("\n" + all_good_line(has_app, terminal_ready=not terminal_permission_fixes(perms, _host_app())))
+        _print_doctor_line(
+            "\n" + all_good_line(has_app, terminal_ready=not terminal_permission_fixes(perms, _host_app()))
+        )
     else:
-        print(f"\nTo fix ({len(fixes)}):")
+        _print_doctor_line(f"\nTo fix ({len(fixes)}):")
         for i, fix in enumerate(fixes, 1):
             print_report(fix, first=f"  {i}. ")
     return 0
