@@ -1363,7 +1363,9 @@ async def _run_async(args, cfg: Config) -> int:
         f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
     )
     out.raw(f"log: {tele.path}")
-    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    # A dry run injects nothing, so it can neither verify its result nor finish a
+    # task that needs input: unverified and max_turns fail a live run only.
+    ok = {"done", "asked"} | (set() if live else {"unverified", "max_turns"})
     return 0 if result.status in ok else 1
 
 
