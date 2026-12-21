@@ -1,0 +1,44 @@
+# Runs one Rust test many times on a Windows runner, idle and sharing two CPUs
+# with busy processes, on two builds of our own code and on a control that is
+# known to fail under load. This file lives only on windows-rc-try-load-*
+# branches; pushing one starts it. The builds are the commits named below. They
+# are parents of the pushed commit, so nothing else needs a branch.
+name: Load test
+
+on:
+  push:
+    branches: ["windows-rc-try-load-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test
+  cancel-in-progress: false
+
+jobs:
+  load:
+    name: load
+    if: github.repository == 'Theskr142/freefall'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUST_TOOLCHAIN: "1.98.1"
+      CARGO_TERM_COLOR: never
+      # name | commit | package | cargo target (lib, or a file in tests/) | exact test name
+      LOAD_CONTROL: "control|27f47a9584fbb9fc8af153af75a0981057faef30|freefall-client-core|consent_keepalive|bytes_read_before_the_first_frame_stay_bounded"
+      LOAD_BASE: "base|3cc476ae959ec07ea196f12aaf94e62bc74f3a68|freefall-windows|lib|win::input::tests::background_typing_keeps_line_breaks_and_tabs_in_place"
+      LOAD_FIX: "fix|f6a0452550688635de356e0bcb213b8fb25746a4|freefall-windows|lib|win::input::tests::background_typing_keeps_line_breaks_and_tabs_in_place"
+      LOAD_RUNS: "20"
+      LOAD_BURNERS: "4"
+      LOAD_RUN_SECONDS: "180"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Build, then run idle and under load
+        shell: bash
+        run: python -I -u .github/load/compare.py
