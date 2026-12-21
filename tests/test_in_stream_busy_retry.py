@@ -7,7 +7,8 @@ overloaded_error after HTTP 200) ended the task at once, as did an error event
 with code 503 inside a Gemini or Chat Completions stream (OpenRouter sends
 errors that way). Now they get the same single retry, only before any line of
 the turn went out, and a second failure says what to do. A 4xx, a missing code
-and other error types are unchanged. Offline: the real adapters over an
+and other error types are unchanged, and an event's own code decides even when
+its message quotes another status ("HTTP 529"). Offline: the real adapters over an
 in-memory HTTP transport, a recording input backend, no model or real input.
 """
 
@@ -72,6 +73,10 @@ class Chat:
     def error(code, kind="server_error"):
         return {"error": {"code": code, "type": kind, "message": "synthetic"}}
 
+    @staticmethod
+    def text(line):
+        return {"choices": [{"delta": {"content": line}}]}
+
 
 stream = sse  # a reply that begins with HTTP 200: its SSE body
 
@@ -79,6 +84,12 @@ stream = sse  # a reply that begins with HTTP 200: its SSE body
 def http(status):
     """A reply that fails with this HTTP status (and Retry-After: 2)."""
     return status
+
+
+def held(first, rest):
+    """A reply that begins with HTTP 200, sends `first`, and sends `rest` only
+    once the input backend has posted a click."""
+    return (first, rest)
 
 
 def run(monkeypatch, api, *replies):
@@ -95,7 +106,17 @@ def run(monkeypatch, api, *replies):
             reply = replies[min(len(calls), len(replies)) - 1]
             if isinstance(reply, int):
                 return httpx.Response(reply, headers={"retry-after": "2"}, json=Anthropic.error("overloaded_error"))
+            if isinstance(reply, tuple):
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=after_click(*reply))
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=reply)
+
+        async def after_click(first, rest):
+            yield first.encode()
+            for _ in range(400):
+                if _clicks(backend):
+                    break
+                await asyncio.sleep(0.005)
+            yield rest.encode()
 
         async def wait(seconds):
             waits.append(seconds)
@@ -111,6 +132,13 @@ def run(monkeypatch, api, *replies):
             brain.tasks.close()
 
     return asyncio.run(go())
+
+
+def quoting(code, status_text, **extra):
+    """An in-stream error event whose message quotes another server's status."""
+    return {
+        "error": {"code": code, "message": f"Invalid choice. Earlier {status_text} from previous provider.", **extra}
+    }
 
 
 BUSY_CASES = {
@@ -145,6 +173,11 @@ NOT_BUSY_CASES = {
         Chat,
         stream({"error": {"code": 429, "message": "Provider returned error: overloaded_error"}}),
     ),
+    # The event's code decides, not an "HTTP NNN" its message quotes.
+    "chat-in-stream-400-quoting-http-529": (Chat, stream(quoting(400, "HTTP 529"))),
+    "gemini-in-stream-400-quoting-http-529": (Gemini, stream(quoting(400, "HTTP 529", status="INVALID_ARGUMENT"))),
+    "chat-in-stream-429-quoting-http-529": (Chat, stream(quoting(429, "HTTP 529"))),
+    "chat-in-stream-400-quoting-http-503": (Chat, stream(quoting(400, "HTTP 503"))),  # retried on main
     "chat-in-stream-text-code": (Chat, stream(Chat.error("503"))),
     "chat-in-stream-string-error": (Chat, stream({"error": "overloaded"})),
 }
@@ -181,12 +214,32 @@ def test_a_second_busy_reply_ends_the_task_with_what_to_do(monkeypatch, api, fai
     [
         (Anthropic, stream(Anthropic.text("click 100 200\n"), Anthropic.error("overloaded_error"))),
         (Gemini, stream(Gemini.text("click 100 200\n"), Gemini.error(503))),
+        (Chat, stream(Chat.text("click 100 200\n"), Chat.error(503))),
     ],
-    ids=["anthropic", "gemini"],
+    ids=["anthropic", "gemini", "chat"],
 )
 def test_never_again_once_a_line_of_the_turn_went_out(monkeypatch, api, cut):
     result, calls, waits, _ = run(monkeypatch, api, cut, api.done)
     assert calls == 1 and waits == [], "a line of the turn was handed on: planning again could repeat it"
+    assert result.status == "error"
+
+
+def test_a_partial_line_cut_by_a_busy_server_is_planned_once_more(monkeypatch):
+    # No newline yet: the line never reached the input backend, so planning
+    # the turn again cannot repeat it.
+    cut = stream(Chat.text("click 100 2"), Chat.error(503))
+    result, calls, waits, clicks = run(monkeypatch, Chat, cut, Chat.done)
+    assert waits == [1.0] and calls == 2, result.error
+    assert result.status != "error", result.error
+    assert clicks == 0
+
+
+def test_a_busy_server_after_a_click_went_out_is_not_retried(monkeypatch):
+    # The 503 arrives only once the click was posted: planning again could click twice.
+    cut = held(stream(Chat.text("click 100 200\n")), stream(Chat.error(503)))
+    result, calls, waits, clicks = run(monkeypatch, Chat, cut, Chat.done)
+    assert clicks == 1
+    assert calls == 1 and waits == []
     assert result.status == "error"
 
 
@@ -215,6 +268,14 @@ def test_classification():
         'openai-compatible error: {"type":"error","error":{"type":"overloaded_error"}}',
     ):
         assert blip_delay(ProviderError(text)) is None and next_step(ProviderError(text)) is None
+    # An in-stream event's code decides; text it quotes does not.
+    quoted = "openai-compatible error: Invalid choice. Earlier HTTP 529 from previous provider."
+    for code in (400, 429, "503"):
+        assert blip_delay(ProviderError(quoted, code=code)) is None
+        assert next_step(ProviderError(quoted, code=code)) is None
+    assert blip_delay(ProviderError("Gemini error: UNAVAILABLE", code=503)) == 1.0
+    # Without a code, the adapters' own "HTTP 503 from host" form still counts.
+    assert blip_delay(ProviderError("HTTP 503 from api.example.invalid: busy")) == 1.0
     # In a stream: only a busy server's code becomes a status.
     assert [stream_status(c) for c in (500, 502, 503, 504, 529)] == [500, 502, 503, 504, 529]
     for code in (400, 401, 403, 404, 429, 501, None, "503", 503.0, True):
