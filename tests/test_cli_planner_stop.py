@@ -17,6 +17,9 @@ from freefall.telemetry import read_run
 from freefall.types import DisplayGeometry, Frame
 
 
+STARTUP_S = 10  # CLI startup before the planner stalls; generous for hosted runners
+
+
 @pytest.mark.parametrize("stage", ["first token", "holding shift", "dragging", "monitor lost", "single Esc"])
 def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
     async def run():
@@ -63,7 +66,10 @@ def test_stop_stalled_planner(monkeypatch, tmp_path, capsys, stage):
         cfg = Config(provider="fake:demo", decider="local", data_dir=str(tmp_path), runs_dir=str(tmp_path))
         job = asyncio.create_task(cli._run_async(args, cfg))
         try:
-            await asyncio.wait_for(stalled.wait(), 2)
+            # This first wait covers all of the CLI's startup (config, the local
+            # decider, capture and monitor setup), which can take seconds on a
+            # loaded runner. The 1 s waits below time the stop itself.
+            await asyncio.wait_for(stalled.wait(), STARTUP_S)
             (monitor,) = monitors
             monitor.handle("key_down", ESC_KEYCODE, tagged=False, now=1.0)
             await asyncio.sleep(0)
