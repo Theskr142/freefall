@@ -65,12 +65,17 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+/// Client-only operations. Each runs on its own and never starts the brain;
+/// as an option value each name is plain text.
+const CHECK_CAPTURE: &str = "--check-capture";
+const LIST_APPS: &str = "--list-apps";
+
 fn parse_command(args: &[String]) -> Result<Option<Args>, String> {
-    runner::parse_with_local(args, "--check-capture")
+    runner::parse_with_locals(args, &[CHECK_CAPTURE, LIST_APPS])
 }
 
 #[test]
-fn local_flag_is_only_special_in_option_position() {
+fn check_capture_is_only_special_in_option_position() {
     let parse = |args: &[&str]| parse_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert_eq!(parse(&["--check-capture"]), Ok(None));
     let request = parse(&["--text", "--check-capture"]).unwrap().unwrap();
@@ -86,6 +91,38 @@ fn local_flag_is_only_special_in_option_position() {
     }
 }
 
+#[test]
+fn list_apps_is_only_special_in_option_position() {
+    let parse = |args: &[&str]| parse_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(parse(&["--list-apps"]), Ok(None));
+    let request = parse(&["--text", "--list-apps"]).unwrap().unwrap();
+    assert_eq!(request.text.as_deref(), Some("--list-apps"));
+    let private = parse(&["--private", "--list-apps", "--fake"]).unwrap().unwrap();
+    assert_eq!(private.private.as_deref(), Some("--list-apps"));
+    assert_eq!(parse(&["--text", "--list-apps", "--help"]).unwrap_err(), runner::USAGE);
+    for args in [["--fake", "--list-apps"], ["--list-apps", "--fake"]] {
+        assert_eq!(parse(&args).unwrap_err(), "use --list-apps on its own");
+    }
+}
+
+#[test]
+fn each_local_operation_is_plain_text_for_the_other() {
+    let parse = |args: &[&str]| parse_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let request = parse(&["--text", "--list-apps", "--private", "--check-capture"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.text.as_deref(), Some("--list-apps"));
+    assert_eq!(request.private.as_deref(), Some("--check-capture"));
+    assert_eq!(
+        parse(&["--check-capture", "--list-apps"]).unwrap_err(),
+        "use --check-capture on its own"
+    );
+    assert_eq!(
+        parse(&["--list-apps", "--check-capture"]).unwrap_err(),
+        "use --list-apps on its own"
+    );
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
@@ -94,13 +131,17 @@ pub fn main() -> i32 {
         println!("freefall-windows {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    // A local check or query only. Never start the brain, a capture
+    // session, or input hooks.
     let a = match parse_command(&args) {
-        Ok(None) => return runner::exit_code(check_capture()),
+        Ok(None) if args == [CHECK_CAPTURE] => return runner::exit_code(check_capture()),
+        Ok(None) => return runner::exit_code(list_apps()),
         Ok(Some(a)) => a,
         Err(e) => {
             eprintln!("{e}");
             if e.ends_with(runner::USAGE) {
                 eprintln!("       freefall-windows --check-capture    check support locally without taking a frame");
+                eprintln!("       freefall-windows --list-apps    list local names for --private");
             }
             return 2;
         }
@@ -125,9 +166,34 @@ fn check_capture() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn list_apps() -> Result<(), String> {
+    use std::io::Write;
+
+    win::init()?;
+    let names = winlist::private_app_names(
+        &win::probe::raw_windows(),
+        &win::probe::start_time,
+        &win::probe::image_path,
+    );
+    if names.is_empty() {
+        eprintln!("No apps found for --private. Open or restore an app window and try again.");
+    }
+    let mut out = std::io::stdout().lock();
+    for name in names {
+        writeln!(out, "{name}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn check_capture() -> Result<(), String> {
     Err("--check-capture requires Windows".into())
+}
+
+#[cfg(not(windows))]
+fn list_apps() -> Result<(), String> {
+    Err("--list-apps requires Windows".into())
 }
 
 /// A real run, with the bundled brain started first when none listens

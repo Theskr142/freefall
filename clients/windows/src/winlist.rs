@@ -183,6 +183,41 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
     candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
 }
 
+/// Local suggestions for `--private`. Keep the spelling of the topmost
+/// instance and use the same ASCII case folding as `exe_matches`.
+pub fn private_app_names(
+    windows: &[RawWindow],
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut names = std::collections::BTreeMap::new();
+    for window in windows.iter().filter(|w| w.on_screen()) {
+        let (pid, _) = owner(window);
+        // As in window_infos, omit processes that cannot supply a binding.
+        if !seen.insert(pid) || start_time(pid).is_none() {
+            continue;
+        }
+        let Some(path) = image(pid) else {
+            continue;
+        };
+        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let key = name.to_ascii_lowercase();
+        // The brain checks target_app with str.isprintable(). Do not list a
+        // name it will reject or let direction controls reorder the output.
+        if !key.ends_with(".exe")
+            || key == ".exe"
+            || !freefall_pycompat::text::is_printable(name)
+            || is_frame_host_image(name)
+            || exe_matches(&key, TERMINAL)
+        {
+            continue;
+        }
+        names.entry(key).or_insert_with(|| name.to_string());
+    }
+    names.into_values().collect()
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
 /// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
@@ -423,6 +458,15 @@ mod tests {
             "not ApplicationFrameHost.exe: never re-attributed"
         );
         let list = window_infos(&[frame.clone()], &|pid| Some(pid as u64));
+        let names = private_app_names(
+            std::slice::from_ref(&frame),
+            &|pid| Some(pid as u64),
+            &|pid| match pid {
+                42 => Some(r"C:\Apps\CalculatorApp.exe".into()),
+                _ => Some(FRAME_HOST_IMAGE.into()),
+            },
+        );
+        assert_eq!(names, ["CalculatorApp.exe"]);
         assert_eq!(
             (list[0].0, list[0].1.owner.pid),
             (1, 42),
@@ -685,6 +729,70 @@ mod tests {
         assert_eq!(find_target(&list, "  notepad  ", &image).unwrap(), binding);
         let refused = find_target(&list, "  WindowsTerminal  ", &image).unwrap_err();
         assert!(refused.contains("cannot share Windows Terminal"), "{refused}");
+    }
+
+    #[test]
+    fn listing_checks_each_on_screen_process_once() {
+        let mut minimized = raw(1, 1, [0, 0, 10, 10]);
+        minimized.iconic = true;
+        let mut windows = vec![minimized];
+        windows.extend((2..102).map(|i| raw(i, 2, [0, 0, 10, 10])));
+        windows.push(raw(102, 3, [0, 0, 10, 10]));
+        let checks = std::cell::RefCell::new(Vec::new());
+        let start = |pid| {
+            checks.borrow_mut().push(pid);
+            (pid != 3).then_some(1)
+        };
+        let image = |pid| {
+            assert_eq!(pid, 2);
+            Some("Editor.exe".to_string())
+        };
+        let names = private_app_names(&windows, &start, &image);
+        assert_eq!(names, ["Editor.exe"]);
+        assert_eq!(checks.into_inner(), [2, 3]);
+    }
+
+    #[test]
+    fn private_app_names_are_unique_visible_targets_without_paths() {
+        let mut hidden = raw(1, 1, [0, 0, 10, 10]);
+        hidden.iconic = true;
+        let windows = [
+            hidden,
+            raw(2, 2, [0, 0, 10, 10]),
+            raw(3, 2, [0, 0, 10, 10]),
+            raw(4, 3, [0, 0, 10, 10]),
+            raw(5, 4, [0, 0, 10, 10]),
+        ];
+        let image = |pid| match pid {
+            2 => Some(r"C:\Apps\笔记.exe".into()),
+            3 => Some(r"D:\Apps\My Editor.EXE".into()),
+            4 => Some("C:/Tools/my editor.exe".into()),
+            _ => panic!("queried a minimized window"),
+        };
+        let names = private_app_names(&windows, &|_| Some(1), &image);
+        let list = window_infos(&windows, &|_| Some(1));
+        assert_eq!(names, ["My Editor.EXE", "笔记.exe"]);
+        for name in names {
+            assert!(find_target(&list, &name, &image).is_ok());
+        }
+    }
+
+    #[test]
+    fn private_app_names_skip_shared_hosts_and_unreadable_images() {
+        let images = [
+            Some("WindowsTerminal.exe"),
+            Some(FRAME_HOST_IMAGE),
+            None,
+            Some("bad\nname.exe"),
+            Some("My\u{00a0}Editor.exe"),
+            Some("app\u{200b}.exe"),
+            Some("report\u{202e}cod.exe"),
+        ];
+        let raw_windows: Vec<_> = (0..images.len())
+            .map(|i| raw(i as isize, i as u32, [0, 0, 10, 10]))
+            .collect();
+        let image = |pid: u32| images[pid as usize].map(String::from);
+        assert!(private_app_names(&raw_windows, &|_| Some(1), &image).is_empty());
     }
 
     #[test]

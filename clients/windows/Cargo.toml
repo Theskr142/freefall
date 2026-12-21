@@ -25,6 +25,7 @@ path = "src/bin/fixture.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
+freefall-pycompat.workspace = true
 
 # Tests only, already locked for the core (no new crate).
 [dev-dependencies]

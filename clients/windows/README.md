@@ -11,6 +11,7 @@ freefall-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--mode dry-run|background|guide] [--private APP]
                  [--seconds N] [--confirm deny] [--yes]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
+freefall-windows --list-apps     # local executable names for --private
 ```
 
 - **Push to talk** (`--voice`): the default microphone (WASAPI, PCM16 24 kHz
@@ -57,6 +58,21 @@ Esc twice stops everything.
 If another program uses port 8765, the Start menu launcher tries local ports
 8766 through 8775 for its own brain. It prints the port it chose and checks
 the brain's identity before sending a task.
+
+To find the executable name for an app such as Calculator, open its window
+and run `--list-apps` on its own. Use the name you see in the next command.
+
+```powershell
+freefall-windows --list-apps
+freefall-windows --private CalculatorApp.exe --mode guide --text "Where is the square root button?"
+```
+
+The list prints one name per line, once per app. It omits minimized windows,
+Windows Terminal, the shared Store app frame host and names with nonprinting
+characters that the brain rejects. Listing starts no brain or capture. It
+never prints window titles or full paths.
+The next run resolves the topmost instance again, so bring the window you
+want to the front first if several instances are open.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
