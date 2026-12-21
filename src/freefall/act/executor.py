@@ -17,6 +17,7 @@ from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 POINTER_EVENTS = {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}
+FOREGROUND_CHANGED = "typing stopped: another window took the foreground"
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -52,6 +53,9 @@ class Executor:
         self.killswitch = killswitch or KillSwitch()
         self.live = live
         self.user_event_count: Callable[[], int] | None = None
+        # The foreground window's handle (the CLI sets it on Windows): a live
+        # type line stops before a chunk that would go to another window.
+        self.foreground: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
@@ -127,6 +131,8 @@ class Executor:
         prev: OSEvent | None = None
         count = self.user_event_count if self.live and res.command.verb == "type" else None
         before = count() if count is not None else 0
+        front = self.foreground if self.live and res.command.verb == "type" else None
+        baseline: int | None = None  # read just before the first chunk
         posted = 0
         for index, ev in enumerate(res.events, 1):
             if self.killswitch.stopped:
@@ -140,6 +146,15 @@ class Executor:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
                 break
+            if front is not None and ev.kind == "unicode":
+                # Checked between chunks only: a change during one chunk
+                # still delivers the rest of that chunk.
+                now = front()
+                if baseline is None:
+                    baseline = now
+                elif now != baseline:
+                    res.error = FOREGROUND_CHANGED
+                    break
             self.backend.post(ev)
             posted = index
             if self.live and ev.kind == "unicode":

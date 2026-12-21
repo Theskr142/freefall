@@ -1005,9 +1005,19 @@ def _close_request(tasks, request_id: int) -> None:
         tasks.done(request_id)
 
 
+def watch_foreground(executor, platform: str | None = None) -> None:
+    """On Windows, a live type line stops when another window takes the
+    foreground between its chunks (Executor.foreground)."""
+    if (platform or sys.platform) == "win32":
+        from .act.win_focus import foreground_hwnd
+
+        executor.foreground = foreground_hwnd
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
+    from .act.win_keyboard_focus import focused_brain
     from .brain import Brain, BrainConfig, Printer, timing_table
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
@@ -1057,6 +1067,7 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    watch_foreground(executor)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -1094,7 +1105,10 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    latest: Brain | None = None
+
     def new_brain() -> Brain:
+        nonlocal latest
         # Completed steps, held modifiers and verification belong to one request.
         gate = SafetyGate(
             decider,
@@ -1106,7 +1120,7 @@ async def _run_async(args, cfg: Config) -> int:
             confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
             fast_path=cfg.risk_fast_path,
         )
-        return Brain(
+        brain = focused_brain(Brain)(
             provider=provider,
             decider=decider,
             ring=ring,
@@ -1134,6 +1148,12 @@ async def _run_async(args, cfg: Config) -> int:
                 show_events=not args.quiet,
             ),
         )
+        if latest is not None:
+            # The last line of the request before may just have moved keyboard
+            # focus. The wait before it is read again holds for this one too.
+            brain._focus_moved_t = latest._focus_moved_t
+        latest = brain
+        return brain
 
     brain = new_brain()
     monitor = None
