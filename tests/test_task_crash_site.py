@@ -5,6 +5,7 @@ The overlay and History keep the one-line message."""
 
 import asyncio
 import inspect
+import pathlib
 import re
 from unittest.mock import AsyncMock
 
@@ -49,6 +50,9 @@ def _raises_in(module: str, filename: str, body: str) -> BaseException:
 def test_the_site_is_the_module_line_and_function_without_a_path(tmp_path):
     where = str(tmp_path / "Private Name" / "src" / "freefall" / "server" / "dispatch.py")
     body = "class Brain:\n    def report(self, extra):\n        return extra['cmd_id']\n\ndef go():\n    Brain().report({})\n"
+    # Coverage reports on freefall modules, so this one needs its file.
+    pathlib.Path(where).parent.mkdir(parents=True)
+    pathlib.Path(where).write_text(body, encoding="utf-8")
     exc = _raises_in("freefall.server.dispatch", where, body)
     assert isinstance(exc, KeyError)
     site = crash_site(exc)
@@ -62,7 +66,7 @@ def test_the_innermost_freefall_frame_wins_and_a_library_below_it_is_not_named(t
 
     scope = {"__name__": "freefall.providers.example", "json": json}
     body = "def parse(text):\n    return json.loads(text)\n\ndef go():\n    parse('{')\n"
-    exec(compile(body, str(tmp_path / "example.py"), "exec"), scope)
+    exec(compile(body, "<example>", "exec"), scope)
     with pytest.raises(json.JSONDecodeError) as caught:
         scope["go"]()
     assert crash_site(caught.value) == "freefall.providers.example:2 in parse"
@@ -179,7 +183,7 @@ def _failing_provider(module, error, library=False):
         exec(compile(f"def send():\n    raise {error}\n", "transportlib.py", "exec"), lib)
         scope["send"], raising = lib["send"], "send()"
     body = f"class Failing(FakeProvider):\n    async def stream(self, *args, **kwargs):\n        {raising}\n        yield\n"
-    exec(compile(body, "failing.py", "exec"), scope)
+    exec(compile(body, "<failing>", "exec"), scope)
     return scope["Failing"](script="")
 
 
