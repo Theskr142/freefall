@@ -239,6 +239,14 @@ pub fn control_for_keys(
     Some(known.filter(|h| *h != 0).find(|h| belongs(*h)).unwrap_or(window))
 }
 
+/// The keyboard is nowhere in an app that shows a web page: Windows reports no
+/// focus, and Freefall did not last click in a control outside the page. A key
+/// sent to the window then reaches neither the page nor anything else.
+/// `in_page`: the window is the page's, not the app's own control.
+pub fn page_misses_keys([focus, caret, _]: [isize; 3], clicked: isize, in_page: &dyn Fn(isize) -> bool) -> bool {
+    focus == 0 && [caret, clicked].into_iter().all(|h| h == 0 || in_page(h))
+}
+
 /// Local suggestions for `--private`. Keep the spelling of the topmost
 /// instance and use the same ASCII case folding as `exe_matches`. The shell's
 /// surfaces are left out as in `window_infos`: explorer is a target only while
@@ -841,6 +849,22 @@ mod tests {
             none,
             "a dialog of a window that was there"
         );
+    }
+
+    #[test]
+    fn keys_for_a_page_without_the_keyboard_are_not_sent() {
+        const HOST: isize = 30;
+        const PAGE: isize = 31;
+        const BOX: isize = 7;
+        let lost = |gui, clicked| page_misses_keys(gui, clicked, &|h| [HOST, PAGE].contains(&h));
+        assert!(lost([0, 0, 1], 0), "behind another app, before any click");
+        assert!(lost([0, 0, 0], HOST), "the click has not reached the page yet");
+        assert!(lost([0, PAGE, 1], PAGE), "a caret without the keyboard");
+        assert!(!lost([PAGE, 0, 1], 0), "a field of the page has it");
+        assert!(!lost([HOST, 0, 1], HOST));
+        assert!(!lost([BOX, 0, 1], 0), "the app's own box has it");
+        assert!(!lost([0, BOX, 1], HOST), "its caret stands in one");
+        assert!(!lost([0, 0, 1], BOX), "Freefall clicked in one");
     }
 
     #[test]
