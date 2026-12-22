@@ -116,8 +116,8 @@ mod app {
         Consent(Consent),
         /// The request with this number is over: its check got no answer.
         NoAnswer(u64),
-        /// The request with this number is over.
-        Done(u64, String),
+        /// The request with this number is over: how, and the line for the log.
+        Done(u64, t::End, String),
     }
 
     /// A brain to run on. The tray keeps one it started in `App::brains`.
@@ -179,6 +179,8 @@ mod app {
         request: u64,
         /// Connection checks in a row that this brain did not answer.
         no_answers: u32,
+        /// The latest request the user stopped in the tray.
+        stopped: u64,
         /// What the running client does (Talk and Live toggle their buttons).
         active: Option<t::Kind>,
         /// Its client said the microphone is on.
@@ -515,16 +517,16 @@ mod app {
     /// found is not the tray's to stop.
     fn no_answer(app: &mut App) {
         if app.brains.with(|_| ()).is_none() {
-            append_log(app.task, t::FOUND_NO_ANSWER);
+            nothing_started(app, t::FOUND_NO_ANSWER);
             return set_status(app, "The brain does not answer: see the log.");
         }
         app.no_answers += 1;
         if app.no_answers < t::NO_ANSWERS {
-            append_log(app.task, t::NO_ANSWER_YET);
+            nothing_started(app, t::NO_ANSWER_YET);
             return set_status(app, "The brain did not answer. Try again in a moment.");
         }
         brain_lost(app, t::Lost::NoAnswer);
-        append_log(app.task, "Not started. Try again when the brain is ready.");
+        nothing_started(app, "Not started. Try again when the brain is ready.");
     }
 
     fn start_brain_now(wanted: &dyn Fn() -> bool) -> Result<(Option<StartedBrain>, Ready), String> {
@@ -685,7 +687,7 @@ mod app {
                 _ => STOPPED_FIRST.into(),
             };
             runs.give_up(number);
-            post(hwnd, Event::Done(number, done), &send);
+            post(hwnd, Event::Done(number, t::End::NotStarted, done), &send);
         });
     }
 
@@ -698,7 +700,7 @@ mod app {
                 pipes = Some((out, err));
                 Ok(process)
             });
-            let done = match (started, pipes) {
+            let (end, done) = match (started, pipes) {
                 (Start::Started, Some((out, err))) => {
                     let s2 = send.clone();
                     let errs = std::thread::spawn(move || {
@@ -712,18 +714,19 @@ mod app {
                     let _ = errs.join();
                     // Stop reaches the client until it has ended.
                     match runs.wait(c.number) {
-                        Some(0) => "Done.".to_string(),
-                        Some(1) => {
-                            "Stopped (the brain stopped the task, time ran out, or it failed: see above).".into()
-                        }
-                        Some(code) => format!("The client exited with code {code}."),
-                        None => "Stopped.".into(),
+                        Some(0) => (t::End::Ended, "Done.".to_string()),
+                        Some(1) => (
+                            t::End::Failed,
+                            "Stopped (the brain stopped the task, time ran out, or it failed: see above).".into(),
+                        ),
+                        Some(code) => (t::End::Failed, format!("The client exited with code {code}.")),
+                        None => (t::End::Failed, "Stopped.".into()),
                     }
                 }
-                (Start::Failed(e), _) => format!("cannot start the client: {e}"),
-                _ => STOPPED_FIRST.into(),
+                (Start::Failed(e), _) => (t::End::NotStarted, format!("cannot start the client: {e}")),
+                _ => (t::End::NotStarted, STOPPED_FIRST.into()),
             };
-            post(hwnd, Event::Done(c.number, done), &send);
+            post(hwnd, Event::Done(c.number, end, done), &send);
         });
     }
 
@@ -1132,6 +1135,30 @@ mod app {
         }
     }
 
+    /// A notice from the icon, only while the task window is closed: then
+    /// nobody sees its log. Without a sound, as the microphone may be on.
+    fn notice(app: &App, text: &str) {
+        if unsafe { IsWindowVisible(app.task) }.as_bool() {
+            return;
+        }
+        let mut nid = icon_data(app.tray);
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        fill(&mut nid.szInfoTitle, "Freefall");
+        fill(&mut nid.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        #[cfg(test)]
+        tests::NOTICES.with(|n| n.borrow_mut().push(text.to_string()));
+    }
+
+    /// The user asked for something and nothing starts: say why.
+    fn nothing_started(app: &App, why: &str) {
+        append_log(app.task, why);
+        notice(app, why);
+    }
+
     fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -1142,8 +1169,21 @@ mod app {
     }
 
     fn fill_tip(nid: &mut NOTIFYICONDATAW, s: &str) {
-        let tip: Vec<u16> = s.encode_utf16().take(nid.szTip.len() - 1).collect();
-        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        fill(&mut nid.szTip, s);
+    }
+
+    /// `s` in a fixed field of zeros, cut to leave its last one.
+    fn fill(field: &mut [u16], s: &str) {
+        let last = field.len() - 1;
+        for (to, unit) in field[..last].iter_mut().zip(s.encode_utf16()) {
+            *to = unit;
+        }
+    }
+
+    /// The user's own Stop or Save: the end of that request needs no notice.
+    fn user_stop(app: &mut App) {
+        app.stopped = app.request;
+        stop_task(app);
     }
 
     /// Stop the request, wherever it is: its connection check, its question
@@ -1216,14 +1256,14 @@ mod app {
         // A double click, or a press while the connection check runs or the
         // question is open, starts nothing more.
         if app.runs.busy() {
-            return append_log(app.task, "A task is starting or running: stop it first.");
+            return nothing_started(app, "A task is starting or running: stop it first.");
         }
         let Some(url) = app.url.clone() else {
-            return append_log(app.task, "The brain is not ready yet.");
+            return nothing_started(app, "The brain is not ready yet.");
         };
         if !brain_is_up(app) {
             brain_lost(app, t::Lost::Stopped);
-            return append_log(app.task, "Not started. Try again when the brain is ready.");
+            return nothing_started(app, "Not started. Try again when the brain is ready.");
         }
         let task = text_of(item(app.task, ID_TEXT));
         let private = text_of(item(app.task, ID_PRIVATE));
@@ -1240,7 +1280,7 @@ mod app {
         };
         let args = match t::client_args(&url, &request) {
             Ok(a) => a,
-            Err(e) => return append_log(app.task, &e),
+            Err(e) => return nothing_started(app, &e),
         };
         let Some(number) = app.runs.begin() else { return };
         app.request = number;
@@ -1298,7 +1338,7 @@ mod app {
             let _ = ShowWindow(app.settings, SW_HIDE);
         }
         // A request made with the old settings ends here, started or not.
-        stop_task(app);
+        user_stop(app);
         // Stop our brain, started or still starting, and start one with the new settings.
         app.again = None;
         set_status(app, "Restarting the brain...");
@@ -1340,10 +1380,13 @@ mod app {
                     set_status(app, status);
                 }
             }
-            Event::Done(number, s) => {
+            Event::Done(number, end, s) => {
                 append_log(app.task, &s);
                 // The next request may already have its own buttons and status.
                 if number == app.request {
+                    if number != app.stopped {
+                        notice(app, t::end_notice(end));
+                    }
                     app.active = None;
                     set_buttons(app);
                     // Not while the brain restarts or after it failed.
@@ -1385,6 +1428,7 @@ mod app {
             if !brain_is_up(app) {
                 app.runs.give_up(c.number);
                 brain_lost(app, t::Lost::Stopped);
+                notice(app, t::end_notice(t::End::NotStarted));
                 return append_log(app.task, "Not started: nothing was shared.");
             }
             set_status(app, t::started_status(c.kind));
@@ -1407,7 +1451,7 @@ mod app {
         match msg {
             WM_TRAY => {
                 let what = (lp.0 & 0xFFFF) as u32;
-                if what == WM_LBUTTONUP {
+                if what == WM_LBUTTONUP || what == NIN_BALLOONUSERCLICK {
                     with_app(|a| show(a.task));
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
                     let (status, running) = with_app(|a| (a.status.clone(), a.runs.busy())).unwrap_or_default();
@@ -1454,7 +1498,7 @@ mod app {
                         }
                         show(a.task);
                     }
-                    ID_STOP | ID_STOPBTN => stop_task(a),
+                    ID_STOP | ID_STOPBTN => user_stop(a),
                     ID_RUN => start_request(a, t::Kind::Text),
                     ID_TALK => start_request(a, t::Kind::Talk),
                     ID_LIVE => start_request(a, t::Kind::Live),
@@ -1624,6 +1668,7 @@ mod app {
                     runs: Runs::new(),
                     request: 0,
                     no_answers: 0,
+                    stopped: 0,
                     active: None,
                     listening: false,
                     reused: false,
@@ -1680,6 +1725,11 @@ mod app {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        thread_local! {
+            /// Every notice given in this test.
+            pub static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
 
         fn log_text(parent: HWND) -> String {
             text_of(item(parent, ID_LOG))
@@ -1845,12 +1895,15 @@ mod app {
                         runs: Runs::new(),
                         request: 0,
                         no_answers: 0,
+                        stopped: 0,
                         active: None,
+                        listening: false,
                         reused: false,
                     })
                 });
                 let open = || unsafe { IsWindowVisible(task) }.as_bool();
                 assert!(!open());
+                notices(); // one thread may run every test
                 act(task);
                 let result = (log_text(task), open());
                 APP.with(|a| drop(a.borrow_mut().take()));
@@ -1882,6 +1935,103 @@ mod app {
                 listener
             }
 
+            fn notices() -> Vec<String> {
+                NOTICES.with(|n| n.borrow_mut().drain(..).collect())
+            }
+
+            /// Ctrl+Alt+Space works while the window is closed.
+            #[test]
+            fn a_talk_key_that_starts_nothing_says_why_with_the_window_closed() {
+                if !given_desktop() {
+                    return;
+                }
+                let press = |task| {
+                    let key = Some(WPARAM(HOTKEY_TALK as usize));
+                    unsafe { SendMessageW(task, WM_HOTKEY, key, Some(LPARAM(0))) };
+                };
+                let (log, open) = with_a_closed_window(press);
+                assert!(log.contains("The brain is not ready yet."), "{log}");
+                assert_eq!(notices(), ["The brain is not ready yet."]);
+                assert!(!open);
+                // An open window has the log.
+                with_a_closed_window(|task| {
+                    show(task);
+                    press(task);
+                });
+                assert!(notices().is_empty());
+            }
+
+            #[test]
+            fn the_end_of_a_request_is_told_without_the_answer_with_the_window_closed() {
+                if !given_desktop() {
+                    return;
+                }
+                let done = |a: &mut App, end| {
+                    a.request += 1;
+                    let number = a.request;
+                    on_event(a, Event::Line("say: The invoice is from May 3.".into()));
+                    on_event(a, Event::Done(number, end, "Done.".into()));
+                };
+                let ends = [t::End::Ended, t::End::Failed, t::End::NotStarted];
+                let (log, _) = with_a_closed_window(|_| {
+                    with_app(|a| ends.map(|end| done(a, end)));
+                });
+                assert!(log.contains("The invoice is from May 3."), "{log}");
+                assert_eq!(notices(), ends.map(t::end_notice));
+                with_a_closed_window(|task| {
+                    show(task);
+                    with_app(|a| done(a, t::End::Ended));
+                });
+                assert!(notices().is_empty(), "an open window has the log");
+            }
+
+            /// Nobody needs to hear of their own Stop. The next request's end is told.
+            #[test]
+            fn a_request_the_user_stopped_ends_without_a_notice() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|task| {
+                    let end = |number| {
+                        with_app(|a| {
+                            a.request = number;
+                            on_event(a, Event::Done(number, t::End::Failed, "Stopped.".into()));
+                        });
+                    };
+                    with_app(|a| a.request = 1);
+                    unsafe { SendMessageW(task, WM_COMMAND, Some(WPARAM(ID_STOP)), Some(LPARAM(0))) };
+                    end(1);
+                    assert!(notices().is_empty());
+                    end(2);
+                    assert_eq!(notices(), [t::end_notice(t::End::Failed)]);
+                });
+            }
+
+            #[test]
+            fn a_click_on_the_notice_opens_the_window() {
+                if !given_desktop() {
+                    return;
+                }
+                let (_, open) = with_a_closed_window(|task| {
+                    let click = Some(LPARAM(NIN_BALLOONUSERCLICK as isize));
+                    unsafe { SendMessageW(task, WM_TRAY, Some(WPARAM(1)), click) };
+                });
+                assert!(open);
+            }
+
+            /// Passes without the notices too: this always opened the window.
+            #[test]
+            fn a_brain_that_cannot_start_opens_the_closed_window() {
+                if !given_desktop() {
+                    return;
+                }
+                let (log, open) = with_a_closed_window(|_| {
+                    with_app(|a| on_event(a, Event::Brain(0, Err("synthetic".into()))));
+                });
+                assert!(log.contains("The brain did not start: synthetic"), "{log}");
+                assert!(open);
+            }
+
             #[test]
             fn a_brain_that_does_not_answer_twice_is_started_again() {
                 if !given_desktop() {
@@ -1902,6 +2052,8 @@ mod app {
                 });
                 assert!(log.contains(t::NO_ANSWER_YET), "{log}");
                 assert!(!open);
+                let told = [t::NO_ANSWER_YET, "Not started. Try again when the brain is ready."];
+                assert_eq!(notices(), told);
             }
 
             /// Not over and over: the window opens and says what to do.

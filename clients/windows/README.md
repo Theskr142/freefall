@@ -104,7 +104,9 @@ the headless client. Settings also hold the Live model and its key, and the
 speech-to-text for Talk. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
-sign-in only the icon appears; click it for the task window. Uninstalling
+sign-in only the icon appears; click it for the task window. While that
+window is closed, a notice from the icon says when a request ends or cannot
+start, never what the answer was. Uninstalling
 Freefall takes it away for the user who uninstalls. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
