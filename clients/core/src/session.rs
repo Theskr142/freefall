@@ -569,7 +569,9 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (entries, truncated) = privacy::table_entries(&tree, target, size);
-        let truncated = truncated.then_some(true);
+        // A read that stopped early lists a part too: the planner and a saved
+        // routine must not take it for all there is.
+        let truncated = (truncated || self.b.ax.cut_short()).then_some(true);
         if let Some(last) = self.tables.back()
             && last.size == size
             && last.truncated == truncated

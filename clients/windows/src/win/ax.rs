@@ -293,6 +293,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last tree left something out at a bound of the read.
+    cut: bool,
 }
 
 impl WinAx {
@@ -319,6 +321,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut: false,
             })
         }
     }
@@ -402,6 +405,7 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.cut = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -441,8 +445,13 @@ impl Accessibility for WinAx {
         }
         // An owned dialog can also be listed under its owner: read it once.
         uia::drop_nested_windows(&mut self.last, frame);
+        self.cut = budget.cut;
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

@@ -288,6 +288,8 @@ pub const MAX_DEPTH: usize = 40;
 pub struct Budget {
     pub kept: usize,
     pub seen: usize,
+    /// Something was left out at one of the bounds or at MAX_DEPTH.
+    pub cut: bool,
 }
 
 impl Budget {
@@ -374,16 +376,15 @@ pub fn read_subtree<E: Cached>(
     // before walking the children and return it if the branch is dropped.
     budget.kept += 1;
     let mut children = Vec::new();
-    if depth < MAX_DEPTH && !budget.spent() {
-        let under = under_password || e.is_password();
-        let dialog = under_dialog || e.is_dialog();
-        let view = if in_view { narrow(view, rect) } else { view };
-        for c in e.children() {
-            if budget.spent() {
-                break;
-            }
-            children.extend(read_subtree(&c, under, dialog, depth + 1, view, budget, read));
+    let under = under_password || e.is_password();
+    let dialog = under_dialog || e.is_dialog();
+    let view = if in_view { narrow(view, rect) } else { view };
+    for c in e.children() {
+        if depth >= MAX_DEPTH || budget.spent() {
+            budget.cut = true;
+            break;
         }
+        children.extend(read_subtree(&c, under, dialog, depth + 1, view, budget, read));
     }
     if !in_view && children.is_empty() {
         budget.kept -= 1;
@@ -1757,7 +1758,14 @@ mod tests {
                 "button Send"
             ]
         );
-        assert_eq!(budget, Budget { kept: 8, seen: 12 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 8,
+                seen: 12,
+                cut: false
+            }
+        );
     }
 
     #[test]
@@ -1795,7 +1803,14 @@ mod tests {
         );
         assert!(rows.iter().any(|r| r == "button OK"), "{rows:?}");
         // The 7980 elements out of view were looked at, and none was kept.
-        assert_eq!(budget, Budget { kept: 23, seen: 8003 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 23,
+                seen: 8003,
+                cut: false
+            }
+        );
     }
 
     #[test]
@@ -1843,7 +1858,14 @@ mod tests {
         assert_eq!(names(&page.children[0]), ["Pinned bar"]);
         assert_eq!(names(&page.children[0].children[0]), ["Home"]);
         assert_eq!(titles(&e, [1280, 800]), ["document Example", "link Home"]);
-        assert_eq!(budget, Budget { kept: 5, seen: 8 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 5,
+                seen: 8,
+                cut: false
+            }
+        );
     }
 
     #[test]
@@ -1903,7 +1925,14 @@ mod tests {
                 "checkbox Dark mode"
             ]
         );
-        assert_eq!(budget, Budget { kept: 8, seen: 12 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 8,
+                seen: 12,
+                cut: false
+            }
+        );
     }
 
     #[test]
@@ -1923,14 +1952,28 @@ mod tests {
         };
         let (e, budget, _) = read_fake(&window);
         assert_eq!(titles(&e, [400, 300]), ["button Cannot say", "button Shown"]);
-        assert_eq!(budget, Budget { kept: 3, seen: 4 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 3,
+                seen: 4,
+                cut: false
+            }
+        );
         // With nothing in view under it, a root is kept alone: also a root
         // with no box (it bounds nothing, so a line under it is what is dropped).
         for (window, button) in [([0, 0, 400, 300], [10, -40, 80, 30]), ([0, 0, 0, 0], [10, 0, 80, 1])] {
             let away = fake(control::BUTTON, "Scrolled away", button, vec![]);
             let (e, budget, _) = read_fake(&out(fake(control::WINDOW, "Window", window, vec![away])));
             assert!(e.children.is_empty());
-            assert_eq!(budget, Budget { kept: 1, seen: 2 });
+            assert_eq!(
+                budget,
+                Budget {
+                    kept: 1,
+                    seen: 2,
+                    cut: false
+                }
+            );
         }
         // One that cannot say is kept even with its box out of view: only
         // an element that says it is offscreen is checked against the box.
@@ -1941,7 +1984,14 @@ mod tests {
         let (e, budget, _) = read_fake(&fake(control::WINDOW, "Window", [0, 0, 400, 300], vec![unknown]));
         let names: Vec<&str> = e.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Cannot say, above"]);
-        assert_eq!(budget, Budget { kept: 2, seen: 2 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 2,
+                seen: 2,
+                cut: false
+            }
+        );
     }
 
     #[test]
@@ -2040,7 +2090,8 @@ mod tests {
             budget,
             Budget {
                 kept: MAX_NODES,
-                seen: MAX_NODES
+                seen: MAX_NODES,
+                cut: true
             }
         );
         // With one slot left, a pinned button and its hidden parent cannot
@@ -2063,7 +2114,8 @@ mod tests {
             budget,
             Budget {
                 kept: 1,
-                seen: MAX_SEEN
+                seen: MAX_SEEN,
+                cut: true
             }
         );
         // Deeper than MAX_DEPTH: cut there, as before.
@@ -2071,6 +2123,11 @@ mod tests {
         for _ in 0..MAX_DEPTH + 5 {
             deep = fake(GROUP, "Group", [0, 0, 10, 10], vec![deep]);
         }
-        assert_eq!(read_fake(&deep).1.kept, MAX_DEPTH + 1);
+        let deep = read_fake(&deep).1;
+        assert!(deep.kept == MAX_DEPTH + 1 && deep.cut);
+        // A window that just fits is whole.
+        let full = fake(control::WINDOW, "Fits", [0, 0, 10, 10], buttons(MAX_NODES - 1, 0));
+        let full = read_fake(&full).1;
+        assert!(full.kept == MAX_NODES && !full.cut);
     }
 }
