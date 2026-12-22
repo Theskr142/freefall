@@ -105,7 +105,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// One frame goes out a second, and a line names the frame it was planned on:
 /// two minutes, for a slow model.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
+/// A song or a call timer makes a new list every second, and a line names the
+/// one it was planned on. The app is read again before the line runs.
+const KEEP_TABLES: usize = 128;
 /// Consecutive capture failures before the run ends: a capture that fails is
 /// reported and retried (a device reset, a window being redrawn), but one
 /// that never comes back ends the run with its reason instead of running out
