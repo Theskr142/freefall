@@ -117,17 +117,20 @@ RISKY_HEBREW = re.compile(
 # Buttons that order, buy, cancel a plan, empty the bin or uninstall, in the
 # languages above that asked for these in English only.
 RISKY_BUTTONS = re.compile(
-    r"\b(?:vac[ií]ar? (?:la )?papelera|quitar|(?:tramitar|hacer|confirmar) (?:el )?pedido|desinstalar?|"  # es
+    r"\b(?:vac[ií]ar? (?:la )?papelera|quitar|(?:tramitar|hacer|confirmar) (?:el )?pedido|desinstalar?|"
+    r"inici[ae] sesión|elimine|"  # es
     r"vide[rz]? la corbeille|(?:passer|passez|confirmer|valider|finaliser) (?:la |ma |une )?commande|résili(?:er|ez)|"
-    r"désinstalle[rz]?|"  # fr
-    r"cancelar (?:o )?plano|"  # pt
-    r"papierkorb (?:ent)?leeren|zur kasse|kündigen?|deinstallieren?|"  # de
-    r"очистить корзину|очисти корзину|к оплате|(?:отменить|отмени|отмена) подписк[уи]|(?:сделать|подтвердить) заказ)\b|"  # ru
-    "إفراغ سلة|افراغ سلة|تأكيد الطلب|تاكيد الطلب|إلغاء التثبيت|الغاء التثبيت|"  # ar
-    "ऑर्डर दें|चेकआउट|सदस्यता छोड़|ट्रैश खाली|बिन खाली|अनइंस्टॉल|प्रकाशित करें|"  # hi
-    "傳送|结算|結帳|卸载|解除安裝|清空資源回收筒|清理資源回收筒|"  # zh (Windows in Taiwan says 傳送 for Send)
-    "買う|レジに進|解約|振込|振り込|箱を空に|アンインストール|公開する|"  # ja
-    "휴지통 비우|휴지통을 비우",  # ko
+    r"désinstalle[rz]?|s['’]identifier|identifiez-vous|se reconnecter|reconnectez-vous|"  # fr
+    r"cancelar (?:o )?plano|inici(?:ar|e|a) sessão|"  # pt
+    r"papierkorb (?:ent)?leeren|zur kasse|kündigen?|deinstallieren?|übermitteln?|"
+    r"meld(?:en sie sich|e dich)(?: [^\n.,]{0,40}?)? an(?! uns)|"  # de
+    r"очистить корзину|очисти корзину|к оплате|(?:отменить|отмени|отмена) подписк[уи]|(?:сделать|подтвердить) заказ|"
+    r"оформление заказа|приобрести)\b|"  # ru
+    "إفراغ سلة|افراغ سلة|تأكيد الطلب|تاكيد الطلب|إلغاء التثبيت|الغاء التثبيت|(?:إلغاء|الغاء) تثبيت (?:ال)?(?:تطبيق|برنامج)|سجل الدخول|"  # ar
+    "ऑर्डर दें|चेकआउट|सदस्यता छोड़|ट्रैश खाली|बिन खाली|अनइंस्टॉल|स्थापना रद्द|प्रकाशित करें|साइन करें|(?<!पिन )निकालें|"  # hi
+    "傳送|登錄(?!機碼|金鑰|修正|編輯|檔)|结算|结账|結賬|(?<![连連])(?:结帐|結帳)|卸载|解除安裝|清空資源回收筒|清理資源回收筒|"  # zh (Windows in Taiwan says 傳送 for Send)
+    "買う|レジに進|解約|振込|振り込|箱を空に|アンインストール|公開する|チェックアウト|精算|"  # ja
+    "휴지통 비우|휴지통을 비우|체크아웃|지불하",  # ko
     re.I,
 )
 _IMPERATIVE_WORDS = (

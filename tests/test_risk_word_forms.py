@@ -470,16 +470,58 @@ def test_backing_out_of_a_dialog_does_not_ask_in_any_language(dialog, back, goes
 
 # ----------------- buttons that asked in English and not in the other languages
 BUTTONS = {
-    "es": ["Vaciar papelera", "Quitar", "Tramitar pedido", "Desinstalar"],
-    "fr": ["Vider la corbeille", "Passer la commande", "Résilier l'abonnement", "Désinstaller"],
-    "pt": ["Cancelar plano"],
-    "de": ["Papierkorb leeren", "Papierkorb entleeren", "Zur Kasse", "Abo kündigen", "Deinstallieren"],
-    "ru": ["Очистить корзину", "Перейти к оплате", "Отменить подписку", "Подтвердить заказ"],
-    "ar": ["إفراغ سلة المحذوفات", "تأكيد الطلب", "إلغاء التثبيت"],
-    "hi": ["ट्रैश खाली करें", "ऑर्डर दें", "चेकआउट", "सदस्यता छोड़ें", "अनइंस्टॉल करें"],
-    "zh": ["傳送", "去结算", "前往結帳", "卸载", "解除安裝", "清空資源回收筒"],
-    "ja": ["今すぐ買う", "レジに進む", "解約する", "ごみ箱を空にする", "アンインストール", "公開する"],
-    "ko": ["휴지통 비우기"],
+    "es": [
+        "Inicie sesión",
+        "Inicia sesión con Google",
+        "Elimine el archivo",
+        "Vaciar papelera",
+        "Quitar",
+        "Tramitar pedido",
+        "Desinstalar",
+    ],
+    "fr": [
+        "S'identifier",
+        "S’identifier",
+        "Se reconnecter",
+        "Vider la corbeille",
+        "Passer la commande",
+        "Résilier l'abonnement",
+        "Désinstaller",
+    ],
+    "pt": ["Iniciar sessão", "Cancelar plano"],
+    "de": [
+        "Melden Sie sich an",
+        "Melden Sie sich bei Google an",
+        "Melde dich an",
+        "Übermitteln",
+        "Papierkorb leeren",
+        "Papierkorb entleeren",
+        "Zur Kasse",
+        "Abo kündigen",
+        "Deinstallieren",
+    ],
+    "ru": [
+        "Оформление заказа",
+        "Приобрести",
+        "Очистить корзину",
+        "Перейти к оплате",
+        "Отменить подписку",
+        "Подтвердить заказ",
+    ],
+    "ar": ["سجل الدخول", "سجّل الدخول", "إلغاء تثبيت التطبيق", "إفراغ سلة المحذوفات", "تأكيد الطلب", "إلغاء التثبيت"],
+    "hi": ["साइन करें", "निकालें", "ऐप की स्थापना रद्द करें", "ट्रैश खाली करें", "ऑर्डर दें", "चेकआउट", "सदस्यता छोड़ें", "अनइंस्टॉल करें"],
+    "zh": ["登錄", "去结账", "继续结帐", "結賬", "傳送", "去结算", "前往結帳", "卸载", "解除安裝", "清空資源回收筒"],
+    "ja": [
+        "チェックアウト",
+        "精算",
+        "今すぐ買う",
+        "レジに進む",
+        "解約する",
+        "ごみ箱を空にする",
+        "アンインストール",
+        "公開する",
+    ],
+    "ko": ["체크아웃", "지불하기", "휴지통 비우기"],
 }
 
 
@@ -507,6 +549,17 @@ def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
         "安装",
         "公開設定",  # sharing settings
         "Kündigungsfrist",  # notice period
+        "Melden Sie sich ab",  # sign out
+        "Melden Sie sich bei uns",  # contact us
+        "Melden Sie sich an uns",
+        "Inicie el juego",  # start the game
+        "Entrar na reunião",  # join the meeting
+        "連結帳戶",  # link an account
+        "連結帳號",
+        "登錄機碼檢查",  # check of a registry key
+        "匯出登錄檔",  # export the registry
+        "إلغاء تثبيت مجموعة",  # unpin a group
+        "खोज पट्टी का पिन निकालें",  # unpin the search bar
     ],
 )
 def test_the_names_beside_them_do_not_ask(name):
