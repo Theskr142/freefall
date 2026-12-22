@@ -543,7 +543,9 @@ fn hear_answer<T: Transport>(
         CaptureScope::Private { name, .. } => name.as_str(),
         CaptureScope::FullScreen { .. } => "",
     };
-    let question = c.question().map(|q| (q.id.clone(), spoken::line(&q.text, app)));
+    let question = c
+        .question()
+        .map(|q| (q.id.clone(), spoken::line(&q.line, app, q.goes_ahead.is_some())));
     let mut hint = None;
     if question.is_some() {
         // Shown now, so not again with the results at the end.

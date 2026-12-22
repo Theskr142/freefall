@@ -25,10 +25,12 @@ const PAUSE: Duration = Duration::from_millis(300);
 /// A line takes a few seconds: a voice that never ends is broken.
 const MAX_READING: Duration = Duration::from_secs(20);
 /// The longest line read aloud, in characters. A longer one is on the screen.
-const MAX_LINE: usize = 120;
+const MAX_LINE: usize = 200;
 
 pub const LISTENING: &str = "answer: listening";
 pub const MICROPHONE_OFF: &str = "answer: microphone off";
+/// Only that there is a question was read: it has to be seen.
+pub const NOT_READ: &str = "answer: on the screen only";
 const ON_SCREEN: &str = "Freefall has a question. It is on the screen.";
 
 /// What the run does next, in this order.
@@ -146,6 +148,9 @@ impl Answers {
     }
 
     fn read(&mut self, text: &str, now: Instant, todo: &mut Vec<Do>) {
+        if text == ON_SCREEN {
+            todo.push(Do::Show(NOT_READ.into()));
+        }
         match self.reader.read(text) {
             Ok(()) => self.state = State::Reading(now),
             Err(e) => self.fail(&e, todo),
@@ -174,12 +179,41 @@ impl Drop for Answers {
 }
 
 /// The question as one short spoken line: a press or a click on a named thing
-/// (`press #12 (button "Send")`), or on a key. For everything else only that
-/// there is a question: a typed text can be long, or a password.
-pub fn line(text: &str, app: &str) -> String {
-    let said = what(text).map(|what| format!("Freefall wants to {what} in {app}. Okay?"));
-    said.filter(|s| s.chars().count() <= MAX_LINE)
+/// (`press #12 (button "Send")`), or on a key, and for a send the box and its
+/// words (`, Message Sarah: "I am late"`). For everything else only that there
+/// is a question: a typed text can be long, or a password. `goes_ahead`: the
+/// person asked for this send, so only a no is needed.
+pub fn line(text: &str, app: &str, goes_ahead: bool) -> String {
+    said(text, app, goes_ahead)
+        .filter(|s| s.chars().count() <= MAX_LINE)
         .unwrap_or_else(|| ON_SCREEN.into())
+}
+
+fn said(text: &str, app: &str, goes_ahead: bool) -> Option<String> {
+    // Where the command ends: at its button's name, or after the key.
+    let (command, message) = match text.split_once("\"), ") {
+        Some((command, message)) => (format!("{command}\")"), Some(message)),
+        None if text.contains(" #") => (text.to_string(), None),
+        None => match text.split_once(", ") {
+            Some((command, message)) => (command.to_string(), Some(message)),
+            None => (text.to_string(), None),
+        },
+    };
+    let what = what(&command)?;
+    let Some(message) = message else {
+        return (!goes_ahead).then(|| format!("Freefall wants to {what} in {app}. Okay?"));
+    };
+    // The box and all its words. A long text comes only with its start.
+    let (to, words) = message.strip_suffix('"')?.split_once(": \"")?;
+    if to.contains('"') || words.is_empty() {
+        return None;
+    }
+    let words = words.trim_end_matches('.');
+    Some(if goes_ahead {
+        format!("Freefall sends this in {app}. {to}: {words}. Say no to stop it.")
+    } else {
+        format!("Freefall wants to {what} in {app}. {to}: {words}. Okay?")
+    })
 }
 
 fn what(text: &str) -> Option<String> {
@@ -440,9 +474,52 @@ mod tests {
             ("open \"notes.txt\"", ON_SCREEN),
             ("", ON_SCREEN),
         ] {
-            assert_eq!(line(text, "Outlook"), want, "{text}");
+            assert_eq!(line(text, "Outlook", false), want, "{text}");
+            assert_eq!(line(text, "Outlook", true), ON_SCREEN, "no message to read: {text}");
         }
-        let long = format!("press #1 (button \"{}\")", "a".repeat(120));
-        assert_eq!(line(&long, "Outlook"), ON_SCREEN);
+        let long = format!("press #1 (button \"{}\")", "a".repeat(200));
+        assert_eq!(line(&long, "Outlook", false), ON_SCREEN);
+    }
+
+    #[test]
+    fn a_send_is_read_with_its_box_and_all_its_words() {
+        let send = "press #12 (button \"Send\"), Message Sarah: \"I am late, sorry.\"";
+        assert_eq!(
+            line(send, "Slack", false),
+            "Freefall wants to press Send in Slack. Message Sarah: I am late, sorry. Okay?"
+        );
+        assert_eq!(
+            line(send, "Slack", true),
+            "Freefall sends this in Slack. Message Sarah: I am late, sorry. Say no to stop it."
+        );
+        assert_eq!(
+            line("press enter, Sarah: \"on my way\"", "Slack", false),
+            "Freefall wants to press enter in Slack. Sarah: on my way. Okay?"
+        );
+        let long = format!("press #12 (button \"Send\"), Sarah: \"{}\"", "word ".repeat(50));
+        for text in [
+            // Not all of it, or not to be told apart.
+            "press #12 (button \"Send\"), Sarah: a long text that starts with \"Dear all\"",
+            "press #12 (button \"Send\"), \"Sarah\": \"hi\"",
+            "press #12 (button \"Send\"), Sarah",
+            "press #12 (button \"Send\"), Sarah: \"\"",
+            "press #12 (button \"Send\") (held: shift), Sarah: \"hi\"",
+            "type \"a\", Sarah: \"hi\"",
+            &long,
+        ] {
+            assert_eq!(line(text, "Slack", false), ON_SCREEN, "{text}");
+            assert_eq!(line(text, "Slack", true), ON_SCREEN, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_is_not_read_out_says_so() {
+        let (mut a, room) = answers();
+        let now = Instant::now();
+        assert_eq!(a.step(Some(("k_1", ON_SCREEN)), None, now), [show(NOT_READ)]);
+        room.borrow_mut().speaking = false;
+        a.step(Some(("k_1", ON_SCREEN)), None, now);
+        let next = a.step(Some(("k_1", ON_SCREEN)), None, now + PAUSE);
+        assert_eq!(next, [Do::Listen("k_1".into()), show(LISTENING)]);
     }
 }
