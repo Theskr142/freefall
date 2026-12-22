@@ -37,7 +37,7 @@ use std::rc::Rc;
 /// Where a spoken task comes from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Voice {
-    /// The default microphone, until Enter (or the end of input).
+    /// The default microphone, until Enter.
     Mic,
     /// A WAV file, played in real time.
     File(String),
@@ -596,9 +596,23 @@ fn ask_confirm(lines: &Control, r: &crate::protocol::ConfirmRequest) -> bool {
     approved
 }
 
-/// Stream a push to talk until the source ends, a control line comes (Enter),
-/// Esc twice, or [`voice::MAX_TALK`]; then `input.audio.end`. The brain
-/// transcribes it and starts the task.
+/// Whether the user sent the talk (Enter). One that ends any other way starts
+/// nothing: the user may still be speaking, or be gone.
+fn talk_sent(line: Option<&str>, talked: Duration) -> Result<bool, String> {
+    match line {
+        Some(voice::END) => Err("voice: the input closed before you sent it, so nothing was started.".into()),
+        Some(_) => Ok(true),
+        None if talked >= voice::MAX_TALK => Err(format!(
+            "voice: {} s passed and you did not send it, so nothing was started. Say it again in shorter parts.",
+            voice::MAX_TALK.as_secs()
+        )),
+        None => Ok(false),
+    }
+}
+
+/// Stream a push to talk until Enter (or a file has played out), then
+/// `input.audio.end`: the brain transcribes it and starts the task. Esc twice,
+/// a microphone that fails and [`voice::MAX_TALK`] end it unsent.
 fn talk<T: Transport>(
     c: &mut Client<T>,
     source: &mut voice::AudioSource,
@@ -621,12 +635,9 @@ fn talk<T: Transport>(
         if chunk.done {
             break;
         }
-        if control.is_some_and(|l| l.try_line().is_some()) {
+        let line = control.and_then(Control::try_line);
+        if talk_sent(line.as_deref(), start.elapsed())? {
             send(c, &source()?)?; // what the microphone still held
-            break;
-        }
-        if start.elapsed() >= voice::MAX_TALK {
-            output(format!("voice: cut at {} s", voice::MAX_TALK.as_secs()));
             break;
         }
         c.poll_user()?;
@@ -1001,6 +1012,17 @@ mod tests {
             ]
         );
         assert!(log_lines("capture", Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_talk_nobody_sent_in_time_starts_nothing() {
+        let (early, late) = (Duration::from_secs(1), voice::MAX_TALK);
+        assert_eq!(talk_sent(None, early), Ok(false));
+        assert_eq!(talk_sent(Some(""), early), Ok(true));
+        assert_eq!(talk_sent(Some(""), late), Ok(true));
+        for (line, talked) in [(None, late), (Some(voice::END), early)] {
+            assert!(talk_sent(line, talked).unwrap_err().contains("nothing was started"));
+        }
     }
 
     #[test]
