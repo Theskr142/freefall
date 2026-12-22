@@ -151,7 +151,8 @@ BACKGROUND_HINT = (
 # the field's whole text by element (the macOS shape is cmd+a, then type).
 EDIT_TEXT_HINT = (
     'type #N "text" types into a field and adds to what is there. To change text already in a field, write '
-    'press ctrl+a, then type #N "the whole new text": together they replace it.'
+    'press ctrl+a, then type #N "the whole new text": together they replace all of it. Do this only when you '
+    "can see all of the field's text; if it goes on out of view, say so with say instead."
 )
 
 # A client of an earlier release refuses that select-all in Background mode

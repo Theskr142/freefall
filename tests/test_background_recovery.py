@@ -37,7 +37,8 @@ from freefall.server.dispatch import (
 )
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
-from test_server import ack, client, send, until
+from test_frame_hold_recovery import finish
+from test_server import ack, client, frame, send, until
 
 import base64
 from io import BytesIO
@@ -203,6 +204,7 @@ def test_every_background_hint_says_the_same_thing_about_changing_text():
     # holds press ctrl+a and the next type #N replaces), and a calculator on
     # Windows is driven by typed keys, which never bring it to the front.
     assert "press ctrl+a, then type #N" in EDIT_TEXT_HINT
+    assert "only when you can see all of the field's text" in EDIT_TEXT_HINT
     assert EDIT_TEXT_HINT in LINUX_BACKGROUND_HINT and EDIT_TEXT_HINT in WINDOWS_BACKGROUND_HINT
     assert "backspace and type the rest again" not in WINDOWS_BACKGROUND_HINT
     assert "calculator never press its buttons" in WINDOWS_BACKGROUND_HINT
@@ -789,3 +791,98 @@ def test_a_select_all_the_repeat_guard_skips_takes_its_type_with_it(monkeypatch,
     sent, writes = asyncio.run(run())
     assert sent == PAIR * 2, sent
     assert len(writes) == 2
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_live_is_told_that_a_select_all_on_its_own_did_not_run(monkeypatch, platform):
+    # Live sends each line of an action as a call of its own, and the client
+    # forgets a select-all when a call ends: the plain type after it would add
+    # to the text while Live was told both lines are ok.
+    from freefall.live.agent import LiveAgent
+    from freefall.live.fake import FakeLiveBackend
+
+    as_brain_host(monkeypatch, platform)
+    planner(monkeypatch, [['done "x"']], [])
+
+    async def run():
+        async with client("background", platform=platform, target_app="FixtureApp") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            agent = LiveAgent(s, FakeLiveBackend(), None, None)
+            refused = await finish(ws, asyncio.create_task(agent.tool_act(["press ctrl+a", 'type "new"'])))
+            # Control: the same text alone is sent.
+            plain = await finish(ws, asyncio.create_task(agent.tool_act(['type "new"'])))
+            return refused, plain
+
+    (commands, result), (sent, control) = asyncio.run(run())
+    assert commands == [], commands
+    assert result["ok"] is False and len(result["done"]) == 1
+    assert result["error"].startswith("press ctrl+a (refused: ")
+    assert [c["line"] for c in sent] == ['type "new"'] and control["ok"] is True
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_direct_commands_replace_only_with_both_lines_in_one_call(monkeypatch, platform):
+    as_brain_host(monkeypatch, platform)
+    planner(monkeypatch, [['done "x"']], [])
+    pair = ["press ctrl+a", 'type #5 "new"']
+
+    async def run():
+        async with client("background", platform=platform, target_app="FixtureApp", capabilities=["ax.elements"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[NAME_FIELD])
+            alone = await finish(ws, asyncio.create_task(s.call("act", lines=pair[:1])))
+            both = await finish(ws, asyncio.create_task(s.call("act", lines=pair)))
+            return alone, both
+
+    (commands, result), (sent, replaced) = asyncio.run(run())
+    assert commands == [] and "(refused: " in result[-1]
+    assert [c["line"] for c in sent] == pair
+    assert len(replaced) == 2 and all(line.endswith("(ok)") for line in replaced), replaced
+
+
+def test_a_text_too_long_to_replace_is_advice_and_the_task_goes_on(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['type "x"'], ['done "said so"']], seen)
+    refusal = "replace_too_long: the field holds more than 2000 characters; nothing was changed"
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="change Tuesday to Wednesday")
+            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], refusal)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert "did not run (replace_too_long)" in seen[1][1]
+    assert RECOVERY_HINTS["replace_too_long"] in seen[1][1]
+    assert "press ctrl+a" not in RECOVERY_HINTS["replace_too_long"]
+
+
+def test_a_replace_that_went_stale_asks_for_the_select_all_again(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [PAIR, ['done "x"']], seen)
+
+    async def run():
+        async with client("background", platform="windows", target_app="FixtureApp", capabilities=["ax.elements"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[NAME_FIELD])
+            await send(ws, "input.text.append", text="replace the name with the new one")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "stale_target")
+            await ws.send(frame(18))
+            await send(ws, "ax.elements", table="t2", frame_seq=18, frame=[128, 96], elements=[NAME_FIELD])
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert "write press ctrl+a again before type #N" in seen[1][1]
