@@ -32,13 +32,16 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, IInspectable, Interface, Ref};
+use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
+use windows::core::{BOOL, IInspectable, Interface, PCWSTR, Ref};
 
 use super::awake::Awake;
 use super::jpeg::Jpeg;
@@ -318,40 +321,79 @@ impl Drop for Stream {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Monitor {
+    /// The display number on the wire (`winlist::display_ids`).
+    id: u32,
     handle: HMONITOR,
     /// `[left, top, right, bottom]`, physical pixels.
     rect: [i32; 4],
 }
 
+/// Handle, whether it is the primary one, the picture's rect and its output (`\\.\DISPLAY1`).
+type Found = (HMONITOR, bool, RECT, [u16; 32]);
+
 unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT)>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
+    // SAFETY: lparam is the &mut Vec<Found> passed below.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<Found>) };
+    let mut ex = MONITORINFOEXW::default();
+    ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: valid monitor handle from the enumeration and a sized struct.
-    if !unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
+    if !unsafe { GetMonitorInfoW(m, &mut ex as *mut _ as *mut MONITORINFO) }.as_bool() {
         out.clear();
         return BOOL(0); // A partial list could assign this display id to another monitor.
     }
-    out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
+    let info = ex.monitorInfo;
+    out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor, ex.szDevice));
     BOOL(1)
 }
 
-/// Monitors, the primary first: display 1 is the primary monitor.
-fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
+/// The monitors that show this output, each by a name that stays the same when
+/// it is unplugged and comes back. The output's own name when Windows gives none.
+fn monitor_names(output: &[u16; 32]) -> Vec<String> {
+    let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(s));
+    let mut found = Vec::new();
+    for i in 0.. {
+        let mut d = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Windows ended the output's name with a zero; the struct is sized.
+        let more =
+            unsafe { EnumDisplayDevicesW(PCWSTR(output.as_ptr()), i, &mut d, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool();
+        if !more {
+            break;
+        }
+        found.push((d.StateFlags.contains(DISPLAY_DEVICE_ACTIVE), text(&d.DeviceID)));
+    }
+    // One that is connected but shows no picture says nothing about this output.
+    let any = found.iter().any(|(active, _)| *active);
+    let mut names: Vec<String> = found
+        .into_iter()
+        .filter(|(active, name)| (*active || !any) && !name.is_empty())
+        .map(|(_, name)| name)
+        .collect();
+    if names.is_empty() {
+        names.push(text(output));
+    }
+    names
+}
+
+/// Monitors, the primary first: display 1 is the one that was primary at the start.
+fn monitors(known: &mut Vec<Vec<String>>) -> Vec<Monitor> {
+    let mut found: Vec<Found> = Vec::new();
     // SAFETY: the callback only pushes into `found`, which outlives the call.
     let complete =
         unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
     if !complete.as_bool() {
         return Vec::new();
     }
-    found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
+    found.sort_by_key(|(_, primary, r, _)| (!primary, r.left, r.top));
+    let names: Vec<Vec<String>> = found.iter().map(|(.., output)| monitor_names(output)).collect();
+    let ids = winlist::display_ids(known, &names);
     found
         .into_iter()
-        .map(|(handle, _, r)| Monitor {
+        .zip(ids)
+        .map(|((handle, _, r, _), id)| Monitor {
+            id,
             handle,
             rect: [r.left, r.top, r.right, r.bottom],
         })
@@ -361,8 +403,8 @@ fn monitors() -> Vec<Monitor> {
 // The first WGC frame can take two seconds. Only send it with the coordinates
 // used for planning if the same display still occupies that rectangle (#748).
 fn check_display(display: u32, planned: &[Monitor], current: &[Monitor]) -> Result<(), String> {
-    let index = display.wrapping_sub(1) as usize;
-    match (planned.get(index), current.get(index)) {
+    let find = |m: &[Monitor]| m.iter().find(|m| m.id == display).copied();
+    match (find(planned), find(current)) {
         (Some(before), Some(after)) if before == after => Ok(()),
         _ => Err("capture: display layout changed or could not be read. Check the displays and retry".into()),
     }
@@ -372,6 +414,8 @@ pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
+    /// Every monitor seen so far (`winlist::display_ids`).
+    known: Vec<Vec<String>>,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
@@ -409,7 +453,8 @@ fn support_error(e: windows::core::Error) -> String {
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
         check_support()?;
-        let monitors = monitors();
+        let mut known = Vec::new();
+        let monitors = monitors(&mut known);
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
@@ -417,6 +462,7 @@ impl WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             monitors,
+            known,
             streams: HashMap::new(),
             target,
             awake: None,
@@ -431,13 +477,14 @@ impl WinCapture {
     /// The session calls this at the top of every capture cycle, so
     /// a failed enumeration must invalidate the previous bounds too.
     fn refresh_layout(&mut self) {
-        let fresh = monitors();
+        let fresh = monitors(&mut self.known);
         if fresh == self.monitors {
             return;
         }
-        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
+        let at = |m: &[Monitor]| -> Vec<winlist::DisplayAt> {
+            m.iter().map(|m| (m.id, m.handle.0 as isize, m.rect)).collect()
+        };
+        for key in winlist::stale_monitor_keys(&at(&self.monitors), &at(&fresh)) {
             self.streams.remove(&key);
         }
         self.monitors = fresh;
@@ -446,7 +493,8 @@ impl WinCapture {
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
         let m = *self
             .monitors
-            .get(display.wrapping_sub(1) as usize)
+            .iter()
+            .find(|m| m.id == display)
             .ok_or("capture: unknown display")?;
         let key = -(display as isize);
         if !self.streams.contains_key(&key) {
@@ -509,9 +557,8 @@ impl Capture for WinCapture {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
             .iter()
-            .enumerate()
-            .map(|(i, m)| DisplayInfo {
-                id: i as u32 + 1,
+            .map(|m| DisplayInfo {
+                id: m.id,
                 width_pt: (m.rect[2] - m.rect[0]) as f64,
                 height_pt: (m.rect[3] - m.rect[1]) as f64,
                 scale: 1.0,
@@ -523,7 +570,7 @@ impl Capture for WinCapture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         // Layout is refreshed by the session (refresh()) before this read
         // each capture cycle; never the startup layout (#748).
-        let m = self.monitors.get(display.checked_sub(1)? as usize)?;
+        let m = self.monitors.iter().find(|m| m.id == display)?;
         Some([
             m.rect[0] as f64,
             m.rect[1] as f64,
@@ -544,7 +591,7 @@ impl Capture for WinCapture {
             true => format!("the PC is locked and Freefall can no longer see the screen ({e})"),
             false => e,
         })?;
-        check_display(display, &self.monitors, &monitors())?;
+        check_display(display, &self.monitors, &monitors(&mut self.known))?;
         Ok(frame)
     }
 }
@@ -622,6 +669,7 @@ mod tests {
     #[test]
     fn a_frame_needs_the_same_monitor_and_bounds_after_capture() {
         let monitor = Monitor {
+            id: 1,
             handle: HMONITOR::default(),
             rect: [0, 156, 1280, 876],
         };
@@ -637,8 +685,20 @@ mod tests {
         assert!(check_display(1, &[monitor], &[moved]).is_err());
         assert!(check_display(1, &[monitor], &[replacement]).is_err());
         assert!(check_display(1, &[monitor], &[]).is_err());
-        assert!(check_display(2, &[moved, monitor], &[moved]).is_err());
-        assert!(check_display(1, &[monitor, moved], &[monitor]).is_ok());
+        let second = Monitor { id: 2, ..moved };
+        assert!(check_display(2, &[monitor, second], &[monitor]).is_err());
+        assert!(check_display(1, &[monitor, second], &[monitor]).is_ok());
+        // The other screen is the main one now, at the same place.
+        assert!(check_display(1, &[monitor, second], &[Monitor { id: 2, ..monitor }]).is_err());
+    }
+
+    #[test]
+    fn the_monitors_of_this_pc_have_names_and_keep_their_numbers() {
+        let mut known = Vec::new();
+        let first = monitors(&mut known);
+        assert!(first.iter().enumerate().all(|(i, m)| m.id == i as u32 + 1));
+        assert!(known.iter().flatten().all(|name| !name.is_empty()));
+        assert!(monitors(&mut known) == first);
     }
 
     #[test]

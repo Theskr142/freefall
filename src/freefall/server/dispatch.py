@@ -30,7 +30,8 @@ from ..config import from_tray
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SELECTION_REASON, SafetyGate, _unside
+from ..safety.gate import FORMULA_REASON, MODIFIER_KEYS, SELECTION_REASON, SafetyGate, _unside
+from ..safety.plain_editor import program
 from ..tasks.routines import Recording
 
 
@@ -193,7 +194,11 @@ class WireGate(SafetyGate):
         target = (
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
-            else (verdict.reason if verdict.reason.startswith(("the focused element", SELECTION_REASON)) else "")
+            else (
+                verdict.reason
+                if verdict.reason.startswith(("the focused element", SELECTION_REASON, FORMULA_REASON))
+                else ""
+            )
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if self.replacing:
@@ -430,6 +435,10 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    # Windows Background mode waits until the app takes what is typed.
+    "app_not_responding": "the app does not answer right now. What went out before may still happen. Write "
+    "wait 3000, then look at the new screenshot and do only what is missing. If the app stays like this, tell "
+    "the user with say.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say.",
     "other_window": "the keyboard is in another window of this app, which the user may be typing in, so nothing "
@@ -449,7 +458,10 @@ RECOVERY_HINTS = {
     "keys (arrows to move, backspace or delete to remove, then type) or the listed elements; if only a shortcut "
     "will do, say so with say.",
     # Windows, Background mode: refused before anything was sent to the app.
-    "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
+    "value_refused": "that control did not take the value and still shows the old one. Write a plain number in its "
+    "range, or click it by its position and use the arrow keys.",
+    "element_no_press": "that control has no press action, so nothing was pressed. A slider or number box takes its "
+    'number with type #N "8". Otherwise click it by its position, use '
     "another listed element that leads to the same place, or say so with say.",
     "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
     "or say so with say.",
@@ -626,6 +638,15 @@ class SessionBrain(Brain):
         if not isinstance(focus, dict) or _cmd_serial(focus.get("after_cmd")) != s.serial:
             return None
         return bundle
+
+    def plain_app(self):
+        """A Windows client keeps input in its one app: the program the user
+        chose (`notepad`, `Excel.exe`). Not in Drive, where keys follow the
+        window in front."""
+        s = self.executor.s
+        if s.local or not s.private_capture or s.mode not in ("background", "dry-run"):
+            return None
+        return program(s.target_app) if resolve_platform(s.platform) == "windows" else None
 
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)

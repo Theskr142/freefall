@@ -3,7 +3,7 @@ date" or "book it for next Friday" is not a guess. In Background the picture
 shows one window and no clock. No model, no real input."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -83,3 +83,16 @@ def test_the_part_that_is_cached_has_no_date(monkeypatch):
     before = system_prompt()
     monkeypatch.setattr(prompt, "local_now", lambda: datetime(2031, 5, 6, 7, 8), raising=False)
     assert system_prompt() == before and "Now:" not in before
+
+
+def test_a_new_time_zone_is_noticed_while_the_brain_runs(monkeypatch):
+    def ahead_of_utc():
+        return prompt.local_now() - datetime.now(timezone.utc).replace(tzinfo=None)
+
+    at_home = ahead_of_utc()
+    with monkeypatch.context() as m:
+        m.setenv("TZ", "XXX-9:37")  # this process only, and a zone no PC has
+        away = ahead_of_utc()
+    back = ahead_of_utc()  # also puts the zone back for the next tests
+    assert abs(away - timedelta(hours=9, minutes=37)) < timedelta(seconds=5)
+    assert abs(back - at_home) < timedelta(seconds=5)

@@ -135,7 +135,10 @@ the disclosure, Private mode, Esc twice and the owner proof are the client's.
 Before a task it runs a connection check and asks, in a dialog, with the
 hosted services the brain named; Enter alone answers No there. One task at a
 time: a second press while one is being checked, asked about or running
-starts nothing. Stop (and Quit,
+starts nothing. While a task without a Private app runs, Freefall's own windows
+are not in the pictures of the screen, so they do not hide what you ask about.
+Until it ends they are also missing from your own screenshots, and from a
+screen you share. Stop (and Quit,
 or saving Settings) ends it at any of those points, so a task you stopped
 before it started never starts. If its brain stops, the tray says so, shows
 the brain's last lines and starts it again with your Settings, once in five

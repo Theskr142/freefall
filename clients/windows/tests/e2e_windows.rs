@@ -685,6 +685,71 @@ fn an_open_popup_menu_is_listed_first_and_marked() {
     );
 }
 
+/// Typing a number into a slider sets it, and the app hears of it. The classic
+/// one takes any text, says it worked and stays where it is.
+#[test]
+fn a_slider_goes_to_the_typed_number() {
+    if !enabled() {
+        return;
+    }
+    const CLASSIC: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+        $f = New-Object Windows.Forms.Form; $s = New-Object Windows.Forms.TrackBar; $s.AccessibleName = 'Volume'; \
+        $s.Maximum = 10; $s.Add_Scroll({ [Console]::Out.WriteLine('scroll') }); \
+        $s.Add_ValueChanged({ [Console]::Out.WriteLine('set ' + $s.Value) }); $f.Controls.Add($s); \
+        $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
+    const WPF: &str = "Add-Type -AssemblyName PresentationFramework; \
+        $w = New-Object Windows.Window; $w.Width = 400; $w.Height = 200; \
+        $s = New-Object Windows.Controls.Slider; $s.Maximum = 10; \
+        [Windows.Automation.AutomationProperties]::SetName($s, 'Volume'); \
+        $s.Add_ValueChanged({ [Console]::Out.WriteLine('set ' + $s.Value) }); $w.Content = $s; \
+        $w.Add_ContentRendered({ [Console]::Out.WriteLine('ready') }); [void]$w.ShowDialog()";
+    win::init().unwrap();
+    let mut wrong = Vec::new();
+    for form in [CLASSIC, WPF] {
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", form])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = lines(&mut child);
+        let pid = child.id();
+        let _form = Proc(child);
+        assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+        let target = TargetBinding {
+            pid,
+            start_time: win::probe::start_time(pid).unwrap(),
+        };
+        let mut b = win::backends(Some(target), true).unwrap();
+        let screen = b.capture.display_bounds(1).unwrap();
+        let size = [screen[2] as u32, screen[3] as u32];
+        let tree = b.ax.tree(target, screen, size).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, size);
+        let slider = table.iter().find(|e| e.title.as_deref() == Some("Volume")).unwrap();
+        let mut typed = |text: &str| b.ax.act(target, slider, &AxAction::Insert(text.into()));
+        let soon = Duration::from_secs(3);
+        for (number, heard) in [("8", "set 8"), ("3", "set 3")] {
+            let did = typed(number);
+            let app: Vec<String> = std::iter::from_fn(|| out.recv_timeout(soon).ok()).collect();
+            println!(
+                "SLIDER {} | type {number:?} -> {did:?}, the app heard {app:?}",
+                slider.role
+            );
+            if did != Ok("ax-value") || !app.iter().any(|l| l == heard) {
+                wrong.push(format!("{number}: {did:?}, {app:?}"));
+            }
+        }
+        for text in ["11", "loud"] {
+            let did = typed(text);
+            println!("SLIDER {} | type {text:?} -> {did:?}", slider.role);
+            if did.is_ok() || out.recv_timeout(soon).is_ok() {
+                wrong.push(format!("{text}: {did:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {

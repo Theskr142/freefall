@@ -4,8 +4,10 @@ import httpx
 import pytest
 
 from freefall import cli
+from freefall.capture import displays
 from freefall.cli import doctor_fixes, main
 from freefall.config import Config
+from freefall.types import DisplayGeometry
 
 ALL_OK = [
     ("Screen Recording", "ok", ""),
@@ -42,6 +44,9 @@ def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
     real = cli._local_servers
     monkeypatch.setattr(cli, "_local_servers", lambda cfg: real(cfg, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(cli, "_perm_checks", lambda: ALL_OK)
+    # A headless runner should not add a display failure to the provider report.
+    monkeypatch.setattr(displays, "list_displays", lambda: [DisplayGeometry(1, 0, 0, 1920, 1080, 1)])
+    monkeypatch.setattr(displays, "cursor_position", lambda: (100, 100))
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     monkeypatch.setattr(cli, "_port_open", lambda host, port: True)
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))

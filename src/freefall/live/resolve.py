@@ -13,8 +13,8 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -103,9 +103,17 @@ INTERACTIVE = (
 
 
 def words(text: str) -> list[str]:
+    text = unicodedata.normalize("NFC", text.casefold())
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    start = 0
+    for i, c in enumerate(text + " "):  # Flush the last word at the trailing space.
+        # A mark (e.g. a Hindi vowel sign) can continue a word but cannot start one.
+        if c.isalnum() or (not c.isascii() and i > start and unicodedata.category(c).startswith("M")):
+            continue
+        if i > start:
+            w = text[start:i]
+            out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+        start = i + 1
     return out
 
 
@@ -137,9 +145,15 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
+        hit = 0
+        for w in target_words:
+            if w in cw:
+                hit += 1
+            elif w.isdecimal():
+                # "Invoice 12" must not select "Invoice 123" or another invoice by name alone.
+                return 0.0
+            elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2):
+                hit += 1
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
@@ -153,6 +167,31 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     return min(s, 1.0)
 
 
+def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dict]) -> list[dict]:
+    """Shortlist controls whose visible name already earns the maximum score."""
+    text = target.strip().lower()
+    names = {text}
+    parts = text.rsplit(maxsplit=1)
+    if parts and parts[-1] in ROLE_WORDS:
+        if len(parts) == 1 or parts[0] == "the":
+            return []  # A role alone, e.g. "the button".
+        names.add(parts[0])
+    if text.startswith("the "):
+        names |= {name.removeprefix("the ").lstrip() for name in names}
+
+    matches = []
+    for c in candidates:
+        role = c.get("role")
+        if role not in (roles or INTERACTIVE) or role == "AXStaticText":
+            continue
+        label = c.get("title") or c.get("label") or c.get("placeholder")
+        if not isinstance(label, str) or label.strip().lower() not in names:
+            continue
+        if c.get("w", 1) > 0 and c.get("h", 1) > 0:
+            matches.append(c)
+    return matches
+
+
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
     toks = words(target)
@@ -161,6 +200,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     for t in toks:
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
+    if ordinal is None and len(candidates) > 1:
+        # "Save As" can score just as highly as "Save". Prefer the full label before breaking ties by height.
+        candidates = _full_name_matches(target, roles, candidates) or candidates
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
     scored = [(score_candidate(content, roles, c), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
@@ -298,7 +340,8 @@ class Resolver:
             f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
             for i, c in enumerate(usable)
         ]
-        options.append("none of these")
+        no_match = "none of these"
+        options.append(no_match)
         q = Question(
             name="target",
             kind="choice",
@@ -311,10 +354,12 @@ class Resolver:
         except Exception:
             return None
         a = answers[0] if answers else None
-        if a is None or not a.choice or a.choice == "none of these":
+        if a is None or not a.choice or a.choice == no_match:
             return None
-        p = (a.probabilities or {}).get(a.choice, a.confidence if a.confidence is not None else 1.0)
-        if p is not None and p < 0.4:
+        # With one unrelated element the local decider ties it with "none of these" at 0.5.
+        probabilities = a.probabilities or {}
+        p = probabilities.get(a.choice, a.confidence)
+        if p is not None and (p < 0.4 or p <= probabilities.get(no_match, 0.0)):
             return None
         return usable[options.index(a.choice)] if a.choice in options else None
 

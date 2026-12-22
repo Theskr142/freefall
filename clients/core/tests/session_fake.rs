@@ -230,6 +230,96 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn every_session_plans_a_dry_run_and_posts_nothing_for_it() {
+    // An agent can ask for a dry-run task while the app runs in Background or Drive.
+    let field = AxNode {
+        role: "field".into(),
+        ..button("Name", [100, 400, 300, 30], true)
+    };
+    let lines = [
+        "click 640 360",
+        "drag 10 10 20 20",
+        "press ctrl+w",
+        "type \"hello\"",
+        "hold shift",
+        "release shift",
+        "release all",
+        "open \"FixtureApp\"",
+        "press #1",
+        "type #2 \"Jev\"",
+        "press #2",
+        "focus #2",
+    ];
+    let run = |mode: Mode, consent: bool, cmd_mode: &str| {
+        let (mut c, mut brain, h) = session(mode, true);
+        c.cfg.drive_consent = consent;
+        h.tree
+            .borrow_mut()
+            .extend([button("Search", [600, 300, 80, 30], true), field.clone()]);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let cmds: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut cmd = json!({"cmd_id": format!("c{i}"), "line": line, "frame_seq": 1, "mode": cmd_mode});
+                if let Some((_, n)) = line.split_once('#') {
+                    cmd["element"] = json!({"table": "t1", "n": n[..1].parse::<u32>().unwrap()});
+                }
+                cmd
+            })
+            .collect();
+        let results = command(&mut brain, &mut c, json!(cmds));
+        let results: Vec<Value> = results
+            .iter()
+            .map(|r| r.get("error").unwrap_or(&r["observed"]).clone())
+            .collect();
+        (results, h.posted.borrow().len() + h.acted.borrow().len())
+    };
+    let (planned, done) = run(Mode::DryRun, false, "dry-run");
+    assert!(planned.iter().all(|r| r["via"] == "dry-run"), "{planned:?}");
+    assert_eq!(done, 0);
+    for (mode, consent) in [(Mode::Background, false), (Mode::Drive, true), (Mode::Drive, false)] {
+        assert_eq!(
+            run(mode, consent, "dry-run"),
+            (planned.clone(), 0),
+            "{mode:?} {consent}"
+        );
+    }
+    // A session acts only in its own mode, as before.
+    for (mode, cmd_mode) in [
+        (Mode::DryRun, "background"),
+        (Mode::DryRun, "drive"),
+        (Mode::Background, "drive"),
+        (Mode::Drive, "background"),
+    ] {
+        let (refused, done) = run(mode, true, cmd_mode);
+        let why = format!("bad_command: mode {cmd_mode} in a {} session", mode.as_str());
+        assert!(refused.iter().all(|r| *r == why), "{refused:?}");
+        assert_eq!(done, 0);
+    }
+}
+
+#[test]
+fn a_dry_run_release_leaves_what_the_agent_holds() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let line = |id: &str, line: &str, mode: &str| json!([{"cmd_id": id, "line": line, "frame_seq": 1, "mode": mode}]);
+    command(&mut brain, &mut c, line("c1", "hold shift", "drive"));
+    for (id, dry) in [("c2", "release all"), ("c3", "release shift")] {
+        command(&mut brain, &mut c, line(id, dry, "dry-run"));
+        assert_eq!(h.held.borrow().keys(), ["shift"], "{dry}");
+    }
+    command(&mut brain, &mut c, line("c4", "release all", "drive"));
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
@@ -307,6 +397,71 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     assert_eq!(res["app"], json!("FixtureApp"));
     assert_eq!(res["elements"].as_array().unwrap().len(), 2);
     assert!(h.ax_reads.borrow().iter().all(|b| *b == APP));
+}
+
+#[test]
+fn a_press_planned_on_an_old_list_still_lands_while_a_song_plays() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    for second in 0..=60 {
+        let mut position = button("Position", [100, 400, 400, 20], true);
+        position.value = Some(format!("0:{second:02}"));
+        *h.tree.borrow_mut() = vec![button("Pause", [600, 300, 80, 30], true), position];
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        assert_eq!(brain.expect("ax.elements")["table"], json!(format!("t{}", second + 1)));
+    }
+    let press = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 60, "mode": "background",
+        "element": {"table": "t1", "n": 1}}]);
+    assert_eq!(
+        command(&mut brain, &mut c, press.clone())[0]["observed"]["via"],
+        "ax-press"
+    );
+    // Gone from the app: refused, however new the list.
+    h.tree.borrow_mut().remove(0);
+    assert_eq!(command(&mut brain, &mut c, press)[0]["error"], "stale_target");
+    assert_eq!(h.acted.borrow().len(), 1);
+}
+
+#[test]
+fn a_frozen_app_keeps_its_controls_for_the_same_picture_only() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    let look = |c: &mut _, brain: &mut Brain| {
+        assert!(Client::capture_once(c).unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    };
+    let table = |c: &mut _, brain: &mut Brain| {
+        look(c, brain);
+        brain.expect("ax.elements")
+    };
+    // Frozen from the start: no list, which is not the same as no controls.
+    *h.frozen.borrow_mut() = true;
+    look(&mut c, &mut brain);
+    assert!(brain.idle());
+    *h.frozen.borrow_mut() = false;
+    assert_eq!(table(&mut c, &mut brain)["elements"][0]["title"], json!("Search"));
+    let line = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+        "element": {"table": "t1", "n": 1}}]);
+
+    *h.frozen.borrow_mut() = true;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line.clone());
+    assert_eq!(r[0]["error"], json!("app_not_responding: the app does not answer"));
+    assert!(h.acted.borrow().is_empty());
+
+    // It still paints: the old names must not lie on the new picture.
+    let old = std::mem::replace(&mut *h.jpeg.borrow_mut(), b"another picture".to_vec());
+    look(&mut c, &mut brain);
+    assert!(brain.idle());
+    *h.jpeg.borrow_mut() = old;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+
+    *h.frozen.borrow_mut() = false;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
 }
 
 #[test]
@@ -1218,11 +1373,10 @@ mod moved_display {
     }
 
     #[test]
-    fn keys_go_on_after_the_display_moved_and_never_read_the_layout() {
+    fn keys_go_on_after_the_display_moved() {
         let mut s = session(Mode::Drive, false);
         let seq = s.frame();
         s.os.set(AFTER);
-        let reads = s.reads.get();
         let lines = [
             "press enter",
             "type \"hi\"",
@@ -1245,7 +1399,6 @@ mod moved_display {
                 "mouse_up left"
             ]
         );
-        assert_eq!(s.reads.get(), reads);
     }
 
     #[test]
@@ -1428,6 +1581,27 @@ mod moved_display {
         // Keys have no place in the picture.
         assert_eq!(s.run(seq, &["press tab"])[0]["ok"], true);
     }
+}
+
+#[test]
+fn a_read_that_stopped_at_its_limit_says_more_is_not_listed() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Delete", [600, 300, 80, 30], true));
+    let mut table = |cut: bool| {
+        h.cut_short.set(cut);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    assert_eq!(table(false)["truncated"], json!(null));
+    // The same single button, but now it need not be the only "Delete".
+    let cut = table(true);
+    assert_eq!((&cut["truncated"], &cut["unchanged"]), (&json!(true), &json!(null)));
+    assert_eq!(cut["elements"][0]["title"], json!("Delete"));
+    assert_eq!(table(true)["unchanged"], json!(true));
+    let whole = table(false);
+    assert_eq!((&whole["truncated"], &whole["unchanged"]), (&json!(null), &json!(null)));
 }
 
 #[test]
@@ -2178,6 +2352,33 @@ fn a_held_select_all_ends_with_the_task_and_serves_only_type_by_element() {
         assert_eq!(acted(), add(), "{label}");
     }
 
+    // A dry run only plans: it neither holds a select-all nor uses one up.
+    let dry = |text: &str| {
+        let mut cmd = line(text);
+        cmd["mode"] = json!("dry-run");
+        cmd
+    };
+    let lines = [
+        dry("press ctrl+a"),
+        line("type #1 \"new\""),
+        line("press ctrl+a"),
+        dry("type #1 \"new\""),
+        line("type #1 \"new\""),
+    ];
+    let r = command(&mut brain, &mut c, json!(lines));
+    let via: Vec<_> = r
+        .iter()
+        .map(|r| r["observed"]["via"].as_str().unwrap_or("refused"))
+        .collect();
+    assert_eq!(
+        via,
+        ["dry-run", "ax-insert", "ax-select-all", "dry-run", "ax-value"],
+        "{r:?}"
+    );
+    assert_eq!(acted(), Some(AxAction::Replace("new".into())));
+    assert_eq!(acted(), add());
+    assert_eq!(acted(), None);
+
     // Lines that cannot use it are refused, post nothing and end it.
     for next in ["press delete", "press backspace", "type \"new\""] {
         let r = command(
@@ -2564,4 +2765,157 @@ fn a_line_refused_while_the_window_is_away_ends_the_select_all() {
     assert_eq!(r[0]["ok"], true, "{}", r[0]);
     let acted: Vec<AxAction> = h.acted.borrow().iter().map(|(_, a)| a.clone()).collect();
     assert_eq!(acted, [AxAction::Insert("y".into())]);
+}
+
+/// A PC with two screens, which the test can unplug.
+struct TwoScreens {
+    inner: Box<dyn Capture>,
+    displays: Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: Windows,
+}
+
+impl Capture for TwoScreens {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.borrow().clone()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        let all = self.displays.borrow();
+        let d = all.iter().find(|d| d.id == display)?;
+        Some([d.origin[0], d.origin[1], d.width_pt, d.height_pt])
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        self.windows.borrow().clone()
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.inner.grab(display, plan)
+    }
+}
+
+/// Screen 2 is to the right of screen 1, where the app's window is.
+fn two_screens(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles, Screens) {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(private.then_some(APP));
+    let first = backends.capture.displays().remove(0);
+    let second = DisplayInfo {
+        id: 2,
+        origin: [first.width_pt, 0.0],
+        ..first.clone()
+    };
+    let screens = Screens {
+        displays: Rc::new(RefCell::new(vec![first, second])),
+        windows: Rc::new(RefCell::new(backends.capture.windows())),
+    };
+    backends.capture = Box::new(TwoScreens {
+        inner: backends.capture,
+        displays: screens.displays.clone(),
+        windows: screens.windows.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    cfg.platform = Some("windows".into());
+    cfg.drive_consent = mode == Mode::Drive;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    h.tree.borrow_mut().push(button("Save", [10, 10, 80, 20], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, h, screens)
+}
+
+struct Screens {
+    displays: Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: Windows,
+}
+
+#[test]
+fn an_unplugged_screen_is_waited_for_and_no_other_screen_is_shared() {
+    let (mut c, mut brain, h, screens) = two_screens(Mode::Drive, false);
+    // Unplugged: the other screen is the main one now, at the same place.
+    let mut gone = screens.displays.borrow_mut().remove(0);
+    let place = screens.displays.borrow()[0].origin;
+    screens.displays.borrow_mut()[0].origin = [0.0, 0.0];
+    let grabs = *h.grabs.borrow();
+    for _ in 0..40 {
+        assert!(
+            !c.capture_once().unwrap(),
+            "no picture of the other screen, and the run goes on"
+        );
+    }
+    assert_eq!(*h.grabs.borrow(), grabs);
+    let why = "the shared screen is not connected";
+    assert_eq!(brain.expect("client.state")["frames_held"], why);
+    assert!(brain.idle(), "the reason goes out once");
+    assert_eq!(c.frames_held(), Some(why));
+
+    // The rest of the turn goes nowhere: keys too, which have no place.
+    let line = |line: &str| json!({"cmd_id": "c", "line": line, "frame_seq": 1, "mode": "drive"});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([line("press enter"), line("type \"hi\""), line("click 20 20")]),
+    );
+    for one in &r {
+        assert_eq!(one["error"], "off_target_window", "{r:?}");
+    }
+    assert!(h.posted.borrow().is_empty());
+
+    // Plugged in again, beside the other one as before.
+    gone.origin = [0.0, 0.0];
+    screens.displays.borrow_mut()[0].origin = place;
+    screens.displays.borrow_mut().insert(0, gone);
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("frames_held").is_none());
+    assert_eq!(brain.expect("media")["seq"], 2);
+    assert_eq!(brain.expect(ev::FRAME_META)["display"], 1);
+    let r = command(&mut brain, &mut c, json!([line("press enter")]));
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+}
+
+#[test]
+fn the_shared_app_is_followed_to_the_screen_that_is_left() {
+    for unplugged in [true, false] {
+        let (mut c, mut brain, h, screens) = two_screens(Mode::Background, true);
+        // Windows moves its window to the other screen, or the person does.
+        for w in screens.windows.borrow_mut().iter_mut() {
+            w.rect[0] += screens.displays.borrow()[1].origin[0];
+        }
+        if unplugged {
+            screens.displays.borrow_mut().remove(0);
+        }
+        // A point of the old picture means nothing any more.
+        let click = json!({"cmd_id": "c2", "line": "click 20 20", "frame_seq": 1, "mode": "background"});
+        let r = command(&mut brain, &mut c, json!([click]));
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+        assert!(h.posted.borrow().is_empty());
+
+        assert!(c.capture_once().unwrap());
+        assert_eq!(c.frames_held(), None);
+        assert_eq!(brain.expect("media")["seq"], 2);
+        assert_eq!(brain.expect(ev::FRAME_META)["display"], 2);
+        let mut press = serde_json::from_str::<Value>(PRESS).unwrap();
+        press["frame_seq"] = json!(2);
+        press["element"]["table"] = brain.expect(ev::AX_ELEMENTS)["table"].take();
+        let r = command(&mut brain, &mut c, json!([press]));
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        assert_eq!(h.acted.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn an_app_that_closed_with_its_screen_is_not_waited_for() {
+    let (mut c, mut brain, _h, screens) = two_screens(Mode::Background, true);
+    screens.windows.borrow_mut().clear();
+    screens.displays.borrow_mut().remove(0);
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.idle());
+    assert_eq!(c.frames_held(), None);
 }

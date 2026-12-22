@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, NOT_RESPONDING};
 use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -105,7 +105,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// One frame goes out a second, and a line names the frame it was planned on:
 /// two minutes, for a slow model.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
+/// A song or a call timer makes a new list every second, and a line names the
+/// one it was planned on. The app is read again before the line runs.
+const KEEP_TABLES: usize = 128;
 /// Consecutive capture failures before the run ends: a capture that fails is
 /// reported and retried (a device reset, a window being redrawn), but one
 /// that never comes back ends the run with its reason instead of running out
@@ -175,8 +177,12 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// The picture (JPEG) the last table was read for.
+    listed_for: Vec<u8>,
     table_serial: u32,
     arbiter: InputArbiter,
+    /// The last table named only a part of the app's controls.
+    list_cut: bool,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -236,8 +242,10 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            listed_for: Vec::new(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
+            list_cut: false,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -471,9 +479,13 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
-        let display = self.cfg.scope.display();
-        let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
+        let Some(bounds) = self.shown_on(&windows) else {
+            self.log.push("no frame: the shared screen is not connected".into());
+            self.hold_frames(Some(privacy::SCREEN_GONE))?;
+            return Ok(false);
+        };
+        let display = self.cfg.scope.display();
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -540,7 +552,7 @@ impl<T: Transport> Client<T> {
             self.frame_bounds.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, plan.region, size, frame.jpeg)?;
         }
         Ok(true)
     }
@@ -559,18 +571,48 @@ impl<T: Transport> Client<T> {
         self.send_state(Vec::new(), Point { x: 0.0, y: 0.0 }, None)
     }
 
+    /// The bounds of the display the frames are of. None: a shared screen that
+    /// is not connected (unplugged, or the laptop's lid is closed).
+    ///
+    /// Private mode shares an app, not a screen: on Windows the picture follows
+    /// the app when the person moves it to another screen, or Windows does
+    /// because its screen is gone.
+    fn shown_on(&mut self, windows: &[WindowInfo]) -> Option<[f64; 4]> {
+        let bounds = self.b.capture.display_bounds(self.cfg.scope.display());
+        let CaptureScope::Private { display, binding, .. } = &mut self.cfg.scope else {
+            return bounds;
+        };
+        // No display: no window is on it, which is how a closed app reads too.
+        let bounds = bounds.unwrap_or_default();
+        if self.cfg.platform.as_deref() != Some("windows") || privacy::on_display(*binding, bounds, windows) {
+            return Some(bounds);
+        }
+        let Some(other) = privacy::private_display(*binding, &self.b.capture.displays(), windows) else {
+            return Some(bounds);
+        };
+        *display = other;
+        self.b.capture.display_bounds(other)
+    }
+
     /// Background: the user may put the target's window away while a task
     /// runs. Then nothing is posted, and the brain hears why first: it waits
     /// for the window instead of ending the task. Asked only before input, so
     /// a task that minimizes or closes the window itself still ends as done.
+    /// In every mode that posts: nothing goes out while the shared screen is
+    /// unplugged, since nobody can see where it lands.
     fn in_sight(&mut self) -> Result<(), String> {
+        if self.cfg.mode.posts_nothing() {
+            return Ok(());
+        }
+        self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        let Some(bounds) = self.shown_on(&windows) else {
+            self.hold_frames(Some(privacy::SCREEN_GONE))?;
+            return Err("off_target_window".into());
+        };
         if self.cfg.mode != Mode::Background {
             return Ok(());
         }
-        let Some(bounds) = self.b.capture.display_bounds(self.cfg.scope.display()) else {
-            return Ok(());
-        };
-        let windows = self.b.capture.windows();
         match privacy::out_of_sight(&self.cfg.scope, bounds, &windows) {
             None => Ok(()),
             why => {
@@ -592,24 +634,57 @@ impl<T: Transport> Client<T> {
         self.hidden && !self.app_closed()
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+    fn send_unchanged(&mut self, table: String, frame_seq: u32, frame: [u32; 2]) -> Result<(), String> {
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table,
+                frame_seq,
+                frame,
+                elements: None,
+                truncated: None,
+                unchanged: Some(true),
+            },
+        )
+    }
+
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+        picture: Vec<u8>,
+    ) -> Result<(), String> {
+        let tree = match self.b.ax.tree(target, region, size) {
+            // The last list still fits the same picture; a line for one of its
+            // controls is refused until the app answers. Another picture gets
+            // no list: old names could lie on new places.
+            Err(why) if why == NOT_RESPONDING => {
+                self.log.push(why);
+                return match self.tables.back() {
+                    Some((table, _)) if self.listed_for == picture => {
+                        let table = table.clone();
+                        self.send_unchanged(table, seq, size)
+                    }
+                    _ => Ok(()),
+                };
+            }
+            tree => tree?,
+        };
+        self.listed_for = picture;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
+        // A read that stopped early lists a part too: the planner and a saved
+        // routine must not take it for all there is. Say so when that changes.
+        let truncated = truncated || self.b.ax.cut_short();
+        if std::mem::replace(&mut self.list_cut, truncated) != truncated {
+            self.last_table = None;
+        }
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
-            return self.send(
-                ev::AX_ELEMENTS,
-                &AxElements {
-                    table,
-                    frame_seq: seq,
-                    frame: size,
-                    elements: None,
-                    truncated: None,
-                    unchanged: Some(true),
-                },
-            );
+            return self.send_unchanged(table, seq, size);
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
@@ -918,7 +993,7 @@ impl<T: Transport> Client<T> {
     /// posted: `stale_target`, the screen changed, and the brain plans again
     /// on a newer frame. The layout is read live, as each capture cycle
     /// reads it (#748). Only lines with a frame point come here: keys, holds
-    /// and releases carry none and never read the display.
+    /// and releases carry none.
     ///
     /// A Private frame is cut to the target's windows, so it looks the same
     /// after its window moved and the brain cannot tell. There the target's
@@ -961,20 +1036,25 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // A dry run only plans, so every session takes one (`start` offers it).
+        let mode = match c.mode {
+            Some(Mode::DryRun) => Mode::DryRun,
+            _ => self.cfg.mode,
+        };
+        safety::check_mode(mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         // A select-all holds for the very next input line only, a refused one too.
-        let select_all = std::mem::take(&mut self.select_all);
+        let select_all = mode != Mode::DryRun && std::mem::take(&mut self.select_all);
         if !matches!(&line, Line::Release { .. } | Line::Open { .. }) {
             self.in_sight()?;
         }
-        if self.holds_select_all() && is_select_all(&line) {
+        if mode != Mode::DryRun && self.holds_select_all() && is_select_all(&line) {
             // No key reaches the app here: remember it, and let the next
             // `type #N` set the field's whole text through accessibility.
             self.select_all = true;
             return Ok(json!({ "via": "ax-select-all" }));
         }
         if line.is_element() {
-            return self.run_element(c, &line, select_all);
+            return self.run_element(c, &line, mode, select_all);
         }
         // Nothing is selected in the app: `press delete` would remove one
         // character and `type "..."` would add to the text.
@@ -985,7 +1065,7 @@ impl<T: Transport> Client<T> {
             return Err("background_modifiers: after press ctrl+a only type #N replaces a field's text".into());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
-            if self.cfg.mode == Mode::DryRun {
+            if mode == Mode::DryRun {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
             }
             // The brain's own `release all` ends a drag where the pointer is.
@@ -993,7 +1073,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            return self.open(target, mode);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -1003,14 +1083,14 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         if line.point().is_some() {
             self.frame_in_place(seq, &events)?;
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
+        match self.b.input.post(&events, mode, target) {
             Ok(via) => {
                 if !matches!(
                     line,
@@ -1028,7 +1108,7 @@ impl<T: Transport> Client<T> {
                     self.log.push(format!("released after a failed post: {released:?}"));
                 }
                 if self.cfg.platform.as_deref() == Some("windows")
-                    && self.cfg.mode == Mode::Background
+                    && mode == Mode::Background
                     && e == "off_target_window"
                     && let Some(hint) = refusal_hint(&events)
                 {
@@ -1121,19 +1201,19 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&mut self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str, mode: Mode) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
         {
             return Err("off_target_app".into());
         }
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
         // Opening brings the app to the front: Background must never take
         // the foreground (#747), so only Drive opens.
-        if self.cfg.mode != Mode::Drive {
+        if mode != Mode::Drive {
             return Err("background_focus: opening an app takes the foreground; use Drive mode".into());
         }
         match self.opener.as_mut() {
@@ -1149,7 +1229,7 @@ impl<T: Transport> Client<T> {
         self.cfg.mode == Mode::Background && matches!(self.cfg.platform.as_deref(), Some("linux" | "windows"))
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line, select_all: bool) -> Result<Value, String> {
+    fn run_element(&mut self, c: &WireCommand, line: &Line, mode: Mode, select_all: bool) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -1207,7 +1287,7 @@ impl<T: Transport> Client<T> {
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
         // Dry-run above already planned it without posting anything.
-        if self.cfg.mode == Mode::Background
+        if mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
                     && matches!(current.role.as_str(), "field" | "combobox" | "document")))
@@ -1218,7 +1298,7 @@ impl<T: Transport> Client<T> {
             );
         }
         let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",

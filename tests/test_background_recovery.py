@@ -61,6 +61,8 @@ def planner(monkeypatch, turns, seen):
     monkeypatch.setenv(
         "OPENROUTER_API_KEY", "test-key"
     )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
+    # Verify a scripted done without ending a recovery turn early.
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 0.7}')
 
 
 async def refuse(ws, c, error):
@@ -211,6 +213,30 @@ def test_every_background_hint_says_the_same_thing_about_changing_text():
     assert 'press ctrl+a then type #N "the whole new text"' in RECOVERY_HINTS["background_modifiers"]
 
 
+def test_an_app_that_stops_answering_is_feedback_and_ends_the_turn(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    line = "press down"
+    planner(monkeypatch, [[line, "press down"], ['done "moved"']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="go one row down")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == line
+            await refuse(ws, first, "app_not_responding: the app does not answer")
+            # The key behind it is not sent.
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "moved"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    assert f"{line} did not run (app_not_responding): {RECOVERY_HINTS['app_not_responding']}" in seen[1][1]
+
+
 @pytest.mark.parametrize(
     ("first", "sent"),
     [
@@ -242,6 +268,24 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     result = asyncio.run(run())
     assert lines == [*sent, 'open "Safari"', 'done "opened Safari"']
     assert result.status == "done" and result.summary == "opened Safari"
+
+
+def test_a_finished_task_the_local_checker_cannot_judge_is_done_for_the_client(monkeypatch):
+    """Without an OpenAI key the checker is "local", which cannot see: the model's word stands."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['done "selected"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.decider = "local"
+            await send(ws, "input.text.append", text="select the row")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == 1
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

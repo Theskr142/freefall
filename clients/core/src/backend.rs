@@ -43,11 +43,20 @@ pub enum AxAction {
     Replace(String),
 }
 
+/// The error of an app that is frozen or too busy to answer. Nothing was done;
+/// it may come back, so the session goes on.
+pub const NOT_RESPONDING: &str = "app_not_responding: the app does not answer";
+
 pub trait Accessibility {
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// The last `tree` stopped at the backend's own limit, so the app has
+    /// more controls than it returned.
+    fn cut_short(&self) -> bool {
+        false
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;

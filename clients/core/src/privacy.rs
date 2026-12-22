@@ -104,6 +104,16 @@ pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], 
     None
 }
 
+/// The app shows a window on the display with these bounds.
+pub(crate) fn on_display(binding: TargetBinding, display_bounds: [f64; 4], windows: &[WindowInfo]) -> bool {
+    windows
+        .iter()
+        .any(|w| w.owner == binding && w.on_screen && intersect(w.rect, display_bounds).is_some())
+}
+
+/// Why no frames come: the screen that is shared is not there.
+pub const SCREEN_GONE: &str = "the shared screen is not connected";
+
 /// Decide what one frame may show.
 pub fn plan_capture(
     scope: &CaptureScope,

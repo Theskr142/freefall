@@ -178,6 +178,7 @@ def check_base_url(vendor: str, url: str) -> None:
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
+# Background acts too and gets as many.
 # The repeat detector and Esc twice still stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
@@ -213,13 +214,13 @@ class Config:
     change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
-    display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
+    display: int = 0  # 0 = display under the cursor, else 1-based position in freefall doctor (main first)
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
-    # 0: the mode's default, DRIVE_MAX_TURNS in Drive (and a live terminal
-    # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
-    # file, FREEFALL_MAX_TURNS or --max-turns, is used in every mode.
+    # 0: the mode's default, DRIVE_MAX_TURNS in Drive and Background (and a
+    # live terminal run), DEFAULT_MAX_TURNS otherwise. Any other value, from
+    # the config file, FREEFALL_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -366,11 +367,11 @@ class Config:
 
     def turns_for(self, mode: str) -> int:
         """The turn limit for a run in `mode` (dry-run, background, drive,
-        guide). The user's own max_turns wins; otherwise Drive gets more
-        turns than the other modes."""
+        guide). The user's own max_turns wins; otherwise the modes that
+        act get more turns than the other modes."""
         if self.max_turns > 0:
             return self.max_turns
-        return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+        return DRIVE_MAX_TURNS if mode in ("drive", "background") else DEFAULT_MAX_TURNS
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

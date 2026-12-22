@@ -85,6 +85,14 @@ import Testing
         #expect(s.lookup(table: c, n: 1)?.ref == 9 && s.lookup(table: c, n: 2) == nil)
     }
 
+    @Test func aTableFromAMinuteAgoStillResolves() {
+        var s = ElementTableStore<Int>()
+        let (t, _) = ElementOrdering.numbered([entry("AXButton", 0, 0, actionable: true, ref: 9)])
+        let planned = s.add(t)
+        for _ in 0..<60 { _ = s.add(t) }
+        #expect(s.lookup(table: planned, n: 1)?.ref == 9)
+    }
+
     @Test func wireShapes() throws {
         let w = try Envelope.decode(#"{"type":"computer.commands","id":"e","ts":1,"data":{"cmds":[{"cmd_id":"c_1","line":"press #3","element":{"table":"e4","n":3}}]}}"#)
         let c = try w.payload(CommandsEvent.self).cmds[0]

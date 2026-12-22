@@ -53,6 +53,29 @@ def jpeg(w=1280, h=831):
     return b.getvalue()
 
 
+@pytest.mark.parametrize(
+    "target, other, label",
+    [
+        ("保存 button", "取消", "保存"),
+        ("СОХРАНИТЬ", "Отмена", "Сохранить"),
+        ("Cafe\u0301", "Cafe", "Café"),
+        ("दीन", "दिन", "दीन"),  # The vowel signs distinguish the two labels.
+        ("Plan保存", "Plan取消", "Plan保存"),
+    ],
+)
+def test_match_ax_preserves_unicode_labels(target, other, label):
+    first = dict(role="AXButton", title=other, x=20, y=10, w=60, h=20)
+    second = dict(first, title=label, y=40)
+    match = match_ax(target, [first, second])
+    assert match and match[0] is second
+    assert match_ax(target, [first]) is None
+
+
+def test_match_ax_ignores_a_shared_emoji_variation_selector():
+    warning = dict(role="AXButton", title="⚠\ufe0f", x=20, y=10, w=60, h=20)
+    assert match_ax("❤\ufe0f", [warning]) is None
+
+
 def test_match_ax_targets_and_ordinals():
     get = lambda t: (match_ax(t, FIXTURE) or ({},))[0].get("id")  # noqa: E731
     assert get("search field") == "search-field"
@@ -61,6 +84,37 @@ def test_match_ax_targets_and_ordinals():
     assert get("the second result in the list") == "result-2"
     assert get("last result") == "result-3"
     assert get("send button") is None
+
+
+@pytest.mark.parametrize("target, element", [("Close button", FIXTURE[2]), ("second result", FIXTURE[4])])
+def test_live_local_choice_does_not_turn_a_miss_into_the_only_button(target, element):
+    from freefall.decide.local import LocalDecider
+
+    query = AsyncMock(return_value=[element])
+    resolver = Resolver(query, None, lambda: None, chooser=LocalDecider())
+    assert asyncio.run(resolver.find(target, wait_s=0)) is None
+
+
+@pytest.mark.parametrize("score, via", [(0.45, "grounder:fake"), (0.5, "grounder:fake"), (0.55, "ax+choice")])
+def test_live_ax_choice_must_beat_none_of_these(score, via):
+    from freefall.decide import Answer
+
+    async def choose(questions):
+        (q,) = questions
+        button, none = q.options
+        return [Answer(q.name, q.kind, choice=button, probabilities={button: score, none: 1 - score})]
+
+    frame = Frame(jpeg(), 1280, 831, 0)
+    grounder = Mock(locate=AsyncMock(return_value=(100, 80)))
+    grounder.name = "fake"
+    resolver = Resolver(AsyncMock(return_value=[FIXTURE[2]]), grounder, lambda: frame, chooser=Mock(decide=choose))
+    found = asyncio.run(resolver.find("Look up", wait_s=0))
+    assert found.via == via
+    if via == "ax+choice":
+        grounder.locate.assert_not_awaited()
+    else:
+        grounder.locate.assert_awaited_once_with("Look up", frame)
+        assert (found.x, found.y) == (100, 80)
 
 
 def test_voiced_and_resample():
@@ -546,6 +600,68 @@ def test_live_agent_end_to_end_with_fake_backend():
     assert seen and any(t.get("vad") == "end" for t in trace)
 
 
+@pytest.fixture
+def check_agent():
+    from freefall.decide import Answer
+
+    session = Session(Config(provider="fake:scripted", decider="fake"))
+    session.clock.now = lambda: 1.0
+    verifier = Mock(decide=AsyncMock(return_value=[Answer("check", "predicate", probability=0.9)]))
+    yield LiveAgent(session, FakeLiveBackend(), None, verifier)
+    session.tasks.close()
+
+
+@pytest.mark.parametrize("frame_t", [0.5, 1.1, 1.15])
+def test_live_check_does_not_verify_a_stale_frame_on_timeout(check_agent, frame_t):
+    async def run():
+        agent = check_agent
+        ring = agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, frame_t))
+        agent.last_act_t = 1.0
+        # Exercise the real predicate without waiting through the timeout.
+        wait_for = ring.wait_for
+        ring.wait_for = lambda predicate, timeout: wait_for(predicate, timeout=0)
+        result = await agent.tool_check()
+        assert not result["ok"] and "answer" not in result
+        agent.decider.decide.assert_not_awaited()
+        assert agent.metrics.decisions == 0
+
+        fresh = ring.push(Frame(jpeg(16, 16), 16, 16, 1.25, changed=False))
+        assert (await agent.tool_check())["answer"] == "yes"
+        assert agent.decider.decide.await_args.kwargs["images"] == [fresh]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("check_first", [False, True])
+def test_live_check_uses_the_newest_frame_when_it_overlaps_an_action(check_agent, check_first):
+    async def run():
+        agent = check_agent
+        ring = agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, 0.5))
+
+        async def act(lines):
+            await asyncio.sleep(0)  # Let the paired check start before the acknowledgement.
+            return ["press enter (ok)"]
+
+        agent.s.live_act = act
+
+        async def press():
+            assert (await agent.tool_act(["press enter"]))["ok"]
+            ring.push(Frame(jpeg(16, 16), 16, 16, 1.2))
+            return ring.push(Frame(jpeg(16, 16), 16, 16, 1.3))
+
+        if check_first:
+            agent.last_act_t = 0.5  # A check waiting on a prior action must not block the next one.
+            result, newest = await asyncio.gather(agent.tool_check(), press())
+        else:
+            newest, result = await asyncio.gather(press(), agent.tool_check())
+        assert result["answer"] == "yes"
+        assert agent.decider.decide.await_args.kwargs["images"] == [newest]
+
+    asyncio.run(run())
+
+
 def test_act_rejects_raw_coordinates_and_unknown_refs():
     async def run():
         s, _ = local_session()
@@ -850,6 +966,42 @@ def test_scripted_models_need_dry_run_or_a_declared_target_app():
     out = asyncio.run(run())
     assert out["dry"] and not out["bg_no_target"] and out["bg_target"] and not out["drive_target"]
     assert out["live_act_no_target"][0].startswith("denied")
+
+
+def test_live_check_is_inconclusive_with_the_local_decider():
+    async def run():
+        s, _ = local_session()
+        try:
+            await s.live_start()
+            for question in ("Is the screen black?", "Is the screen white?"):
+                result = await s.live.tool_check(question)
+                assert not result["ok"] and "answer" not in result
+                assert "inconclusive" in result["error"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("p, answer", [(0.499, "no"), (0.5, None), (0.501, "yes")])
+def test_live_check_distinguishes_a_tie_from_a_rounded_score(p, answer):
+    from freefall.decide.fake import FakeDecider
+
+    async def run():
+        s, _ = local_session()
+        try:
+            await s.live_start()
+            s.live.decider = FakeDecider({"check": p})
+            return await s.live.tool_check("Is the dialog open?")
+        finally:
+            await s.close()
+
+    result = asyncio.run(run())
+    if answer is None:
+        assert not result["ok"] and "answer" not in result
+        assert "inconclusive" in result["error"]
+    else:
+        assert result == {"ok": True, "answer": answer, "probability": p}
 
 
 def test_grounder_follows_the_provider_coordinate_space():

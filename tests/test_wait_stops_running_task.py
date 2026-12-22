@@ -145,7 +145,12 @@ async def answer(c, late, text=None):
         await c.wait(lambda e: e["type"] == "error" and e["data"].get("speech_fallback"), start=mark)
         mark = len(c.events)
         await c.send("input.text.append", text=text, spoken=True)
-    return await c.wait(lambda e: paused(e) or e["type"] in ("error", "task.updated"), start=mark)
+
+    def answered(e):
+        # The report that the old task was stopped comes before Paused.
+        return paused(e) or e["type"] == "error" or (e["type"] == "task.updated" and e["data"]["state"] != "stopped")
+
+    return await c.wait(answered, start=mark)
 
 
 @pytest.mark.parametrize("by_app", [False, True], ids=["brain", "app"])

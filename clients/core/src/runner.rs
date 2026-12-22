@@ -28,7 +28,7 @@ use crate::earlier::Earlier;
 use crate::fakes;
 use crate::guide_apps::GuideApps;
 use crate::owner;
-use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::privacy::{CaptureScope, SCREEN_GONE, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -183,6 +183,7 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 /// The shared app is gone, often because the request closed it.
 const APP_CLOSED: &str = "The app you shared has closed.";
 const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
+const SCREEN_LEFT: &str = "The screen you shared is no longer connected, so Freefall stopped.";
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// This much sound missing between two reads of the Live microphone is told.
 const MISSED: Duration = Duration::from_millis(300);
@@ -760,8 +761,10 @@ impl Sight {
         if self.0 == now {
             return None;
         }
-        self.0 = now;
+        let before = std::mem::replace(&mut self.0, now);
         Some(match now {
+            Some(SCREEN_GONE) => format!("waiting: {SCREEN_GONE}; connect it again to go on"),
+            None if before == Some(SCREEN_GONE) => "the shared screen is back".into(),
             Some(why) => format!("waiting: the app cannot be seen ({why}); bring it back to go on"),
             None => "the app can be seen again".into(),
         })
@@ -774,7 +777,7 @@ fn reached_the_app(r: &CommandResult) -> bool {
     let nothing = |o: &serde_json::Value| matches!(o["via"].as_str(), Some("noop" | "dry-run"));
     match &r.error {
         None => r.ok && !r.observed.as_ref().is_some_and(nothing),
-        Some(e) => e.starts_with("uia: act:"),
+        Some(e) => e.starts_with("uia: act:") || e.contains(" sent, effect unknown"),
     }
 }
 
@@ -867,7 +870,10 @@ fn wait_for_task<T: Transport>(
                         return Ok(());
                     }
                     "stopped" if c.app_closed() => return end_without_app(c, APP_CLOSED),
+                    // The user put it away, and the task waited for it in vain.
+                    "stopped" if c.app_hidden() && c.frames_held().is_some() => return Err(APP_HIDDEN.into()),
                     "stopped" if c.app_hidden() => return end_without_app(c, APP_HIDDEN),
+                    "stopped" if c.frames_held() == Some(SCREEN_GONE) => return Err(SCREEN_LEFT.into()),
                     "stopped" => return Err("task stopped".into()),
                     _ => {}
                 }
@@ -929,6 +935,12 @@ mod tests {
         assert!(line.contains("(its window is minimized)"), "{line}");
         assert_eq!(sight.changed(Some("its window is minimized")), None);
         assert_eq!(sight.changed(None).unwrap(), "the app can be seen again");
+        let line = sight.changed(Some(SCREEN_GONE)).unwrap();
+        assert_eq!(
+            line,
+            "waiting: the shared screen is not connected; connect it again to go on"
+        );
+        assert_eq!(sight.changed(None).unwrap(), "the shared screen is back");
     }
 
     #[test]

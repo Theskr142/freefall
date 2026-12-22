@@ -22,7 +22,7 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
-from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
+from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, second_try, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
@@ -713,7 +713,9 @@ class Session:
         voice kept local, model not ready, or it failed), a speech model
         downloaded on this computer is tried next. If that fails too, the
         error tells the app (`speech_fallback`), which can use Apple's
-        on-device speech. Nothing is sent anywhere on the fallback path."""
+        on-device speech. Nothing is sent anywhere on the fallback path.
+        Without such a model a service that failed for a moment is asked once
+        more, as a model is: the user said it all and would have to again."""
         try:
             return await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
         except AudioTooLong:
@@ -721,7 +723,12 @@ class Session:
         except Exception as exc:
             spec = local_speech.downloaded(exclude=self.cfg.stt)
             if spec is None:
-                raise
+                wait = second_try(self.cfg.stt, exc)
+                if wait is None:
+                    raise
+                log(f"push to talk: {self.cfg.stt} failed ({type(exc).__name__}); asking once more in {wait:g} s")
+                await asyncio.sleep(wait)
+                return await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
             log(
                 f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
             )
@@ -2032,9 +2039,10 @@ class Session:
             from ..capture.displays import pick_display
             from ..capture.gate import ChangeGate
 
+            display = pick_display(self.cfg.display)
             self.capture = Capturer(
                 make_backend("auto", self.cfg.exclude_bundle_ids),
-                pick_display(self.cfg.display),
+                display,
                 self.clock,
                 self.ring,
                 fps=self.cfg.fps,

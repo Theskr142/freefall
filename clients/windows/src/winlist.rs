@@ -8,20 +8,49 @@
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
+/// A display's number, handle and rect, as plain values.
+pub type DisplayAt = (u32, isize, [i32; 4]);
+
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
-/// a stream (keyed by -(display index + 1)) survives only when its monitor
-/// still exists at the same index with the same handle and rect. Handles
-/// and rects arrive as plain values so this runs on any OS; the Windows
-/// backend maps its HMONITOR/RECT pairs in and drops the returned keys.
-pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) -> Vec<isize> {
-    let mut stale = Vec::new();
-    for (i, (handle, rect)) in old.iter().enumerate() {
-        let survives = new.get(i).is_some_and(|(h, r)| h == handle && r == rect);
-        if !survives {
-            stale.push(-((i as isize) + 1));
-        }
+/// a stream (keyed by -(display number)) survives only when its display is
+/// still there with the same handle and rect. Plain values, so this runs on
+/// any OS; the Windows backend maps its HMONITOR/RECT pairs in and drops the
+/// returned keys.
+pub fn stale_monitor_keys(old: &[DisplayAt], new: &[DisplayAt]) -> Vec<isize> {
+    old.iter()
+        .filter(|d| !new.contains(d))
+        .map(|(id, ..)| -(*id as isize))
+        .collect()
+}
+
+/// The numbers of the displays that are there now. A display keeps its number
+/// while Freefall runs, also when it is unplugged and comes back. Counting
+/// them anew would give the number of the shared screen to another one.
+///
+/// `known`: every display seen so far, number 1 first; new ones are added.
+/// Each is the names of its monitors: several when they show the same picture,
+/// and one of them that is still there keeps the display. A monitor that gets
+/// a picture of its own leaves the display it shared.
+pub fn display_ids(known: &mut Vec<Vec<String>>, now: &[Vec<String>]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for names in now {
+        let seen = known
+            .iter()
+            .enumerate()
+            .find(|(i, k)| !ids.contains(&(*i as u32 + 1)) && k.iter().any(|name| names.contains(name)));
+        let i = match seen {
+            Some((i, _)) => i,
+            None => {
+                for k in known.iter_mut().filter(|k| k.iter().any(|n| !names.contains(n))) {
+                    k.retain(|n| !names.contains(n));
+                }
+                known.push(names.clone());
+                known.len() - 1
+            }
+        };
+        ids.push(i as u32 + 1);
     }
-    stale
+    ids
 }
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
@@ -263,7 +292,9 @@ pub fn private_app_names(
         let key = name.to_ascii_lowercase();
         // The brain checks target_app with str.isprintable(). Do not list a
         // name it will reject or let direction controls reorder the output.
-        if !key.ends_with(".exe")
+        // LibreOffice's windows belong to soffice.bin; no other app is known
+        // to show windows from a program that is not an .exe.
+        if !(key.ends_with(".exe") || key == "soffice.bin")
             || key == ".exe"
             || !freefall_pycompat::text::is_printable(name)
             || is_frame_host_image(name)
@@ -296,7 +327,7 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 /// The programs behind a name people use for an app when the two differ
 /// (Word is WINWORD.EXE). Only names the app itself shows; no guesses.
 fn programs_called(name: &str) -> &'static [&'static str] {
-    let name = name.trim().to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
     match name.strip_prefix("microsoft ").unwrap_or(&name) {
         "word" => &["winword"],
         "excel" => &["excel"],
@@ -317,6 +348,14 @@ fn programs_called(name: &str) -> &'static [&'static str] {
         "google chrome" => &["chrome"],
         "mozilla firefox" => &["firefox"],
         "vlc media player" => &["vlc"],
+        // Its own windows say Writer, Calc and so on; all belong to one program.
+        "libreoffice"
+        | "libreoffice writer"
+        | "libreoffice calc"
+        | "libreoffice impress"
+        | "libreoffice draw"
+        | "soffice"
+        | "soffice.exe" => &["soffice.bin"],
         _ => &[],
     }
 }
@@ -912,16 +951,20 @@ mod tests {
             raw(3, 2, [0, 0, 10, 10]),
             raw(4, 3, [0, 0, 10, 10]),
             raw(5, 4, [0, 0, 10, 10]),
+            raw(6, 5, [0, 0, 10, 10]),
+            raw(7, 6, [0, 0, 10, 10]),
         ];
         let image = |pid| match pid {
             2 => Some(r"C:\Apps\笔记.exe".into()),
             3 => Some(r"D:\Apps\My Editor.EXE".into()),
             4 => Some("C:/Tools/my editor.exe".into()),
+            5 => Some("C:/Program Files/LibreOffice/program/soffice.bin".into()),
+            6 => Some("C:/Tools/viewer.bin".into()),
             _ => panic!("queried a minimized window"),
         };
         let names = private_app_names(&windows, &|_| Some(1), &image);
         let list = window_infos(&windows, &|_| Some(1));
-        assert_eq!(names, ["My Editor.EXE", "笔记.exe"]);
+        assert_eq!(names, ["My Editor.EXE", "soffice.bin", "笔记.exe"]);
         for name in names {
             assert!(find_target(&list, &name, &image).is_ok());
         }
@@ -1217,32 +1260,75 @@ mod shell_tests {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::stale_monitor_keys;
+    use super::{DisplayAt, display_ids, stale_monitor_keys};
 
-    fn m(handle: isize, rect: [i32; 4]) -> (isize, [i32; 4]) {
-        (handle, rect)
+    fn m(id: u32, handle: isize, rect: [i32; 4]) -> DisplayAt {
+        (id, handle, rect)
     }
 
     #[test]
     fn unchanged_layout_keeps_every_stream() {
-        let a = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
+        let a = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 100, 100])];
         assert!(stale_monitor_keys(&a, &a).is_empty());
     }
 
     #[test]
     fn moved_monitor_drops_only_its_stream() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 156, 200, 200])];
-        let new = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 200, 200])];
+        let old = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 156, 200, 200])];
+        let new = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 200, 200])];
         assert_eq!(stale_monitor_keys(&old, &new), vec![-2]);
     }
 
     #[test]
     fn replugged_or_reordered_monitors_drop_their_streams() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
-        let new = vec![m(7, [0, 0, 100, 100]), m(8, [100, 0, 100, 100])];
+        let old = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 100, 100])];
+        let new = vec![m(1, 7, [0, 0, 100, 100]), m(2, 8, [100, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
-        let shorter = vec![m(1, [0, 0, 100, 100])];
+        let shorter = vec![m(1, 1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+        // The first one is gone and the second is the main screen now.
+        let left = vec![m(2, 2, [100, 0, 100, 100])];
+        assert_eq!(stale_monitor_keys(&old, &left), vec![-1]);
+    }
+
+    #[test]
+    fn a_display_keeps_its_number() {
+        let d = |names: &str| names.split('+').map(str::to_string).collect::<Vec<_>>();
+        let mut known = Vec::new();
+        let mut ids = |now: &[&str]| display_ids(&mut known, &now.iter().map(|n| d(n)).collect::<Vec<_>>());
+        assert_eq!(ids(&["laptop", "desk"]), [1, 2]);
+        // The lid closes: the screen that is left does not become number 1.
+        assert_eq!(ids(&["desk"]), [2]);
+        assert_eq!(ids(&[]), Vec::<u32>::new());
+        // The other one is the main screen now, and a third comes in.
+        assert_eq!(ids(&["desk", "projector", "laptop"]), [2, 3, 1]);
+        // Two equal monitors without a name of their own stay two displays.
+        assert_eq!(ids(&["tv", "tv"]), [4, 5]);
+        assert_eq!(ids(&["tv", "tv"]), [4, 5]);
+    }
+
+    #[test]
+    fn a_picture_shown_on_two_monitors_stays_with_the_one_that_is_left() {
+        let (laptop, projector) = ("laptop".to_string(), "projector".to_string());
+        let mut known = Vec::new();
+        let both = [vec![laptop.clone(), projector.clone()]];
+        assert_eq!(display_ids(&mut known, &both), [1]);
+        assert_eq!(display_ids(&mut known, &[vec![projector]]), [1]);
+        assert_eq!(display_ids(&mut known, &[vec![laptop]]), [1]);
+    }
+
+    #[test]
+    fn a_monitor_with_a_picture_of_its_own_leaves_the_shared_one() {
+        let (laptop, projector) = ("laptop".to_string(), "projector".to_string());
+        let duplicate = [vec![laptop.clone(), projector.clone()]];
+        let extend = [vec![laptop], vec![projector.clone()]];
+        let mut known = Vec::new();
+        assert_eq!(display_ids(&mut known, &duplicate), [1]);
+        assert_eq!(display_ids(&mut known, &extend), [1, 2]);
+        // The laptop's own screen goes: the projector is still number 2.
+        assert_eq!(display_ids(&mut known, &[vec![projector]]), [2]);
+        assert_eq!(display_ids(&mut known, &extend), [1, 2]);
+        assert_eq!(display_ids(&mut known, &duplicate), [1]);
     }
 }
 
@@ -1296,7 +1382,7 @@ mod everyday_names {
         ("Documents - File Explorer", r"C:\Windows\explorer.exe", 10),
         (
             "app.py - Visual Studio Code",
-            r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
             11,
         ),
         ("Task Manager", r"C:\Windows\System32\Taskmgr.exe", 12),
@@ -1372,6 +1458,32 @@ mod everyday_names {
     }
 
     #[test]
+    fn libreoffice_is_found_though_its_windows_are_not_an_exes() {
+        // soffice.exe only starts it; the windows belong to soffice.bin.
+        let open = [
+            (
+                "sums.ods \u{2014} LibreOffice Calc",
+                r"C:\Program Files\LibreOffice\program\soffice.bin",
+                1,
+            ),
+            ("Calculator", r"C:\Apps\CalculatorApp.exe", 2),
+        ];
+        for typed in [
+            "LibreOffice",
+            "LibreOffice Writer",
+            "libreoffice calc",
+            "soffice",
+            "soffice.exe",
+            "soffice.bin",
+        ] {
+            assert_eq!(find(typed, &open), Ok(1), "{typed}");
+        }
+        assert_eq!(find("Calculator", &open), Ok(2));
+        // Not a guess between the two.
+        assert!(find("Calc", &open).is_err());
+    }
+
+    #[test]
     fn for_any_other_app_the_message_says_what_to_type() {
         let open = [
             ("June - Acme Ledger", r"C:\Apps\acmelgr64.exe", 1),
@@ -1428,6 +1540,8 @@ mod everyday_names {
             ("Word", r"C:\Games\word.exe", 2),
         ];
         assert_eq!(find("word", &both), Ok(2));
+        // A space typed too much never turns it into the other one.
+        assert_ne!(find(" Word ", &both), Ok(1));
     }
 
     #[test]

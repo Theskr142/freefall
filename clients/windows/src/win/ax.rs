@@ -13,21 +13,22 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, NOT_RESPONDING};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    CUIAutomation8, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow, GetWindowThreadProcessId};
 use windows::core::BSTR;
 
 use super::probe;
@@ -109,6 +110,16 @@ fn click_forms_button(live: &IUIAutomationElement) -> Option<Result<(), String>>
     }
 }
 
+/// The thread that answers for a window.
+fn thread(hwnd: isize) -> u32 {
+    // SAFETY: a window handle; one that is gone gives 0.
+    unsafe { GetWindowThreadProcessId(probe::hwnd(hwnd), None) }
+}
+
+fn timed_out(e: &windows::core::Error) -> bool {
+    e.code().0 as u32 == UIA_E_TIMEOUT
+}
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
@@ -123,6 +134,126 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// The window of a classic slider. UI Automation offers it as a text value that
+/// says it worked and moves nothing.
+unsafe fn trackbar(e: &IUIAutomationElement) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    // SAFETY: a property read on a live element and a class name into our buffer.
+    unsafe {
+        let hwnd = e.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid())?;
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+        class.contains("msctls_trackbar32").then_some(hwnd)
+    }
+}
+
+/// Moves a classic slider and tells its program, as a drag does.
+unsafe fn set_trackbar(hwnd: HWND, to: f64) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetParent, GetWindowLongW, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_HSCROLL, WM_USER, WM_VSCROLL,
+    };
+    const TBM_GETPOS: u32 = WM_USER;
+    const TBM_GETRANGEMIN: u32 = WM_USER + 1;
+    const TBM_GETRANGEMAX: u32 = WM_USER + 2;
+    const TBM_SETPOS: u32 = WM_USER + 5;
+    const TBS_VERT: i32 = 2;
+    const TB_THUMBPOSITION: usize = 4;
+    const TB_ENDSCROLL: usize = 8;
+    // SAFETY: messages without pointers, to the slider's own window and its parent.
+    unsafe {
+        let send = |message: u32, w: usize, l: isize| {
+            let mut out = 0usize;
+            let done = SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut out),
+            );
+            if done.0 == 0 {
+                return Err("bad_command: the slider does not answer".to_string());
+            }
+            Ok(out as i32)
+        };
+        let (low, high) = (send(TBM_GETRANGEMIN, 0, 0)?, send(TBM_GETRANGEMAX, 0, 0)?);
+        if !(f64::from(low)..=f64::from(high)).contains(&to) {
+            return Err(format!("value_refused: this slider goes from {low} to {high}"));
+        }
+        send(TBM_SETPOS, 1, to.round() as isize)?;
+        let at = send(TBM_GETPOS, 0, 0)?;
+        if f64::from(at) != to.round() {
+            return Err("value_refused: the value did not change".into());
+        }
+        let vertical = GetWindowLongW(hwnd, GWL_STYLE) & TBS_VERT != 0;
+        let scroll = if vertical { WM_VSCROLL } else { WM_HSCROLL };
+        let owner = |w| {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            pid
+        };
+        // Posted: what the program does about it may take a while.
+        if let Ok(parent) = GetParent(hwnd)
+            && owner(parent) == owner(hwnd)
+        {
+            for word in [TB_THUMBPOSITION | (at as usize & 0xffff) << 16, TB_ENDSCROLL] {
+                let _ = PostMessageW(Some(parent), scroll, WPARAM(word), LPARAM(hwnd.0 as isize));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sets a slider or number box, and says so when its value did not change.
+unsafe fn set_range(e: &IUIAutomationElement, to: f64, slider: bool) -> Result<(), String> {
+    // SAFETY: pattern calls on a live element of the bound target.
+    unsafe {
+        if let Some(hwnd) = trackbar(e) {
+            return set_trackbar(hwnd, to);
+        }
+        let range = e
+            .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            .map_err(err("act"))?;
+        let value = || range.CurrentValue().map_err(err("act"));
+        let (low, high) = (
+            range.CurrentMinimum().map_err(err("act"))?,
+            range.CurrentMaximum().map_err(err("act"))?,
+        );
+        // A number box need not have limits, and then says 0 for them.
+        if slider && !(low..=high).contains(&to) {
+            return Err(format!("value_refused: this slider goes from {low} to {high}"));
+        }
+        let before = value()?;
+        // A number box as text, when it takes text: Firefox sets the number and
+        // does not tell its page.
+        let text = e
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .filter(|p| !slider && p.CurrentIsReadOnly().is_ok_and(|r| !r.as_bool()));
+        match text {
+            Some(p) => p.SetValue(&BSTR::from(to.to_string())),
+            None => range.SetValue(to),
+        }
+        .map_err(err("act"))?;
+        // Set all the same: an empty number box says 0 too.
+        if before == to {
+            return Ok(());
+        }
+        // A browser moves it a moment later.
+        for _ in 0..20 {
+            if value()? != before {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err("value_refused: the value did not change".into())
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -131,14 +262,18 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last tree left something out at MAX_NODES or MAX_DEPTH.
+    cut: bool,
 }
 
 impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
+            // Gives up on a frozen app after 2 s, and on an action after 20 s.
+            // The older CUIAutomation waits for minutes.
             let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation8"))?;
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -157,6 +292,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut: false,
             })
         }
     }
@@ -211,13 +347,11 @@ impl WinAx {
             {
                 out.value = Some(uia::clip_value(&v.to_string()));
             }
-            if depth < MAX_DEPTH
-                && self.store.len() < MAX_NODES
-                && let Ok(children) = e.GetCachedChildren()
-            {
+            if let Ok(children) = e.GetCachedChildren() {
                 let n = children.Length().unwrap_or(0);
                 for i in 0..n {
-                    if self.store.len() >= MAX_NODES {
+                    if depth >= MAX_DEPTH || self.store.len() >= MAX_NODES {
+                        self.cut = true;
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
@@ -249,6 +383,10 @@ impl WinAx {
                 value: e
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .is_ok(),
+                range: e
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .is_ok()
+                    || trackbar(e).is_some(),
                 default_action: e
                     .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                     .and_then(|p| p.CurrentDefaultAction())
@@ -270,6 +408,7 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.cut = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -282,6 +421,7 @@ impl Accessibility for WinAx {
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        let mut frozen = Vec::new();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -289,9 +429,17 @@ impl Accessibility for WinAx {
             if pid != target.pid {
                 continue; // changed owner between the list and the read
             }
+            // One answer a thread: its other windows are frozen with it.
+            if frozen.contains(&thread(hwnd)) {
+                continue;
+            }
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
+                Err(e) if timed_out(&e) => {
+                    frozen.push(thread(hwnd));
+                    continue;
+                }
                 Err(_) => continue, // closed between the list and the read
             };
             let mut e = self.read(&root, hwnd, false, 0)?;
@@ -303,10 +451,20 @@ impl Accessibility for WinAx {
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
+        if !frozen.is_empty() {
+            if self.last.is_empty() {
+                return Err(NOT_RESPONDING.into());
+            }
+            self.cut = true; // File Explorer can freeze in one window and answer in the others
+        }
         // An owned dialog can also be listed under its owner: read it once.
         uia::drop_nested_windows(&mut self.last, frame);
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -360,12 +518,44 @@ impl Accessibility for WinAx {
                     .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                     .and_then(|p| p.DoDefaultAction()),
                 UiaAct::Focus => live.SetFocus(),
+                UiaAct::SetRange(n) => {
+                    return set_range(&live, *n, e.control_type == uia::control::SLIDER).map(|()| act.via());
+                }
                 UiaAct::SetValue(v) => live
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
             }
         }
-        .map_err(err("act"))?;
+        .map_err(|e| match &act {
+            // It may still happen. A number or a whole text set twice does no
+            // harm; text put in a second time, or a second press, does.
+            UiaAct::Focus | UiaAct::SetRange(_) if timed_out(&e) => NOT_RESPONDING.into(),
+            UiaAct::SetValue(_) if timed_out(&e) && !matches!(action, AxAction::Insert(_)) => NOT_RESPONDING.into(),
+            UiaAct::SetValue(_) if timed_out(&e) => {
+                "text sent, effect unknown: the app has not answered for 20 seconds".into()
+            }
+            _ if timed_out(&e) => "click sent, effect unknown: the app has not answered for 20 seconds".into(),
+            _ => err("act")(e),
+        })?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::Accessibility::IUIAutomation2;
+    use windows::core::Interface;
+
+    use super::*;
+
+    #[test]
+    fn a_frozen_app_holds_up_a_read_for_seconds_only() {
+        super::super::init().unwrap();
+        let limits: IUIAutomation2 = WinAx::new(false).unwrap().uia.cast().unwrap();
+        // SAFETY: plain reads of this client's own settings.
+        let (connection, action) = unsafe { (limits.ConnectionTimeout(), limits.TransactionTimeout()) };
+        assert!(connection.unwrap() <= 5_000);
+        // The brain gives a line 30 s.
+        assert!(action.unwrap() < 30_000);
     }
 }
