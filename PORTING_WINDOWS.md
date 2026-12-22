@@ -75,9 +75,9 @@ loading numpy's DLLs got stuck behind that read with the loader lock held and th
 `import` hung: Live never started from the client or the tray.
 Windows now polls the pipe with `PeekNamedPipe` (`src/freefall/cli.py`, new test).
 
-External problem: the local models `parakeet:v3` and `canary:180m-flash` are pinned to
-Hugging Face revisions that now return 404 (this also affects Mac); `whisper:small` and
-`whisper:turbo` do download.
+External problem, fixed here: the local models `parakeet:v3` and `canary:180m-flash` were pinned to
+Hugging Face revisions that return 404. Both have new pins (#2147). Canary's files are other ones
+now, so a computer that has it downloads it once more. `whisper:small` and `whisper:turbo` always did.
 
 ## Verification results (Windows 11 Home 10.0.26300, 1920x1080)
 
