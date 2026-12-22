@@ -347,7 +347,9 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // The voice is made at the first question, the microphone opens after it.
         answers: a.ask_aloud.then(|| {
             let voice = Box::new(win::speak::Voice::default());
-            freefall_client_core::spoken::Answers::new(voice, Box::new(win::audio::open_mic))
+            // An answer with words missing is no answer: no second microphone takes over.
+            let mic = || win::audio::open_mic(false);
+            freefall_client_core::spoken::Answers::new(voice, Box::new(mic))
         }),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
