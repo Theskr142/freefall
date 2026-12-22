@@ -308,8 +308,9 @@ def _moves_on(cmds: list[Command]) -> bool:
 
 
 # What a turn sends when the model has little room (too_long). The Windows app
-# lists controls before texts, so the first ones are the useful ones.
-TIGHT_ELEMENTS = 50
+# lists controls before texts, so the first ones are the useful ones. With 50
+# long names and the picture, 4,096 tokens left too little for the answer.
+TIGHT_ELEMENTS = 40
 TIGHT_EDGE = 1280
 
 

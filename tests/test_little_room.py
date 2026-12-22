@@ -33,57 +33,64 @@ def _windows_brain(monkeypatch):
 
 MAXIMISED = (1920, 1032)  # a maximised window on a 1920 x 1080 screen, above the taskbar
 NAMES = ("Back", "Reload", "Search", "Settings", "Sign in", "Cart", "Add to cart", "Wish list", "My orders", "Delivery")
+LONG = "Add this item to your list of saved offers, number {}"
 
 
 def tokens(body):
-    """A close count: digits and signs are one token each, short words too; a picture is one per 32 x 32 pixels, at least
-    1,024 (Qwen3-VL in Ollama)."""
-    n = 15 + len(body["messages"][0]["content"]) // 4
-    for part in body["messages"][-1]["content"]:
-        if part["type"] == "text":
-            n += len(re.findall(r"\d|[^\s\w]|[^\W\d_]+|\n", part["text"]))
-        else:
-            with Image.open(BytesIO(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]))) as im:
-                n += max(1024, round(im.width / 32) * round(im.height / 32))
-    return n
+    """A close count: digits and signs are one token each, short words too."""
+    return 15 + sum(
+        len(re.findall(r"\d|[^\s\w]|[^\W\d_]+|\n", text))
+        for text in (body["messages"][0]["content"], *(p.get("text", "") for p in body["messages"][-1]["content"]))
+    )
 
 
-# What Ollama 0.40.25 answered on a GitHub runner for 100 controls and a 1280 x 720 picture.
+# What Ollama 0.40.25 answered on a GitHub runner when the text alone was too long.
 OLLAMA = (
     "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the "
     "context length in settings, or use a model with a longer context length"
 )
+# And in llama.cpp's words, when it is the picture that does not fit.
+LLAMA = "request ({} tokens) exceeds the available context size ({} tokens), try increasing it"
 
 
 class Ollama:
+    """Counts as Ollama 0.40.25 does with Qwen3-VL (openai.go, prompt.go, routes.go): the text must fit, then the text and
+    768 for the picture or the picture is left out without a word, then the text and the real picture."""
+
     def __init__(self, monkeypatch, room=4096, replies=('done "ok"\n',), refusal=None):
         self.room, self.replies, self.refusal = room, list(replies), refusal
-        self.asked = []  # (tokens, listed controls, picture size, took it)
+        self.asked = []  # (outcome, listed controls, picture size)
         self.texts = []
         c = httpx.AsyncClient(transport=httpx.MockTransport(self.answer))
         monkeypatch.setattr(_http, "client", lambda base_url="": c)
 
     def answer(self, request):
         body = json.loads(request.content)
-        n = tokens(body)
         parts = body["messages"][-1]["content"]
         text = next(p["text"] for p in parts if p["type"] == "text")
         with Image.open(BytesIO(base64.b64decode(parts[0]["image_url"]["url"].split(",", 1)[1]))) as im:
             size = im.size
         self.texts.append(text)
-        took = n < self.room and not self.refusal
-        self.asked.append((n, len(re.findall(r"^#\d+ (?:button|link|row) ", text, re.M)), size, took))
-        if not took:
-            words = self.refusal or OLLAMA
+        n = tokens(body)
+        seen = n + max(1024, round(size[0] / 32) * round(size[1] / 32))
+        words, outcome = None, "taken"
+        if self.refusal or n > self.room:
+            words, outcome = self.refusal or OLLAMA, "refused"
+        elif n + 768 > self.room:
+            outcome = "picture left out"
+        elif seen > self.room:
+            words, outcome = LLAMA.format(seen, self.room), "picture refused"
+        self.asked.append((outcome, len(re.findall(r"^#\d+ (?:button|link|row) ", text, re.M)), size))
+        if words:
             return httpx.Response(400, json={"error": {"message": words, "type": "invalid_request_error"}})
         event = {"choices": [{"index": 0, "delta": {"content": self.replies.pop(0)}, "finish_reason": "stop"}]}
         return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
 
 
-def controls(count, size):
+def controls(count, size, name=None):
     w, h = size
     return [
-        dict(n=i + 1, role=("button", "link", "row")[i % 3], title=NAMES[i % len(NAMES)],
+        dict(n=i + 1, role=("button", "link", "row")[i % 3], title=name.format(i) if name else NAMES[i % len(NAMES)],
              x=20 + (i % 6) * (w // 7), y=20 + (i // 6) * (h // 27), w=120, h=24)
         for i in range(count)
     ]  # fmt: skip
@@ -97,7 +104,7 @@ async def picture(ws, seq, size, color="white"):
 
 
 @asynccontextmanager
-async def windows_app(model, count, size=MAXIMISED):
+async def windows_app(model, count, size=MAXIMISED, name=None):
     cfg = Config(provider=f"ollama:{model}", decider="local", stt="fake:search")
     cfg.verify_done = False
     hub = Hub(cfg)
@@ -109,7 +116,8 @@ async def windows_app(model, count, size=MAXIMISED):
             await picture(ws, 17, size)
             s = next(iter(hub.sessions))
             await s.ring.wait_first()
-            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=list(size), elements=controls(count, size))
+            listed = controls(count, size, name)
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=list(size), elements=listed)
             await asyncio.sleep(0.05)
             yield ws, s
 
@@ -135,12 +143,13 @@ async def ask(ws, clicks=0, size=MAXIMISED):
                 await send(ws, "ax.elements", table="t1", frame_seq=seq, frame=list(size), unchanged=True)
 
 
-def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(monkeypatch):
+@pytest.mark.parametrize("count, name, first", [(100, None, "picture refused"), (150, LONG, "refused")])
+def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(monkeypatch, count, name, first):
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0, "step_done": 0.7}))
     ollama = Ollama(monkeypatch, replies=["press #7\n", 'done "the mug is in the basket"\n'])
 
     async def run():
-        async with windows_app("qwen3-vl:4b-instruct", 150) as (ws, _):
+        async with windows_app("qwen3-vl:4b-instruct", count, name=name) as (ws, _):
             return await ask(ws)
 
     ran, read = asyncio.run(run())
@@ -149,15 +158,16 @@ def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(mon
     # The model is told that the list was cut, so a missing button is not taken for "not there".
     assert ", more not listed)" not in ollama.texts[0] and ", more not listed)" in ollama.texts[1]
     # Refused once, then the first controls and a smaller picture, and so on to the end of the task.
-    assert [took for *_, took in ollama.asked] == [False] + [True] * (len(ollama.asked) - 1)
-    assert all(count == 50 and max(size) == 1280 for _, count, size, took in ollama.asked if took)
+    assert [outcome for outcome, *_ in ollama.asked] == [first] + ["taken"] * (len(ollama.asked) - 1)
+    assert ollama.asked[0][1:] == (count, MAXIMISED)
+    assert all(listed == 40 and max(size) == 1280 for _, listed, size in ollama.asked[1:])
 
 
 def test_a_click_still_lands_where_the_model_points(monkeypatch):
     Ollama(monkeypatch, replies=["click 500 500\n", 'done "ok"\n'])
 
     async def run():
-        async with windows_app("qwen3-vl:4b-instruct", 150) as (ws, _):
+        async with windows_app("qwen3-vl:4b-instruct", 100) as (ws, _):
             return await ask(ws)
 
     ran, read = asyncio.run(run())
@@ -170,7 +180,7 @@ def test_when_even_less_does_not_fit_the_person_reads_what_to_change(monkeypatch
     ollama = Ollama(monkeypatch, room=2048)
 
     async def run():
-        async with windows_app(model, 150) as (ws, _):
+        async with windows_app(model, 150, name=LONG) as (ws, _):
             return await ask(ws)
 
     _, read = asyncio.run(run())
@@ -186,8 +196,8 @@ def test_a_request_that_fits_goes_out_once_and_in_full(monkeypatch):
             return await ask(ws)
 
     _, read = asyncio.run(run())
-    assert ollama.asked[0][1:] == (150, MAXIMISED, True)
-    assert all(took for *_, took in ollama.asked)
+    assert ollama.asked[0] == ("taken", 150, MAXIMISED)
+    assert all(outcome == "taken" for outcome, *_ in ollama.asked)
 
 
 def test_another_refused_request_is_not_sent_again(monkeypatch):
@@ -239,7 +249,7 @@ def test_the_next_task_starts_with_the_whole_window():
     [
         (OLLAMA, 400, True),
         ("input length (6012 tokens) exceeds the model's maximum context length (4096 tokens)", 400, True),
-        ("request (6012 tokens) exceeds the available context size (4096 tokens), try increasing it", 400, True),
+        (LLAMA.format(6012, 4096), 400, True),
         ("input (6012 tokens) is larger than the max context size (4096 tokens). skipping", 400, True),
         ("This model's maximum context length is 4096 tokens. However, your prompt contains 6012 tokens", 400, True),
         ("The decoder prompt (length 6012) is longer than the maximum model length of 4096.", 400, True),
