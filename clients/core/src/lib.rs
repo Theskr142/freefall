@@ -20,6 +20,7 @@ pub use freefall_protocol as protocol;
 pub mod runner;
 pub mod safety;
 pub mod session;
+pub mod spoken;
 pub mod transport;
 pub mod voice;
 

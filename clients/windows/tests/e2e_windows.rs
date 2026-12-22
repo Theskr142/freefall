@@ -513,6 +513,40 @@ fn the_microphone_delivers_24_khz_mono_in_real_time() {
     assert!((18_000..=33_000).contains(&samples), "{samples}");
 }
 
+/// Windows' voice reads a line and says when it is done, or why it cannot.
+/// The run opens the microphone only after that.
+#[test]
+fn the_voice_reads_a_line_and_ends() {
+    use freefall_client_core::spoken::Reader;
+
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut voice = win::speak::Voice::default();
+    assert_eq!(voice.reading(), Ok(false), "nothing to say yet");
+    for text in ["Okay?", "<b>Okay?"] {
+        let start = Instant::now();
+        let mut ended = voice.read(text).map(|()| true);
+        while ended == Ok(true) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the voice did not end");
+            std::thread::sleep(Duration::from_millis(20));
+            ended = voice.reading();
+        }
+        // A runner without a speaker or a voice: it has to say so.
+        eprintln!("voice e2e: {ended:?} after {:?}", start.elapsed());
+    }
+    let long = "This line is stopped long before its end. ".repeat(20);
+    if voice.read(&long).is_ok() {
+        voice.hush();
+        let start = Instant::now();
+        while voice.reading() == Ok(true) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the voice did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// The default speaker takes the Live model's voice (a near-silent tone here).
 #[test]
 fn the_speaker_plays_24_khz_mono() {

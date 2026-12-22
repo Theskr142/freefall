@@ -104,6 +104,8 @@ pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 pub const CAP_LIVE: &str = "live";
 /// Sent by a session that plays the Live model's voice (`voice_out` frames).
 pub const CAP_VOICE_OUT: &str = "voice.out";
+/// Sent by a session that opens the microphone for the answer to a question.
+pub const CAP_VOICE_ANSWER: &str = "voice.answer";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]

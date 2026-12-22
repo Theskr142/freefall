@@ -31,6 +31,7 @@ use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::safety::ConfirmPolicy;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::spoken::{self, Answers, Do};
 use crate::transport::{Transport, WsTransport};
 use crate::voice::{self, AudioSink, Control, OpenMic};
 
@@ -65,6 +66,8 @@ pub struct Args {
     pub drive_consent: bool,
     /// Ask about each confirmation (stdout line, stdin answer) instead of denying.
     pub confirm_ask: bool,
+    /// Read each question aloud and take a spoken answer too.
+    pub ask_aloud: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -95,6 +98,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
         speak: false,
         drive_consent: false,
         confirm_ask: false,
+        ask_aloud: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -113,6 +117,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
             "--live-provider" => a.live_provider = Some(value()?),
             "--speak" => a.speak = true,
             "--drive-consent" => a.drive_consent = true,
+            "--ask-aloud" => a.ask_aloud = true,
             "--confirm" => {
                 a.confirm_ask = match value()?.as_str() {
                     "ask" => true,
@@ -140,6 +145,9 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
     // confirmation is denied, as in the tray and the headless client.
     if a.confirm_ask {
         return Err("--confirm ask is off in this build: every confirmation is denied".into());
+    }
+    if a.ask_aloud {
+        return Err("--ask-aloud goes with --confirm ask, which is off in this build".into());
     }
     // With --live, --voice-file stands in for the microphone.
     let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
@@ -270,6 +278,8 @@ pub struct RunHooks {
     pub control: Option<Control>,
     /// Launches apps, folders and URLs for `open` lines in Drive mode.
     pub opener: Option<crate::session::Opener>,
+    /// Reads a question aloud and opens the microphone for its answer (`--ask-aloud`).
+    pub answers: Option<Answers>,
 }
 
 impl RunHooks {
@@ -285,6 +295,7 @@ impl RunHooks {
             speaker: None,
             control: None,
             opener: None,
+            answers: None,
         }
     }
 }
@@ -336,6 +347,9 @@ pub fn run_with_output(
     if a.confirm_ask {
         cfg.confirm = ConfirmPolicy::Ask;
     }
+    // Live has the microphone and the speaker to itself.
+    let mut answers = hooks.answers.take().filter(|_| a.ask_aloud && a.confirm_ask && !a.live);
+    cfg.voice_answers = answers.is_some();
     cfg.live = a.live;
     cfg.voice_out = a.live && a.speak && hooks.speaker.is_some();
     if let Some(name) = &a.private {
@@ -457,9 +471,12 @@ pub fn run_with_output(
                 &mut output,
                 a.voice.is_some(),
                 control.as_ref(),
+                answers.as_mut(),
             )
         }
     };
+    // The voice and the microphone go off with the run.
+    drop(answers);
     // Nobody can answer a question once the run is over.
     let _ = c.close_question(Outcome::Gone);
     show_questions(&mut c, &mut output);
@@ -514,6 +531,42 @@ fn show_questions<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(Strin
     for event in c.ask_events() {
         output(event.to_string());
     }
+}
+
+/// Read the open question aloud and send what the microphone hears after it.
+fn hear_answer<T: Transport>(
+    c: &mut Client<T>,
+    answers: &mut Answers,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let app = match &c.cfg.scope {
+        CaptureScope::Private { name, .. } => name.as_str(),
+        CaptureScope::FullScreen { .. } => "",
+    };
+    let question = c.question().map(|q| (q.id.clone(), spoken::line(&q.text, app)));
+    let mut hint = None;
+    if question.is_some() {
+        // Shown now, so not again with the results at the end.
+        for text in c.said.drain(..) {
+            output(format!("say: {text}"));
+            hint = Some(text);
+        }
+    }
+    let question = question.as_ref().map(|(id, line)| (id.as_str(), line.as_str()));
+    let todo = answers.step(question, hint.as_deref(), Instant::now());
+    follow(c, todo, output)
+}
+
+fn follow<T: Transport>(c: &mut Client<T>, todo: Vec<Do>, output: &mut impl FnMut(String)) -> Result<(), String> {
+    for next in todo {
+        match next {
+            Do::Listen(id) => c.listen_for(&id)?,
+            Do::Audio(samples) => c.send_audio(&samples)?,
+            Do::End => c.end_audio()?,
+            Do::Show(line) => output(line),
+        }
+    }
+    Ok(())
 }
 
 /// Whether the user sent the talk (Enter). One that ends any other way starts
@@ -716,6 +769,7 @@ fn wait_for_task<T: Transport>(
     output: &mut impl FnMut(String),
     spoken: bool,
     control: Option<&Control>,
+    mut answers: Option<&mut Answers>,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -734,6 +788,9 @@ fn wait_for_task<T: Transport>(
             }
         }
         show_questions(c, output);
+        if let Some(answers) = answers.as_deref_mut() {
+            hear_answer(c, answers, output)?;
+        }
         let now = elapsed();
         let remaining = budget.saturating_add(c.time_asked()).saturating_sub(now);
         if remaining.is_zero() {
@@ -752,7 +809,10 @@ fn wait_for_task<T: Transport>(
                 .max(last_frame.map_or(Duration::ZERO, |t| t.saturating_add(REPAINT)))
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
-        let event = c.pump(timeout.min(Duration::from_millis(100)))?;
+        // The sound of an answer goes out as it comes, like a push to talk.
+        let hearing = answers.as_deref().is_some_and(Answers::busy);
+        let wait = Duration::from_millis(if hearing { 20 } else { 100 });
+        let event = c.pump(timeout.min(wait))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -783,6 +843,13 @@ fn wait_for_task<T: Transport>(
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
             Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            // The brain cannot hear answers here (no speech model).
+            Some(BrainEvent::Error(e)) if e.code == "voice_answer" => {
+                if let Some(answers) = answers.as_deref_mut() {
+                    let todo = answers.give_up(&e.message);
+                    follow(c, todo, output)?;
+                }
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -989,6 +1056,7 @@ mod tests {
         );
         assert!(parse_args(&s(&["--speak"])).is_err(), "--speak goes with --live");
         assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
+        assert!(parse_args(&s(&["--ask-aloud"])).is_err(), "off in this build");
         assert!(
             !parse_args(&s(&[])).unwrap().confirm_ask,
             "a client without UI denies by default"
@@ -1128,6 +1196,7 @@ mod tests {
                 },
                 false,
                 Some(&Control::from(rx)),
+                None,
             );
             assert_eq!(outcome, Ok(()), "{lines:?}");
             let (reply, _brain) = brain_side.join().unwrap();
@@ -1140,6 +1209,175 @@ mod tests {
                     format!("asked k_1 {word}")
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn a_question_read_aloud_opens_the_microphone_for_its_answer_only() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use crate::voice::Chunk;
+        use serde_json::{Value, json};
+
+        struct Voice(std::sync::mpsc::Sender<String>, u32);
+        impl spoken::Reader for Voice {
+            fn read(&mut self, text: &str) -> Result<(), String> {
+                self.1 = 3; // still speaking for the next looks
+                self.0.send(text.into()).map_err(|e| e.to_string())
+            }
+            fn reading(&mut self) -> Result<bool, String> {
+                self.1 = self.1.saturating_sub(1);
+                Ok(self.1 > 0)
+            }
+            fn hush(&mut self) {}
+        }
+
+        const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+        // The brain asks again for a clearer yes, or it has no speech model.
+        for model in [true, false] {
+            let (transport, mut brain) = mem_pair();
+            let brain_side = std::thread::spawn(move || {
+                let send = |brain: &mut crate::transport::MemTransport, kind: &str, data: Value| {
+                    brain.send_text(encode(kind, Some("s_1"), 0.0, 1, &data)).unwrap();
+                };
+                let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                    panic!("no session.create");
+                };
+                let create: Value = serde_json::from_str(&create).unwrap();
+                let caps = create["data"]["capabilities"].as_array().unwrap();
+                assert!(caps.contains(&json!("voice.answer")));
+                send(
+                    &mut brain,
+                    ev::SESSION_CREATED,
+                    json!({"session": "s_1", "brain": "test"}),
+                );
+                // What came for the question, sound once until something else comes.
+                let mut got: Vec<String> = Vec::new();
+                let mut heard = 0;
+                let done = json!({"task_id": "t1", "title": "x", "state": "done"});
+                while let Ok(Some(message)) = brain.recv(Duration::from_secs(5)) {
+                    let text = match message {
+                        Incoming::Text(text) => text,
+                        Incoming::Binary(b) => {
+                            let (kind, ..) = crate::media::decode(&b).unwrap();
+                            if kind != crate::media::MediaKind::AudioIn {
+                                continue;
+                            }
+                            heard += 1;
+                            if got.last().unwrap() != "sound" {
+                                got.push("sound".into());
+                            }
+                            if heard == 3 && model {
+                                send(&mut brain, ev::SAY, json!({"text": "Say yes, send it."}));
+                            } else if heard == 3 {
+                                let none =
+                                    json!({"code": "voice_answer", "message": "No speech model. Type the answer."});
+                                send(&mut brain, ev::ERROR, none);
+                            }
+                            continue;
+                        }
+                        Incoming::Closed => break,
+                    };
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    match v["type"].as_str().unwrap() {
+                        ev::INPUT_TEXT_APPEND => {
+                            send(&mut brain, ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+                            let ask = json!({"confirm_id": "k_1", "cmd_id": "c1", "summary": "press #1 (button \"Send\")",
+                                             "countdown_s": 60});
+                            send(&mut brain, ev::CONFIRM_REQUEST, ask);
+                        }
+                        ev::CONFIRM_LISTEN => {
+                            assert_eq!(v["data"], json!({"confirm_id": "k_1"}));
+                            got.push("listen".into());
+                            if got.len() > 1 {
+                                // The second time the answer is a clear one.
+                                send(&mut brain, ev::LABEL_UPDATED, json!({"label": "Working"}));
+                            }
+                        }
+                        ev::INPUT_AUDIO_END => {
+                            got.push("end".into());
+                            if !model || got.iter().filter(|g| *g == "end").count() == 2 {
+                                send(&mut brain, ev::TASK_UPDATED, done.clone());
+                            }
+                        }
+                        ev::CONFIRM_REPLY => got.push(format!("reply {}", v["data"]["approved"])),
+                        _ => {}
+                    }
+                }
+                got
+            });
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Background;
+            cfg.confirm = ConfirmPolicy::Ask;
+            cfg.voice_answers = true;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "Outlook".into(),
+            };
+            let mut c = Client::new(cfg, transport, fakes::backends(Some(APP)).0);
+            c.start(Duration::from_secs(5)).unwrap();
+            c.capture_once().unwrap();
+            c.send_text("send it").unwrap();
+            let (tx, read) = std::sync::mpsc::channel();
+            let open: spoken::OpenAnswerMic = Box::new(|| {
+                Ok(Box::new(|| {
+                    Ok(Chunk {
+                        samples: vec![9; 480],
+                        done: false,
+                    })
+                }))
+            });
+            let mut answers = Answers::new(Box::new(Voice(tx, 0)), open);
+            let mut lines = Vec::new();
+            let start = Instant::now();
+            let budget = Duration::from_secs(5);
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || start.elapsed(),
+                &mut |line| lines.push(line),
+                false,
+                None,
+                Some(&mut answers),
+            );
+            assert_eq!(outcome, Ok(()), "{lines:?}");
+            drop(c);
+            let mut got = brain_side.join().unwrap();
+            let read: Vec<String> = read.try_iter().collect();
+            lines.retain(|l| l.starts_with("answer") || l.starts_with("say"));
+            if model {
+                got.dedup();
+                // Sound may still come in the second time, before the question closes.
+                got.retain(|g| g != "sound");
+                assert_eq!(got, ["listen", "end", "listen", "end"]);
+                assert_eq!(
+                    read,
+                    ["Freefall wants to press Send in Outlook. Okay?", "Say yes, send it."]
+                );
+                assert_eq!(
+                    lines,
+                    [
+                        spoken::LISTENING,
+                        "say: Say yes, send it.",
+                        spoken::MICROPHONE_OFF,
+                        spoken::LISTENING,
+                        spoken::MICROPHONE_OFF
+                    ]
+                );
+            } else {
+                // The question is still open: it can be answered on the screen.
+                assert_eq!(got, ["listen", "sound", "end"]);
+                assert_eq!(read.len(), 1);
+                assert_eq!(
+                    lines,
+                    [
+                        spoken::LISTENING,
+                        spoken::MICROPHONE_OFF,
+                        "answer: No speech model. Type the answer."
+                    ]
+                );
+            }
         }
     }
 
@@ -1360,6 +1598,7 @@ mod tests {
                 &mut |_| {},
                 false,
                 None,
+                None,
             );
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
@@ -1402,6 +1641,7 @@ mod tests {
                 || clock.next().unwrap_or(budget),
                 &mut |_| {},
                 false,
+                None,
                 None,
             );
             assert_eq!(outcome, expected);
@@ -1519,7 +1759,16 @@ mod tests {
         }));
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false, None).unwrap();
+        wait_for_task(
+            &mut c,
+            Duration::from_secs(2),
+            || now.get(),
+            &mut |_| {},
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         drop(c);
         frames
     }

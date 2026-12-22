@@ -280,6 +280,13 @@ impl<T: Transport> Client<T> {
         self.t.send_binary(frame)
     }
 
+    /// The microphone is open for the answer to the question with this ID: the
+    /// sound belongs to it until [`Client::end_audio`].
+    pub fn listen_for(&mut self, id: &str) -> Result<(), String> {
+        let confirm_id = id.to_string();
+        self.send(ev::CONFIRM_LISTEN, &ConfirmListen { confirm_id })
+    }
+
     /// The push to talk is over: the brain transcribes what it got and starts the task.
     pub fn end_audio(&mut self) -> Result<(), String> {
         self.send(ev::INPUT_AUDIO_END, &json!({}))
@@ -351,6 +358,9 @@ impl<T: Transport> Client<T> {
             if self.cfg.voice_out {
                 capabilities.push(CAP_VOICE_OUT.to_string());
             }
+        }
+        if self.cfg.voice_answers {
+            capabilities.push(CAP_VOICE_ANSWER.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();

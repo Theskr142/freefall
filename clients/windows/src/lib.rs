@@ -332,6 +332,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // No launcher: Drive is refused in this build, and an `open` line
         // opens nothing.
         opener: None,
+        // The voice is made at the first question, the microphone opens after it.
+        answers: a.ask_aloud.then(|| {
+            let voice = Box::new(win::speak::Voice::default());
+            freefall_client_core::spoken::Answers::new(voice, Box::new(win::audio::open_mic))
+        }),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
