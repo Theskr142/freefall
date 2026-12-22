@@ -31,7 +31,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow, GetWindowThreadProcessId};
 use windows::core::{BSTR, Interface};
 
 use super::probe;
@@ -73,8 +73,7 @@ fn click_forms_button(live: &IUIAutomationElement) -> Option<Result<(), String>>
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, GA_ROOT, GetAncestor, GetClassNameW, IsWindow, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW,
-        WM_NULL,
+        BM_CLICK, GetClassNameW, IsWindow, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
     };
     // SAFETY: a property read on a live element, a class name into our buffer,
     // and messages without pointers to the element's own window.
@@ -470,6 +469,20 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
+/// `top`: the window whose tree this is. A dialog that UI Automation lists
+/// under its owner is a window of its own, there as well.
+fn set_top_window(e: &mut UiaElement, top: isize) {
+    e.top_window = top;
+    for c in &mut e.children {
+        // SAFETY: a plain read of a window handle; a closed one has no root.
+        let own = match c.window {
+            0 => HWND::default(),
+            window => unsafe { GetAncestor(probe::hwnd(window), GA_ROOT) },
+        };
+        set_top_window(c, if own.is_invalid() { top } else { own.0 as isize });
+    }
+}
+
 impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
@@ -523,6 +536,7 @@ impl Accessibility for WinAx {
                 // SAFETY: a window handle of the target; GetWindow only reads it.
                 e.owned = unsafe { GetWindow(probe::hwnd(hwnd), GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
                 map_rects(&mut e, region, frame);
+                set_top_window(&mut e, hwnd);
                 e.other_window = others.iter().find(|(h, _)| *h == hwnd).map(|(_, title)| title.clone());
                 self.last.push(e);
             }

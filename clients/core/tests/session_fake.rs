@@ -570,15 +570,20 @@ fn typing_rejects_a_lost_value_but_allows_an_initially_unknown_one() {
 fn a_press_goes_to_the_window_it_was_listed_in() {
     // Two chats of one app, one exactly behind the other.
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    let chat = |other: Option<&str>| AxNode {
+    const BEN: i64 = 0xB0;
+    const ANN: i64 = 0xA0;
+    let chat = |window: i64, other: Option<&str>| AxNode {
         role: "window".into(),
         owner: Some(APP),
         rect: [0, 0, 700, 500],
         other_window: other.map(Into::into),
-        children: vec![button("Send", [600, 300, 80, 30], true)],
+        children: vec![AxNode {
+            window: Some(window),
+            ..button("Send", [600, 300, 80, 30], true)
+        }],
         ..Default::default()
     };
-    *h.tree.borrow_mut() = vec![chat(None), chat(Some("Ann - Chat"))];
+    *h.tree.borrow_mut() = vec![chat(BEN, None), chat(ANN, Some("Ann - Chat"))];
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     brain.expect("media.frame.meta");
@@ -592,19 +597,23 @@ fn a_press_goes_to_the_window_it_was_listed_in() {
     };
     assert_eq!(press("press #2", 2), json!(null));
     assert_eq!(press("press #1", 1), json!(null));
-    // Her title changes, she closes, or she comes to the front: nothing tells
-    // whose button it is now, so neither is pressed.
+    // Her title changes, or she comes to the front: still her button and his.
     for tree in [
-        vec![chat(None), chat(Some("(1) Ann - Chat"))],
-        vec![chat(None)],
-        vec![chat(None), chat(Some("Ben - Chat"))],
+        vec![chat(BEN, None), chat(ANN, Some("(1) Ann - Chat"))],
+        vec![chat(ANN, None), chat(BEN, Some("Ben - Chat"))],
     ] {
         *h.tree.borrow_mut() = tree;
-        assert_eq!(press("press #2", 2), json!("stale_target"));
-        assert_eq!(press("press #1", 1), json!("stale_target"));
+        assert_eq!(press("press #2", 2), json!(null));
+        assert_eq!(press("press #1", 1), json!(null));
     }
+    // She closes: her button is gone, and his is not taken for it.
+    *h.tree.borrow_mut() = vec![chat(BEN, None)];
+    assert_eq!(press("press #2", 2), json!("stale_target"));
+    assert_eq!(press("press #1", 1), json!(null));
     let windows = h.acted_windows.borrow().clone();
-    assert_eq!(windows, [Some("Ann - Chat".to_string()), None]);
+    let (ann, ben) = (Some("Ann - Chat".to_string()), Some("Ben - Chat".to_string()));
+    let new_title = Some("(1) Ann - Chat".to_string());
+    assert_eq!(windows, [ann, None, new_title, None, None, ben, None]);
 }
 
 #[test]

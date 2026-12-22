@@ -245,6 +245,8 @@ pub struct AxNode {
     pub dialog: bool,
     /// The nearest open menu or dialog supplies the layer for its subtree.
     pub layer: Option<String>,
+    /// The top-level window this node was read from; None when unknown.
+    pub window: Option<i64>,
     /// On the root of a window that is not the app's window in front: its
     /// title, for every element under it.
     pub other_window: Option<String>,
@@ -405,6 +407,7 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
                 enabled: (!n.enabled).then_some(false),
                 dialog,
                 layer: layer.map(str::to_string),
+                window: n.window,
                 other_window: window.map(str::to_string),
                 x: n.rect[0],
                 y: n.rect[1],
