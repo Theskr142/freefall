@@ -147,10 +147,7 @@ impl Task<'_> {
         match &said {
             Ok(_) => assert_eq!(after, before + text, "said done, but the page did not get it"),
             Err(why) => {
-                assert!(
-                    why.starts_with("background_focus: nothing was typed; this app shows a web page"),
-                    "{why}"
-                );
+                assert_eq!(why, "no_text_field");
                 assert_eq!(after, before, "refused, but the page got something");
             }
         }
@@ -201,6 +198,16 @@ fn typing_behind(args: &[&str], clicks: bool) {
     };
     let typed = task.types("a");
     assert!(clicks || !typed, "no field of the page has the keyboard");
+    if !clicks {
+        let key = || "enter".to_string();
+        let enter = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+        let said = task.b.input.post(&enter, Mode::Background, Some(target));
+        assert_eq!(
+            said.unwrap_err(),
+            "no_text_field",
+            "a page without the keyboard drops a key too"
+        );
+    }
 
     // With the other window over the field, and then beside it.
     let field = task.page.field;
@@ -211,7 +218,7 @@ fn typing_behind(args: &[&str], clicks: bool) {
             said.unwrap();
             assert!(task.types(text), "the click gave the field the keyboard");
         } else {
-            assert_eq!(said.unwrap_err(), "off_target_window");
+            assert!(said.unwrap_err().starts_with("web_page: "));
             assert!(!task.types(text));
         }
     }

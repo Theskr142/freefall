@@ -68,6 +68,9 @@ const NO_TEXT_FIELD: &str = "no_text_field";
 /// The same after a Tab inside a text: what stands before it is typed.
 const CUT_SHORT: &str = "text_cut_short: after the Tab no text field has the keyboard";
 
+/// The page is another program's window, which gets no messages from Freefall.
+const WEB_PAGE: &str = "web_page: the app shows a web page there, which Background mode cannot click or scroll";
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
@@ -186,7 +189,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
     // SAFETY: a plain query; a stale handle gives null.
     let top = unsafe { GetAncestor(found, GA_ROOT) };
     if top != found && owned_by(top, target) {
-        return Err("off_target_window".into());
+        return Err(WEB_PAGE.into());
     }
     let windows = probe::windows();
     let top = winlist::window_at(&windows, target, x, y).ok_or("off_target_window")?;
@@ -215,7 +218,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
             break;
         }
         if !owned_by(child, target) {
-            return Err("off_target_window".into());
+            return Err(WEB_PAGE.into());
         }
         h = child;
     }
@@ -228,7 +231,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
             break;
         }
         if !owned_by(child, target) {
-            return Err("off_target_window".into());
+            return Err(WEB_PAGE.into());
         }
         inner = child;
     }
