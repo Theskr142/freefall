@@ -99,7 +99,7 @@ pub fn is_dialog(e: &UiaElement) -> bool {
 }
 
 /// Longest field value put in an element table.
-pub const MAX_VALUE_CHARS: usize = 200;
+pub use freefall_client_core::privacy::MAX_VALUE_CHARS;
 
 /// Is the value of this element read for the table? Text fields and combo
 /// boxes only, never a password field, never anything under one.
