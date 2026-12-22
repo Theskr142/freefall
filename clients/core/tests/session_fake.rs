@@ -230,6 +230,96 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn every_session_plans_a_dry_run_and_posts_nothing_for_it() {
+    // An agent can ask for a dry-run task while the app runs in Background or Drive.
+    let field = AxNode {
+        role: "field".into(),
+        ..button("Name", [100, 400, 300, 30], true)
+    };
+    let lines = [
+        "click 640 360",
+        "drag 10 10 20 20",
+        "press ctrl+w",
+        "type \"hello\"",
+        "hold shift",
+        "release shift",
+        "release all",
+        "open \"FixtureApp\"",
+        "press #1",
+        "type #2 \"Jev\"",
+        "press #2",
+        "focus #2",
+    ];
+    let run = |mode: Mode, consent: bool, cmd_mode: &str| {
+        let (mut c, mut brain, h) = session(mode, true);
+        c.cfg.drive_consent = consent;
+        h.tree
+            .borrow_mut()
+            .extend([button("Search", [600, 300, 80, 30], true), field.clone()]);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let cmds: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut cmd = json!({"cmd_id": format!("c{i}"), "line": line, "frame_seq": 1, "mode": cmd_mode});
+                if let Some((_, n)) = line.split_once('#') {
+                    cmd["element"] = json!({"table": "t1", "n": n[..1].parse::<u32>().unwrap()});
+                }
+                cmd
+            })
+            .collect();
+        let results = command(&mut brain, &mut c, json!(cmds));
+        let results: Vec<Value> = results
+            .iter()
+            .map(|r| r.get("error").unwrap_or(&r["observed"]).clone())
+            .collect();
+        (results, h.posted.borrow().len() + h.acted.borrow().len())
+    };
+    let (planned, done) = run(Mode::DryRun, false, "dry-run");
+    assert!(planned.iter().all(|r| r["via"] == "dry-run"), "{planned:?}");
+    assert_eq!(done, 0);
+    for (mode, consent) in [(Mode::Background, false), (Mode::Drive, true), (Mode::Drive, false)] {
+        assert_eq!(
+            run(mode, consent, "dry-run"),
+            (planned.clone(), 0),
+            "{mode:?} {consent}"
+        );
+    }
+    // A session acts only in its own mode, as before.
+    for (mode, cmd_mode) in [
+        (Mode::DryRun, "background"),
+        (Mode::DryRun, "drive"),
+        (Mode::Background, "drive"),
+        (Mode::Drive, "background"),
+    ] {
+        let (refused, done) = run(mode, true, cmd_mode);
+        let why = format!("bad_command: mode {cmd_mode} in a {} session", mode.as_str());
+        assert!(refused.iter().all(|r| *r == why), "{refused:?}");
+        assert_eq!(done, 0);
+    }
+}
+
+#[test]
+fn a_dry_run_release_leaves_what_the_agent_holds() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let line = |id: &str, line: &str, mode: &str| json!([{"cmd_id": id, "line": line, "frame_seq": 1, "mode": mode}]);
+    command(&mut brain, &mut c, line("c1", "hold shift", "drive"));
+    for (id, dry) in [("c2", "release all"), ("c3", "release shift")] {
+        command(&mut brain, &mut c, line(id, dry, "dry-run"));
+        assert_eq!(h.held.borrow().keys(), ["shift"], "{dry}");
+    }
+    command(&mut brain, &mut c, line("c4", "release all", "drive"));
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
@@ -2263,6 +2353,33 @@ fn a_held_select_all_ends_with_the_task_and_serves_only_type_by_element() {
         assert_eq!(r[0]["observed"]["via"], "ax-insert", "{label}: {}", r[0]);
         assert_eq!(acted(), add(), "{label}");
     }
+
+    // A dry run only plans: it neither holds a select-all nor uses one up.
+    let dry = |text: &str| {
+        let mut cmd = line(text);
+        cmd["mode"] = json!("dry-run");
+        cmd
+    };
+    let lines = [
+        dry("press ctrl+a"),
+        line("type #1 \"new\""),
+        line("press ctrl+a"),
+        dry("type #1 \"new\""),
+        line("type #1 \"new\""),
+    ];
+    let r = command(&mut brain, &mut c, json!(lines));
+    let via: Vec<_> = r
+        .iter()
+        .map(|r| r["observed"]["via"].as_str().unwrap_or("refused"))
+        .collect();
+    assert_eq!(
+        via,
+        ["dry-run", "ax-insert", "ax-select-all", "dry-run", "ax-value"],
+        "{r:?}"
+    );
+    assert_eq!(acted(), Some(AxAction::Replace("new".into())));
+    assert_eq!(acted(), add());
+    assert_eq!(acted(), None);
 
     // Lines that cannot use it are refused, post nothing and end it.
     for next in ["press delete", "press backspace", "type \"new\""] {

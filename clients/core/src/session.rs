@@ -1002,20 +1002,25 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // A dry run only plans, so every session takes one (`start` offers it).
+        let mode = match c.mode {
+            Some(Mode::DryRun) => Mode::DryRun,
+            _ => self.cfg.mode,
+        };
+        safety::check_mode(mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         // A select-all holds for the very next input line only, a refused one too.
-        let select_all = std::mem::take(&mut self.select_all);
+        let select_all = mode != Mode::DryRun && std::mem::take(&mut self.select_all);
         if !matches!(&line, Line::Release { .. } | Line::Open { .. }) {
             self.in_sight()?;
         }
-        if self.holds_select_all() && is_select_all(&line) {
+        if mode != Mode::DryRun && self.holds_select_all() && is_select_all(&line) {
             // No key reaches the app here: remember it, and let the next
             // `type #N` set the field's whole text through accessibility.
             self.select_all = true;
             return Ok(json!({ "via": "ax-select-all" }));
         }
         if line.is_element() {
-            return self.run_element(c, &line, select_all);
+            return self.run_element(c, &line, mode, select_all);
         }
         // Nothing is selected in the app: `press delete` would remove one
         // character and `type "..."` would add to the text.
@@ -1026,7 +1031,7 @@ impl<T: Transport> Client<T> {
             return Err("background_modifiers: after press ctrl+a only type #N replaces a field's text".into());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
-            if self.cfg.mode == Mode::DryRun {
+            if mode == Mode::DryRun {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
             }
             // The brain's own `release all` ends a drag where the pointer is.
@@ -1034,7 +1039,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            return self.open(target, mode);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -1044,14 +1049,14 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         if line.point().is_some() {
             self.frame_in_place(seq, &events)?;
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
+        match self.b.input.post(&events, mode, target) {
             Ok(via) => {
                 if !matches!(
                     line,
@@ -1069,7 +1074,7 @@ impl<T: Transport> Client<T> {
                     self.log.push(format!("released after a failed post: {released:?}"));
                 }
                 if self.cfg.platform.as_deref() == Some("windows")
-                    && self.cfg.mode == Mode::Background
+                    && mode == Mode::Background
                     && e == "off_target_window"
                     && let Some(hint) = refusal_hint(&events)
                 {
@@ -1162,19 +1167,19 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&mut self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str, mode: Mode) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
         {
             return Err("off_target_app".into());
         }
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
         // Opening brings the app to the front: Background must never take
         // the foreground (#747), so only Drive opens.
-        if self.cfg.mode != Mode::Drive {
+        if mode != Mode::Drive {
             return Err("background_focus: opening an app takes the foreground; use Drive mode".into());
         }
         match self.opener.as_mut() {
@@ -1190,7 +1195,7 @@ impl<T: Transport> Client<T> {
         self.cfg.mode == Mode::Background && matches!(self.cfg.platform.as_deref(), Some("linux" | "windows"))
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line, select_all: bool) -> Result<Value, String> {
+    fn run_element(&mut self, c: &WireCommand, line: &Line, mode: Mode, select_all: bool) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -1248,7 +1253,7 @@ impl<T: Transport> Client<T> {
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
         // Dry-run above already planned it without posting anything.
-        if self.cfg.mode == Mode::Background
+        if mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
                     && matches!(current.role.as_str(), "field" | "combobox" | "document")))
@@ -1259,7 +1264,7 @@ impl<T: Transport> Client<T> {
             );
         }
         let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",
