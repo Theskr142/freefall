@@ -653,6 +653,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode != Mode::Background {
             return Ok(());
         }
+        if self.app_closed() {
+            return Err("off_target_window".into()); // no window to wait for
+        }
         match privacy::out_of_sight(&self.cfg.scope, bounds, &windows) {
             None => Ok(()),
             why => {
