@@ -307,6 +307,12 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+def named_target(found: Found) -> dict:
+    """What a found target is called, as an element for the safety check. One
+    found on the picture has only the words it was looked for with."""
+    return found.element if found.element is not None else {"role": found.role, "title": found.label}
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -352,6 +358,7 @@ class LiveAgent:
         self.delegates: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
+        self.line_targets: list[dict] = []  # what the line just resolved points at (`_resolve_line`)
         # Answers to finished calls by id (the newest 64): a call the
         # server delivers again, after a reconnect, gets its answer again
         # and never runs a second time.
@@ -886,6 +893,7 @@ class LiveAgent:
             str(c.get("role") or ""),
             identity.element_id or None,
             _candidate_name(c) or None,
+            element=c,
         )
         self.refs[key] = fresh
         refreshed_identity = _RefIdentity(identity.element_id, fresh.role, fresh.element_name or "")
@@ -914,7 +922,11 @@ class LiveAgent:
         }
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @tN with coordinates. Returns (line, error).
+        `line_targets` keeps what the line points at: the coordinates alone
+        do not say that it is a Send button."""
+        found: list[Found] = []
+        self.line_targets = []
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
@@ -939,6 +951,7 @@ class LiveAgent:
                     if err:
                         return None, err
                 parts.append(f"{f.x} {f.y}")
+                found.append(f)
                 pos = m.end()
             parts.append(resolved[pos:])
             resolved = "".join(parts)
@@ -955,11 +968,16 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
-                near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-                )
+                near = [
+                    f
+                    for f in self.refs.values()
+                    if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX
+                ]
                 if not near:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                if not any((f.x, f.y) == (x, y) for f in found):
+                    found += near  # written as numbers: whatever was found there
+        self.line_targets = [named_target(f) for f in found]
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -994,7 +1012,8 @@ class LiveAgent:
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
-                    out = await self.s.live_act([resolved])
+                    named = self.line_targets
+                    out = await (self.s.live_act([resolved], named) if named else self.s.live_act([resolved]))
                     del ran["line"]
                     status = out[-1] if out else "no result"
                     done.append(status)
