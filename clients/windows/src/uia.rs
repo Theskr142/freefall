@@ -135,6 +135,31 @@ pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -
     !is_password && !under_password && matches!(control_type, control::EDIT | control::COMBO_BOX)
 }
 
+/// One column of a file in File Explorer: an edit field inside the file's list
+/// item, UISmartProperty for the name in the Content view (search results). It
+/// is not a text box: typing into the name renames the file, and the box for
+/// that has a class of its own beside the files.
+fn is_file_column(row: &UiaElement, e: &UiaElement) -> bool {
+    row.control_type == control::LIST_ITEM
+        && e.control_type == control::EDIT
+        && matches!(e.class_name.as_str(), "UIProperty" | "UISmartProperty")
+        && e.process_id == row.process_id
+}
+
+/// What the columns of a file say beside its name: "12/22/2026 3:05 AM, Text
+/// Document, 1 KB". None: no such columns.
+fn file_columns(row: &UiaElement) -> Option<String> {
+    let columns = row.children.iter().filter(|c| is_file_column(row, c));
+    let says: Vec<String> = columns
+        .filter(|c| c.automation_id != "System.ItemNameDisplay" && !c.is_password)
+        .filter_map(|c| c.value.as_deref())
+        // Explorer puts marks for the writing direction into its dates.
+        .map(|v| v.replace(['\u{200e}', '\u{200f}'], ""))
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    (!says.is_empty()).then(|| clip_value(&says.join(", ")))
+}
+
 /// A field value as the table holds it: at most MAX_VALUE_CHARS characters.
 pub fn clip_value(v: &str) -> String {
     v.chars().take(MAX_VALUE_CHARS).collect()
@@ -406,7 +431,11 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         label: non_empty(&e.help_text).map(str::to_owned),
         placeholder: None,
         id: non_empty(&e.automation_id).map(str::to_owned),
-        value: if e.is_password { None } else { e.value.clone() },
+        value: if e.is_password {
+            None
+        } else {
+            e.value.clone().or_else(|| file_columns(e))
+        },
         enabled: e.is_enabled,
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
@@ -419,7 +448,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         children: if e.is_password {
             Vec::new()
         } else {
-            e.children.iter().map(|c| to_ax(c, start_time)).collect()
+            let listed = e.children.iter().filter(|c| !is_file_column(e, c));
+            listed.map(|c| to_ax(c, start_time)).collect()
         },
     }
 }
@@ -1209,6 +1239,86 @@ mod tests {
         // A text field keeps its text.
         slider.control_type = control::EDIT;
         assert_eq!(set(&slider, "8").unwrap(), UiaAct::SetValue("08".into()));
+    }
+
+    #[test]
+    fn a_file_in_explorer_is_one_entry_with_its_columns() {
+        let el = |control_type, name: &str, class: &str, value: Option<&str>, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            class_name: class.into(),
+            value: value.map(Into::into),
+            is_enabled: true,
+            process_id: 42,
+            rect,
+            ..Default::default()
+        };
+        let columns = [
+            ("System.ItemNameDisplay", "Name", "report 01"),
+            (
+                "System.DateModified",
+                "Date modified",
+                "\u{200e}12/\u{200e}22/\u{200e}2026 \u{200f}\u{200e}3:05 AM",
+            ),
+            ("System.ItemTypeText", "Type", "Text Document"),
+            ("System.Size", "Size", "1 KB"),
+        ];
+        // As measured in the Details view: 31 files on the screen, each with
+        // four such fields.
+        let files = (0..31).map(|i| UiaElement {
+            children: columns
+                .iter()
+                .map(|(id, name, value)| UiaElement {
+                    automation_id: id.to_string(),
+                    ..el(control::EDIT, name, "UIProperty", Some(value), [196, 28 * i, 200, 19])
+                })
+                .collect(),
+            ..el(
+                control::LIST_ITEM,
+                &format!("report {i:02}"),
+                "UIItem",
+                None,
+                [174, 28 * i, 598, 24],
+            )
+        });
+        let mut list = el(control::WINDOW, "Items View", "UIItemsView", None, [170, 0, 600, 900]);
+        list.children = files.collect();
+        // The Content view: its name column has another class.
+        let mut found = el(control::LIST_ITEM, "found", "UIItem", None, [174, 930, 598, 24]);
+        found.children = vec![
+            UiaElement {
+                automation_id: "System.ItemNameDisplay".into(),
+                ..el(
+                    control::EDIT,
+                    "Name",
+                    "UISmartProperty",
+                    Some("found"),
+                    [196, 930, 200, 19],
+                )
+            },
+            el(control::EDIT, "Size", "UIProperty", Some("2 KB"), [400, 930, 200, 19]),
+        ];
+        // A real text box in a row, and such a field outside a file, stay fields.
+        let mut row = el(control::LIST_ITEM, "Task", "ListBoxItem", None, [174, 900, 598, 24]);
+        row.children = vec![el(control::EDIT, "Note", "TextBox", Some("call"), [196, 900, 200, 19])];
+        let loose = el(control::EDIT, "Tags", "UIProperty", Some("work"), [800, 0, 100, 19]);
+        let start = |_| Some(1000);
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 1000,
+        };
+        let roots = [&list, &row, &found, &loose].map(|e| to_ax(e, &start));
+        let (table, truncated) = element_table(&roots, target, [1920, 1080]);
+        let has = |role: &str| -> Vec<_> {
+            let of = table.iter().filter(|e| e.role == role);
+            of.map(|e| (e.title.as_deref().unwrap(), e.value.as_deref())).collect()
+        };
+        let rows = has("row");
+        assert_eq!((rows.len(), truncated), (33, false), "{rows:?}");
+        let says = Some("12/22/2026 3:05 AM, Text Document, 1 KB");
+        assert_eq!((rows[0], rows[30]), (("report 00", says), ("report 30", says)));
+        assert_eq!(rows[31..], [("Task", None), ("found", Some("2 KB"))]);
+        assert_eq!(has("field"), [("Tags", Some("work")), ("Note", Some("call"))]);
     }
 
     #[test]
