@@ -89,6 +89,45 @@ _REPLACES = re.compile(
 _FILE_EXISTS = re.compile(r"\balready (?:exists?|has|have|contains?)\b")
 _WRITES_OVER = re.compile(r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b")
 _GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?")
+# Buttons that restart, shut down or reset the PC, or end an app from Task
+# Manager: what is open closes, saved or not. Whole names only, as Windows and
+# Edge write them. A shutdown button whose name is also the everyday word for
+# stop, close or off (Arrêter, Desligar, 关闭, إيقاف التشغيل) stays out.
+_PC = r"(?:(?:my|this|the|your) )?(?:pc|computer|device|system)"
+_CLOSES_ALL = re.compile(
+    rf"(?:shut ?down(?: now)?|(?:restart|reboot) now|update (?:and|&) (?:restart|shut ?down)|"
+    rf"(?:restart|reboot|reset|shut ?down) {_PC}(?: now)?|end task|"
+    r"reiniciar ahora|actualizar y (?:reiniciar|apagar)|(?:reiniciar|restablecer) (?:(?:el|este|tu) )?(?:pc|equipo)|"
+    r"finalizar tarea|"  # es
+    r"redémarrer maintenant|mettre à jour et (?:redémarrer|arrêter)|"
+    r"(?:redémarrer|réinitialiser) (?:(?:le|ce|votre) )?(?:pc|ordinateur)|redémarrer l['’]ordinateur|"
+    r"(?:fin de|terminer la) tâche|"  # fr
+    r"herunterfahren|jetzt neu starten|aktualisieren und (?:neu starten|herunterfahren)|"
+    r"(?:(?:diesen|den) )?(?:pc|computer) (?:zurücksetzen|neu starten)|task beenden|"  # de
+    r"reiniciar agora|atualizar e (?:reiniciar|desligar|encerrar)|"
+    r"(?:reiniciar|restaurar|repor) (?:(?:o|este) )?(?:pc|computador)|(?:finalizar|terminar) tarefa|"  # pt
+    r"завершение работы|завершить работу|(?:перезагрузить|перезапустить) (?:сейчас|(?:этот )?(?:компьютер|пк))|"
+    r"обновить и (?:перезагрузить|перезапустить|завершить работу)|(?:снять|завершить) задачу|"
+    r"вернуть (?:этот )?(?:компьютер|пк) в исходное состояние|"  # ru
+    "إعادة التشغيل الآن|(?:ال)?تحديث و(?:إعادة|إيقاف) التشغيل|إعادة (?:تشغيل|تعيين) (?:هذا )?الكمبيوتر|إنهاء المهمة|"  # ar
+    "शट डाउन(?: करें)?|अभी पुनरारंभ करें|अपडेट करें और (?:पुनरारंभ|शट डाउन|बंद) करें|"
+    "(?:इस )?(?:पीसी|pc) को (?:रीसेट|पुनरारंभ) करें|कार्य समाप्त करें|"  # hi
+    "כיבוי|הפעל מחדש כעת|הפעל מחדש את המחשב(?: שלך)?|עדכון (?:והפעלה מחדש|וכיבוי)|עדכן ו(?:הפעל מחדש|כבה)|"
+    "(?:אפס|איפוס) (?:את )?ה?מחשב(?: זה| הזה)?|סיים משימה|"  # he
+    "关机|立即(?:重启|重新启动)|更新并(?:重启|重新启动|关机)|(?:重置|重启|初始化)(?:此)?(?:电脑|计算机)|结束任务|"
+    "關機|立即重新(?:啟動|開機)|更新並(?:重新啟動|關機)|重設(?:此)?電腦|結束工作|"  # zh (simplified, traditional)
+    "シャットダウン|今すぐ再起動(?:する)?|更新して(?:再起動|シャットダウン)|(?:この )?pc ?を(?:リセット|再起動)(?:する)?|"
+    "タスクの終了|タスクを終了する|"  # ja
+    "시스템 종료|지금 다시 시작|업데이트 및 (?:다시 시작|종료)|(?:이 )?pc (?:초기화|다시 시작)|작업 끝내기)"  # ko
+    r"(?: ?[(（][a-z][)）])?"
+)
+# A dialog about restarting the PC: there Restart alone does it, and so does
+# Yes under a question ("Restart now?"). A text that only mentions a restart
+# ("The changes apply after you restart your PC") does not make its OK ask.
+_ABOUT_PC = re.compile(rf"\b(?:restart|reboot|reset|shut(?:ting)? ?down)(?:ing)? {_PC}\b")
+_ASKS_RESTART = re.compile(
+    rf"\b(?:restart|reboot|shut ?down)(?: {_PC}(?: now)?| now)\?|\byes to (?:restart|reboot|shut ?down)\b"
+)
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
@@ -307,6 +346,18 @@ def loses_work(name: str, dialog: str) -> bool:
     if offers:
         return bool(_NO.fullmatch(n))
     return loses and bool(_GOES_ON.fullmatch(n))
+
+
+def closes_apps(name: str, dialog: str) -> bool:
+    """A button that restarts, shuts down or resets the PC or ends an app, so
+    what is open closes: by its own name, or Restart, Yes or OK where the
+    dialog is about that."""
+    n, d = normalize(name).strip(" .…"), normalize(dialog)
+    if _CLOSES_ALL.fullmatch(n):
+        return True
+    if n in ("restart", "reboot", "reset"):
+        return bool(_ABOUT_PC.search(d))
+    return n in ("yes", "ok", "okay", "continue") and bool(_ASKS_RESTART.search(d))
 
 
 def replaces_file(name: str, dialog: str) -> bool:

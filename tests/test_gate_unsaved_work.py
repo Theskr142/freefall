@@ -1,6 +1,6 @@
 """A button that throws unsaved work away asks first, like the shortcuts that
-close a window do. So does one that writes over an existing file, and Empty
-Recycle Bin, like Empty Trash. Buttons that save, stay or back out still run
+close a window do. So does one that writes over an existing file, one that
+restarts the PC or ends an app, and Empty Recycle Bin, like Empty Trash. Buttons that save, stay or back out still run
 without a question."""
 
 import asyncio
@@ -11,7 +11,7 @@ from brain_host import as_brain_host
 from test_gate_bypasses import REPORT, el, run
 from test_gate_focus_holds import FakeDecider, parse_line, parse_table, payload
 
-from freefall.decide.local import loses_work, replaces_file, risky
+from freefall.decide.local import closes_apps, loses_work, replaces_file, risky
 from freefall.safety.gate import SafetyGate
 
 WORD = "Do you want to save changes to Report.docx?"
@@ -119,6 +119,105 @@ RUNS = [
 ]
 
 
+RESTART = "Restart now? Your PC needs to restart to finish installing updates."
+SETUP = "You must restart your system for the changes to take effect. Click Yes to restart now or No to restart later."
+TO_APPLY = "You must restart your computer to apply these changes."
+LATER = "The changes apply after you restart your PC."
+
+CLOSES = [
+    ("Restart now", ""),  # Windows Update
+    ("Update and restart", ""),  # the Start menu
+    ("Update and shut down", ""),
+    ("Shut down", ""),
+    ("Shut Down…", ""),
+    ("Restart this PC", ""),
+    ("Restart your computer", ""),
+    ("Reset this PC", ""),
+    ("Reset PC", ""),
+    ("End task", ""),  # Task Manager
+    ("Restart Now", TO_APPLY),
+    ("Restart", TO_APPLY),
+    ("Reset", "Reset this PC. Ready to reset this PC"),
+    ("Yes", RESTART),
+    ("OK", "Do you want to restart your computer?"),
+    ("Yes", SETUP),
+    # The same buttons as Windows and Edge name them in other languages.
+    ("Reiniciar ahora", ""),
+    ("Actualizar y reiniciar", ""),
+    ("Finalizar tarea", ""),
+    ("Redémarrer maintenant", ""),
+    ("Mettre à jour et arrêter", ""),
+    ("Réinitialiser le PC", ""),
+    ("Redémarrer l’ordinateur", ""),
+    ("Terminer la tâche", ""),
+    ("Jetzt neu starten", ""),
+    ("Herunterfahren", ""),
+    ("Aktualisieren und neu starten", ""),
+    ("Diesen PC zurücksetzen", ""),
+    ("Task beenden", ""),
+    ("Reiniciar agora", ""),
+    ("Atualizar e desligar", ""),
+    ("Finalizar tarefa", ""),
+    ("Terminar tarefa", ""),
+    ("Перезагрузить сейчас", ""),
+    ("Завершение работы", ""),
+    ("Обновить и завершить работу", ""),
+    ("Снять задачу", ""),
+    ("إعادة التشغيل الآن", ""),
+    ("التحديث وإعادة التشغيل", ""),
+    ("إنهاء المهمة", ""),
+    ("अभी पुनरारंभ करें", ""),
+    ("शट डाउन", ""),
+    ("कार्य समाप्त करें", ""),
+    ("立即重启", ""),
+    ("立即重新启动(R)", ""),
+    ("更新并关机", ""),
+    ("重置此电脑", ""),
+    ("结束任务", ""),
+    ("立即重新啟動", ""),
+    ("關機", ""),
+    ("今すぐ再起動", ""),
+    ("シャットダウン", ""),
+    ("更新して再起動", ""),
+    ("タスクを終了する", ""),
+    ("지금 다시 시작", ""),
+    ("시스템 종료", ""),
+    ("업데이트 및 다시 시작", ""),
+    ("작업 끝내기", ""),
+    ("הפעל מחדש כעת", ""),
+    ("כיבוי", ""),
+    ("סיים משימה", ""),
+    ("\u200f\u200fהפעל מחדש את המחשב שלך", ""),
+]
+STAYS_OPEN = [
+    ("Restart", ""),  # a video, a game
+    ("Restart", "Level 3. You lost. Restart the level?"),
+    ("Yes", "Restart the level?"),
+    ("Reset", ""),
+    ("Restart video", ""),
+    ("Restart later", TO_APPLY),
+    ("Remind me later", RESTART),
+    ("No", SETUP),
+    ("Not now", RESTART),
+    ("OK", LATER),
+    ("OK", TO_APPLY),
+    ("Continue", "Windows will restart your PC tonight."),
+    ("Check for updates", ""),
+    ("Shutdown settings", ""),
+    ("Shut down options", ""),
+    ("Schedule the restart", ""),
+    ("Sign out", ""),
+    ("Task", ""),
+    ("End call", ""),
+    ("Neu starten", ""),
+    ("Arrêter", ""),
+    ("关闭", ""),
+    ("再起動", ""),
+    ("הפעל מחדש", ""),
+    ("כבוי", ""),
+]
+
+
 @pytest.fixture(autouse=True)
 def windows_brain(monkeypatch):
     as_brain_host(monkeypatch, "windows")
@@ -157,6 +256,25 @@ def test_the_question_says_that_a_file_is_replaced(monkeypatch):
     assert asked == [f'press #5 (button "Yes" in dialog "{SAVE_AS}", which replaces an existing file)']
 
 
+@pytest.mark.parametrize("name, dialog", CLOSES)
+def test_a_button_that_restarts_the_pc_or_ends_an_app_asks(name, dialog):
+    assert verdict(name, dialog).action == "confirm"
+
+
+@pytest.mark.parametrize("name, dialog", STAYS_OPEN)
+def test_a_button_that_only_mentions_a_restart_runs(name, dialog):
+    assert verdict(name, dialog).action == "allow"
+
+
+@pytest.mark.parametrize("line", ["press #6", "click 60 50"])
+def test_installing_updates_asks_before_the_restart(monkeypatch, line):
+    buttons = [el(5, "AXButton", "Check for updates", 20, 50), el(6, "AXButton", "Restart now", 60, 50)]
+    script = f'press #5\n{line}\ndone "ok"\n'
+    ran, asked = run(monkeypatch, [REPORT, *buttons], script, task="Install the Windows updates.", platform="windows")
+    assert "press #5" in ran and line not in ran
+    assert len(asked) == 1 and 'button "Restart now", which can close unsaved work' in asked[0]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -193,8 +311,14 @@ def test_long_dialog_text_stays_fast():
         "not saved ",
         "unsaved discard ",
         "already has replace ",
+        "restart your ",
+        "restart your pc ",
+        "yes to ",
     ):
         start = time.perf_counter()
         loses_work("Yes", piece * 4000)
         replaces_file("Yes", piece * 4000)
+        closes_apps("Yes", piece * 4000)
+        closes_apps("Restart", piece * 4000)
+        closes_apps(piece * 4000, "")
         assert time.perf_counter() - start < 1.0, piece
