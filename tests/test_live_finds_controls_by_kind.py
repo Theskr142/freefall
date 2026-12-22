@@ -275,6 +275,23 @@ def picked(said, *names, role="AXButton"):
         ("Save", ["Don't Save", "Cancel", "Save"], "Save"),
         ("Save", ["Save All", "Cancel"], "Save All"),
         ("invoice", ["Invoice No. 5"], "Invoice No. 5"),
+        # "No," in front answers a question, and the rest says what it does.
+        ("keep it", ["Yes, delete it", "No, keep it"], "No, keep it"),
+        ("keep subscription", ["Yes, cancel subscription", "No, keep subscription"], "No, keep subscription"),
+        ("no thanks", ["Yes please", "No, thanks"], "No, thanks"),
+        ("delete", ["No, don't delete", "Cancel"], None),
+        # The closest name says the opposite: then no half match either.
+        ("keep subscription", ["Cancel subscription", "Don't cancel, keep subscription"], None),
+        ("delete the photo", ["Delete", "Don't delete the photo"], None),
+        ("discard changes", ["Save changes", "Don't save changes"], None),
+        ("Francisco", ["San Diego", "San Francisco"], "San Francisco"),
+        ("Enregistrer", ["Fermer sans enregistrer", "Annuler"], None),
+        ("저장", ["저장하지 않음", "취소"], None),
+        # A filler word can be the whole name.
+        ("Open", ["Cancel", "Open"], "Open"),
+        ("the Open button", ["Cancel", "Open"], "Open"),
+        ("Open", ["Open", "Open"], None),
+        ("Open", ["Open recent", "Cancel"], None),
     ],
 )
 def test_a_button_that_says_the_opposite_is_no_match(role, said, shown, want):
