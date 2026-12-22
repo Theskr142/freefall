@@ -28,7 +28,13 @@ from freefall.brain.prompt import (
 )
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from freefall.server.dispatch import (
+    CLIPBOARD_NOTICE,
+    MAX_RECOVERIES,
+    NO_REPLACE_RECOVERY_HINTS,
+    RECOVERY_HINTS,
+    recoverable,
+)
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -118,7 +124,7 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     asyncio.run(run())
     feedback = seen[1][1]
     assert "click 10 10 did not run (background_focus)" in feedback
-    assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
+    assert RECOVERY_HINTS["background_focus"] in feedback
 
 
 def test_linux_background_is_told_it_is_element_only_and_a_refused_click_is_feedback(monkeypatch):
@@ -593,6 +599,12 @@ RELEASED_REFUSALS = [
 ]
 
 
+def test_no_advice_names_drive_which_this_build_refuses():
+    advice = [*RECOVERY_HINTS.values(), *NO_REPLACE_RECOVERY_HINTS.values()]
+    advice += [LINUX_BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT, NO_REPLACE_HINT]
+    assert not [text for text in advice if "Drive" in text]
+
+
 @pytest.mark.parametrize(("platform", "line", "released", "code"), RELEASED_REFUSALS)
 def test_a_released_clients_bad_command_refusal_is_feedback_too(monkeypatch, platform, line, released, code):
     as_brain_host(monkeypatch, platform)
@@ -736,7 +748,7 @@ def test_after_a_refused_select_all_the_planner_is_not_told_the_replace_recipe(m
         for recipe in ("press ctrl+a, then type #N", "press ctrl+a then type #N", "except press ctrl+a"):
             assert recipe not in context, context
         assert NO_REPLACE_HINT in context
-    assert "did not run" in seen[1][1] and "Drive mode" in seen[1][1]
+    assert "did not run" in seen[1][1]
 
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])

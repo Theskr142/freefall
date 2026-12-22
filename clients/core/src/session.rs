@@ -767,6 +767,14 @@ impl<T: Transport> Client<T> {
         if line.is_element() {
             return self.run_element(c, &line, select_all);
         }
+        // Nothing is selected in the app: `press delete` would remove one
+        // character and `type "..."` would add to the text.
+        if select_all
+            && self.cfg.platform.as_deref() == Some("windows")
+            && matches!(&line, Line::Press { .. } | Line::Type { .. })
+        {
+            return Err("background_modifiers: after press ctrl+a only type #N replaces a field's text".into());
+        }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
@@ -824,8 +832,10 @@ impl<T: Transport> Client<T> {
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
     /// does: a held mouse button goes back to where it went down first.
-    /// Returns the names released; a failure is logged, never fatal.
+    /// Returns the names released; a failure is logged, never fatal. A held
+    /// select-all goes too: it never reaches the next request.
     pub fn release_input(&mut self) -> Vec<String> {
+        self.select_all = false;
         self.release(true)
     }
 

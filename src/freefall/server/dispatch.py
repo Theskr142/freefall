@@ -372,6 +372,7 @@ class WireSink(Executor):
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
+# None of these names Drive: the community Windows build refuses it.
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
@@ -382,20 +383,19 @@ RECOVERY_HINTS = {
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
-    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
-    "and ask the user to switch to Drive mode.",
+    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say.",
     # Linux Background mode acts through accessibility only (no pointer, no keys).
     "elements_only": "on this computer Background mode acts only on the listed elements: use press #N to press, "
     'type #N "text" to type into a field, press ctrl+a then type #N "the whole new text" to replace its text. '
     "Clicks, scrolls, other key presses and type without #N are refused. If no "
-    "listed element does what you need, say so with say and ask the user to switch to Drive mode.",
+    "listed element does what you need, say so with say.",
     "element_no_action": "that element cannot be pressed from Background mode (it offers no press action). Use "
-    "another listed element that leads to the same place, or say so with say and ask the user for Drive mode.",
+    "another listed element that leads to the same place, or say so with say.",
     # Windows Background mode posts messages, which carry no modifier state.
     "background_modifiers": "shortcuts with ctrl, alt, shift or win cannot be sent in Background mode on "
     'Windows. To replace a field\'s text, press ctrl+a then type #N "the whole new text". Otherwise use single '
     "keys (arrows to move, backspace or delete to remove, then type) or the listed elements; if only a shortcut "
-    "will do, say so with say and ask the user to switch to Drive mode.",
+    "will do, say so with say.",
 }
 # The same hints for a client that refused press ctrl+a: it cannot replace a
 # field's text, so the replace recipe is never offered to it again.
@@ -403,11 +403,10 @@ NO_REPLACE_RECOVERY_HINTS = {
     "elements_only": "on this computer Background mode acts only on the listed elements: use press #N to press, "
     'type #N "text" to type into a field (it adds to the text there; this client cannot replace it). Clicks, '
     "scrolls, key presses and type without #N are refused. If no listed element does what you need, say so "
-    "with say and ask the user to switch to Drive mode.",
+    "with say.",
     "background_modifiers": "shortcuts with ctrl, alt, shift or win cannot be sent in Background mode on "
     "Windows, and this client cannot replace a field's text there. Use single keys (arrows to move, backspace "
-    "or delete to remove, then type) or the listed elements; if only a shortcut will do, say so with say and "
-    "ask the user to switch to Drive mode.",
+    "or delete to remove, then type) or the listed elements; if only a shortcut will do, say so with say.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it

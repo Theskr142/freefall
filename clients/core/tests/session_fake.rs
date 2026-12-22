@@ -1388,3 +1388,63 @@ fn background_select_all_then_type_replaces_the_field_text() {
         );
     }
 }
+
+#[test]
+fn a_held_select_all_ends_with_the_task_and_serves_only_type_by_element() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Background;
+    cfg.platform = Some("windows".into());
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        title: Some("Doc".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [300, 400, 200, 30],
+        ..Default::default()
+    });
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let line = |line: &str| json!({"cmd_id": "c", "line": line, "frame_seq": 1, "mode": "background", "element": {"table": "t1", "n": 1}});
+    let acted = || h.acted.borrow_mut().pop().map(|(_, action)| action);
+    let add = || Some(AxAction::Insert("new".into()));
+
+    // The replacing line never came: the next request adds to the field.
+    for label in ["Paused", "Listening"] {
+        let r = command(&mut brain, &mut c, json!([line("press ctrl+a")]));
+        assert_eq!(r[0]["observed"]["via"], "ax-select-all", "{}", r[0]);
+        brain.say(ev::LABEL_UPDATED, json!({ "label": label }));
+        c.pump(T).unwrap();
+        let r = command(&mut brain, &mut c, json!([line("type #1 \"new\"")]));
+        assert_eq!(r[0]["observed"]["via"], "ax-insert", "{label}: {}", r[0]);
+        assert_eq!(acted(), add(), "{label}");
+    }
+
+    // Lines that cannot use it are refused, post nothing and end it.
+    for next in ["press delete", "press backspace", "type \"new\""] {
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([line("press ctrl+a"), line(next), line("type #1 \"new\"")]),
+        );
+        let error = r[1]["error"].as_str().unwrap();
+        assert!(error.starts_with("background_modifiers:"), "{next}: {error}");
+        assert_eq!(acted(), add(), "{next}");
+    }
+    assert!(h.posted.borrow().is_empty(), "{:?}", h.posted.borrow());
+    // Control: the same key alone is posted.
+    let r = command(&mut brain, &mut c, json!([line("press delete")]));
+    assert_eq!(r[0]["ok"], true, "{}", r[0]);
+    assert!(!h.posted.borrow().is_empty());
+}

@@ -160,7 +160,7 @@ EDIT_TEXT_HINT = (
 NO_REPLACE_HINT = (
     'type #N "text" types into a field and adds to what is there. This Freefall client cannot replace a '
     "field's text in Background mode (that needs an updated client), so never write press ctrl+a here: to "
-    "change text already in a field, say so with say and ask the user to switch to Drive mode."
+    "change text already in a field, say so with say."
 )
 
 # Linux Background mode has no pointer and no keys at all: the client acts
