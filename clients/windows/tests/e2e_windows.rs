@@ -652,6 +652,17 @@ fn kept_on() -> u32 {
     state & 3
 }
 
+/// The same once Windows has added up a new request, which can take a moment.
+fn kept_on_soon(want: u32) -> u32 {
+    for _ in 0..100 {
+        if kept_on() == want {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kept_on()
+}
+
 #[test]
 fn the_pc_stays_awake_from_the_first_picture_to_the_end() {
     if !enabled() {
@@ -668,12 +679,12 @@ fn the_pc_stays_awake_from_the_first_picture_to_the_end() {
     let bounds = b.capture.display_bounds(1).unwrap();
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
     b.capture.grab(1, &plan).unwrap();
-    assert_eq!(kept_on(), 1);
+    assert_eq!(kept_on_soon(1), 1);
     let screen = win::awake::Awake::screen();
-    assert_eq!(kept_on(), 3);
+    assert_eq!(kept_on_soon(3), 3);
     drop(screen);
     drop(b);
-    assert_eq!(kept_on(), 0);
+    assert_eq!(kept_on_soon(0), 0);
     eprintln!("awake e2e: held and given back");
 }
 
