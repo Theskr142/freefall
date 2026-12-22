@@ -40,6 +40,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, IInspectable, Interface, Ref};
 
+use super::awake::Awake;
 use super::jpeg::Jpeg;
 use super::paint;
 use super::probe;
@@ -375,6 +376,8 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// From the first picture on, which comes after the consent.
+    awake: Option<Awake>,
 }
 
 impl WinCapture {
@@ -399,6 +402,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            awake: None,
         })
     }
 
@@ -510,6 +514,7 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.awake = self.awake.take().or_else(Awake::pc);
         // A locked PC still gives pictures (seen on builds 20348 and 26100).
         // When one fails there, the lock is the first thing to tell.
         let frame = self.grab_planned(display, plan).map_err(|e| match probe::locked() {

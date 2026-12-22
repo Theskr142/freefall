@@ -28,6 +28,7 @@ use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
 use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
 const SECRET: &str = "fixture-secret-7f3a";
@@ -559,6 +560,48 @@ fn an_open_popup_menu_is_listed_first_and_marked() {
         behind.contains(&("menuitem", Some("Edit"), None)),
         "the menu bar is not an open menu: {rows:?}"
     );
+}
+
+/// What Windows is asked to keep on, over all programs: 1 the PC, 2 the screen.
+fn kept_on() -> u32 {
+    let mut state = 0u32;
+    // SAFETY: the out parameter is one u32, as this level gives.
+    let answer = unsafe {
+        CallNtPowerInformation(
+            SystemExecutionState,
+            None,
+            0,
+            Some((&raw mut state).cast()),
+            size_of::<u32>() as u32,
+        )
+    };
+    answer.ok().unwrap();
+    state & 3
+}
+
+#[test]
+fn the_pc_stays_awake_from_the_first_picture_to_the_end() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let before = kept_on();
+    if before != 0 {
+        eprintln!("skipped: another program keeps this PC awake ({before})");
+        return;
+    }
+    let mut b = win::backends(None, false).unwrap();
+    assert_eq!(kept_on(), 0, "nothing yet: the consent comes first");
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    b.capture.grab(1, &plan).unwrap();
+    assert_eq!(kept_on(), 1);
+    let screen = win::awake::Awake::screen();
+    assert_eq!(kept_on(), 3);
+    drop(screen);
+    drop(b);
+    assert_eq!(kept_on(), 0);
+    eprintln!("awake e2e: held and given back");
 }
 
 #[test]

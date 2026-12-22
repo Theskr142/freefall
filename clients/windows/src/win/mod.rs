@@ -3,6 +3,7 @@
 
 pub mod apps;
 pub mod audio;
+pub mod awake;
 pub mod ax;
 pub mod capture;
 pub mod input;
