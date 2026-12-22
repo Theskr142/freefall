@@ -5,6 +5,7 @@ from contextlib import closing
 import pytest
 
 from freefall import cli
+from freefall.audio import write_wav
 from freefall.providers.fake import FakeProvider
 from freefall.tasks import TaskStore
 from test_voice_local import _fake_capture
@@ -29,7 +30,9 @@ def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3, continuous
             return 0 if await run(title) else 1
 
         monkeypatch.setattr("freefall.audio.session.run_continuous", recognized)
-        source = ["--continuous", "--voice-file", "synthetic.wav"]
+        recording = tmp_path / "synthetic.wav"
+        write_wav(recording, bytes(320), 16000)
+        source = ["--continuous", "--voice-file", str(recording)]
     assert cli.main(["run", *source, "--no-tap"]) == 0
     return [call["messages"][-1].content for call in planner.calls]
 

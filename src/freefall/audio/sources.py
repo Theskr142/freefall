@@ -83,18 +83,34 @@ def resample(pcm: bytes, src: int, dst: int) -> bytes:
     return out.tobytes()
 
 
-async def wav_chunks(
-    path: str | Path, realtime: bool = True, chunk_ms: int = CHUNK_MS
-) -> AsyncGenerator[tuple[bytes, int], None]:
+def _voice_file(path: str | Path) -> str | Path:
     # PowerShell can pass ~ through to --voice-file. Keep explicit ./~/ paths literal.
-    source = Path(path).expanduser() if str(path).startswith(("~/", "~" + os.sep)) else path
+    return Path(path).expanduser() if str(path).startswith(("~/", "~" + os.sep)) else path
+
+
+def _read_voice_file(path: str | Path) -> tuple[bytes, int]:
+    source = _voice_file(path)
     try:
-        pcm, rate = read_wav(source)
+        return read_wav(source)
     except OSError as exc:
         # Keep the user's spelling in errors so a profile name cannot break redirected output.
         if exc.filename == str(source):
             exc.filename = str(path)
         raise
+
+
+def check_voice_file(path: str | Path) -> None:
+    """Raise what `wav_chunks` would for a file that is missing or no WAV it
+    can play. A pipe can be read only once, so it is left for `wav_chunks`."""
+    source = Path(_voice_file(path))
+    if not (source.is_fifo() or source.is_char_device()):
+        _read_voice_file(path)
+
+
+async def wav_chunks(
+    path: str | Path, realtime: bool = True, chunk_ms: int = CHUNK_MS
+) -> AsyncGenerator[tuple[bytes, int], None]:
+    pcm, rate = _read_voice_file(path)
     step = rate * chunk_ms // 1000 * 2
     for i in range(0, len(pcm), step):
         if realtime:
