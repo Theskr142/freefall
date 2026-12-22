@@ -14,7 +14,17 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, select_all
 from ..brain.prompt import NO_REPLACE_HINTS
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    element_text,
+    parse_line,
+    quote,
+)
 from ..elements import _clean_text
 from ..config import from_tray
 from ..platforms import resolve_platform
@@ -121,6 +131,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    replacing = False  # this `type #N` follows a select-all: the field's old text goes
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -180,6 +192,8 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if self.replacing:
+            what = f"replace the text in {target or element_text(cmd)} with {quote(cmd.args['text'])}"
         approved = await s.request(
             key,
             "confirm.request",
@@ -570,7 +584,7 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
-        replacing = self._selected_all and cmd.verb == "el_type"
+        replacing = self.gate.replacing = self._selected_all and cmd.verb == "el_type"
         self._selected_all = False
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)

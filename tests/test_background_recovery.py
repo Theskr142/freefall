@@ -843,6 +843,39 @@ def test_direct_commands_replace_only_with_both_lines_in_one_call(monkeypatch, p
     assert len(replaced) == 2 and all(line.endswith("(ok)") for line in replaced), replaced
 
 
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_the_question_says_when_a_yes_replaces_the_fields_text(monkeypatch, platform):
+    as_brain_host(monkeypatch, platform)
+    planner(monkeypatch, [['done "x"']], [])
+    field = {**NAME_FIELD, "title": "Delete reason", "id": "reason"}
+    line = 'type #5 "say \\"new\\""'
+
+    async def run():
+        async with client("background", platform=platform, target_app="FixtureApp", capabilities=["ax.elements"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[field])
+            questions = []
+            for lines in (["press ctrl+a", line], [line]):
+                work = asyncio.create_task(s.call("act", lines=lines))
+                if len(lines) == 2:
+                    await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                q = await until(ws, "confirm.request")
+                questions.append(q["summary"])
+                await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+                assert (await work)[-1].endswith("(ok)")
+            return questions
+
+    replaced, added = asyncio.run(run())
+    assert replaced == 'replace the text in edit "Delete reason" with "say \\"new\\""'
+    assert added == line + ' (edit "Delete reason")'
+
+
 def test_a_text_too_long_to_replace_is_advice_and_the_task_goes_on(monkeypatch):
     as_brain_host(monkeypatch, "windows")
     seen = []
