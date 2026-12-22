@@ -17,7 +17,7 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -479,9 +479,13 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
-        let display = self.cfg.scope.display();
-        let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
+        let Some(bounds) = self.shown_on(&windows) else {
+            self.log.push("no frame: the shared screen is not connected".into());
+            self.hold_frames(Some(privacy::SCREEN_GONE))?;
+            return Ok(false);
+        };
+        let display = self.cfg.scope.display();
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -567,18 +571,48 @@ impl<T: Transport> Client<T> {
         self.send_state(Vec::new(), Point { x: 0.0, y: 0.0 }, None)
     }
 
+    /// The bounds of the display the frames are of. None: a shared screen that
+    /// is not connected (unplugged, or the laptop's lid is closed).
+    ///
+    /// Private mode shares an app, not a screen: on Windows the picture follows
+    /// the app when the person moves it to another screen, or Windows does
+    /// because its screen is gone.
+    fn shown_on(&mut self, windows: &[WindowInfo]) -> Option<[f64; 4]> {
+        let bounds = self.b.capture.display_bounds(self.cfg.scope.display());
+        let CaptureScope::Private { display, binding, .. } = &mut self.cfg.scope else {
+            return bounds;
+        };
+        // No display: no window is on it, which is how a closed app reads too.
+        let bounds = bounds.unwrap_or_default();
+        if self.cfg.platform.as_deref() != Some("windows") || privacy::on_display(*binding, bounds, windows) {
+            return Some(bounds);
+        }
+        let Some(other) = privacy::private_display(*binding, &self.b.capture.displays(), windows) else {
+            return Some(bounds);
+        };
+        *display = other;
+        self.b.capture.display_bounds(other)
+    }
+
     /// Background: the user may put the target's window away while a task
     /// runs. Then nothing is posted, and the brain hears why first: it waits
     /// for the window instead of ending the task. Asked only before input, so
     /// a task that minimizes or closes the window itself still ends as done.
+    /// In every mode that posts: nothing goes out while the shared screen is
+    /// unplugged, since nobody can see where it lands.
     fn in_sight(&mut self) -> Result<(), String> {
+        if self.cfg.mode.posts_nothing() {
+            return Ok(());
+        }
+        self.b.capture.refresh();
+        let windows = self.b.capture.windows();
+        let Some(bounds) = self.shown_on(&windows) else {
+            self.hold_frames(Some(privacy::SCREEN_GONE))?;
+            return Err("off_target_window".into());
+        };
         if self.cfg.mode != Mode::Background {
             return Ok(());
         }
-        let Some(bounds) = self.b.capture.display_bounds(self.cfg.scope.display()) else {
-            return Ok(());
-        };
-        let windows = self.b.capture.windows();
         match privacy::out_of_sight(&self.cfg.scope, bounds, &windows) {
             None => Ok(()),
             why => {
@@ -959,7 +993,7 @@ impl<T: Transport> Client<T> {
     /// posted: `stale_target`, the screen changed, and the brain plans again
     /// on a newer frame. The layout is read live, as each capture cycle
     /// reads it (#748). Only lines with a frame point come here: keys, holds
-    /// and releases carry none and never read the display.
+    /// and releases carry none.
     ///
     /// A Private frame is cut to the target's windows, so it looks the same
     /// after its window moved and the brain cannot tell. There the target's

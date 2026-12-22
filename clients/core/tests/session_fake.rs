@@ -1373,11 +1373,10 @@ mod moved_display {
     }
 
     #[test]
-    fn keys_go_on_after_the_display_moved_and_never_read_the_layout() {
+    fn keys_go_on_after_the_display_moved() {
         let mut s = session(Mode::Drive, false);
         let seq = s.frame();
         s.os.set(AFTER);
-        let reads = s.reads.get();
         let lines = [
             "press enter",
             "type \"hi\"",
@@ -1400,7 +1399,6 @@ mod moved_display {
                 "mouse_up left"
             ]
         );
-        assert_eq!(s.reads.get(), reads);
     }
 
     #[test]
@@ -2767,4 +2765,157 @@ fn a_line_refused_while_the_window_is_away_ends_the_select_all() {
     assert_eq!(r[0]["ok"], true, "{}", r[0]);
     let acted: Vec<AxAction> = h.acted.borrow().iter().map(|(_, a)| a.clone()).collect();
     assert_eq!(acted, [AxAction::Insert("y".into())]);
+}
+
+/// A PC with two screens, which the test can unplug.
+struct TwoScreens {
+    inner: Box<dyn Capture>,
+    displays: Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: Windows,
+}
+
+impl Capture for TwoScreens {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.borrow().clone()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        let all = self.displays.borrow();
+        let d = all.iter().find(|d| d.id == display)?;
+        Some([d.origin[0], d.origin[1], d.width_pt, d.height_pt])
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        self.windows.borrow().clone()
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.inner.grab(display, plan)
+    }
+}
+
+/// Screen 2 is to the right of screen 1, where the app's window is.
+fn two_screens(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles, Screens) {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(private.then_some(APP));
+    let first = backends.capture.displays().remove(0);
+    let second = DisplayInfo {
+        id: 2,
+        origin: [first.width_pt, 0.0],
+        ..first.clone()
+    };
+    let screens = Screens {
+        displays: Rc::new(RefCell::new(vec![first, second])),
+        windows: Rc::new(RefCell::new(backends.capture.windows())),
+    };
+    backends.capture = Box::new(TwoScreens {
+        inner: backends.capture,
+        displays: screens.displays.clone(),
+        windows: screens.windows.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    cfg.platform = Some("windows".into());
+    cfg.drive_consent = mode == Mode::Drive;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    h.tree.borrow_mut().push(button("Save", [10, 10, 80, 20], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, h, screens)
+}
+
+struct Screens {
+    displays: Rc<RefCell<Vec<DisplayInfo>>>,
+    windows: Windows,
+}
+
+#[test]
+fn an_unplugged_screen_is_waited_for_and_no_other_screen_is_shared() {
+    let (mut c, mut brain, h, screens) = two_screens(Mode::Drive, false);
+    // Unplugged: the other screen is the main one now, at the same place.
+    let mut gone = screens.displays.borrow_mut().remove(0);
+    let place = screens.displays.borrow()[0].origin;
+    screens.displays.borrow_mut()[0].origin = [0.0, 0.0];
+    let grabs = *h.grabs.borrow();
+    for _ in 0..40 {
+        assert!(
+            !c.capture_once().unwrap(),
+            "no picture of the other screen, and the run goes on"
+        );
+    }
+    assert_eq!(*h.grabs.borrow(), grabs);
+    let why = "the shared screen is not connected";
+    assert_eq!(brain.expect("client.state")["frames_held"], why);
+    assert!(brain.idle(), "the reason goes out once");
+    assert_eq!(c.frames_held(), Some(why));
+
+    // The rest of the turn goes nowhere: keys too, which have no place.
+    let line = |line: &str| json!({"cmd_id": "c", "line": line, "frame_seq": 1, "mode": "drive"});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([line("press enter"), line("type \"hi\""), line("click 20 20")]),
+    );
+    for one in &r {
+        assert_eq!(one["error"], "off_target_window", "{r:?}");
+    }
+    assert!(h.posted.borrow().is_empty());
+
+    // Plugged in again, beside the other one as before.
+    gone.origin = [0.0, 0.0];
+    screens.displays.borrow_mut()[0].origin = place;
+    screens.displays.borrow_mut().insert(0, gone);
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("frames_held").is_none());
+    assert_eq!(brain.expect("media")["seq"], 2);
+    assert_eq!(brain.expect(ev::FRAME_META)["display"], 1);
+    let r = command(&mut brain, &mut c, json!([line("press enter")]));
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+}
+
+#[test]
+fn the_shared_app_is_followed_to_the_screen_that_is_left() {
+    for unplugged in [true, false] {
+        let (mut c, mut brain, h, screens) = two_screens(Mode::Background, true);
+        // Windows moves its window to the other screen, or the person does.
+        for w in screens.windows.borrow_mut().iter_mut() {
+            w.rect[0] += screens.displays.borrow()[1].origin[0];
+        }
+        if unplugged {
+            screens.displays.borrow_mut().remove(0);
+        }
+        // A point of the old picture means nothing any more.
+        let click = json!({"cmd_id": "c2", "line": "click 20 20", "frame_seq": 1, "mode": "background"});
+        let r = command(&mut brain, &mut c, json!([click]));
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+        assert!(h.posted.borrow().is_empty());
+
+        assert!(c.capture_once().unwrap());
+        assert_eq!(c.frames_held(), None);
+        assert_eq!(brain.expect("media")["seq"], 2);
+        assert_eq!(brain.expect(ev::FRAME_META)["display"], 2);
+        let mut press = serde_json::from_str::<Value>(PRESS).unwrap();
+        press["frame_seq"] = json!(2);
+        press["element"]["table"] = brain.expect(ev::AX_ELEMENTS)["table"].take();
+        let r = command(&mut brain, &mut c, json!([press]));
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        assert_eq!(h.acted.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn an_app_that_closed_with_its_screen_is_not_waited_for() {
+    let (mut c, mut brain, _h, screens) = two_screens(Mode::Background, true);
+    screens.windows.borrow_mut().clear();
+    screens.displays.borrow_mut().remove(0);
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.idle());
+    assert_eq!(c.frames_held(), None);
 }

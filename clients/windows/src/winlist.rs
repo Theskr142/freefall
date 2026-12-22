@@ -8,20 +8,45 @@
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
+/// A display's number, handle and rect, as plain values.
+pub type DisplayAt = (u32, isize, [i32; 4]);
+
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
-/// a stream (keyed by -(display index + 1)) survives only when its monitor
-/// still exists at the same index with the same handle and rect. Handles
-/// and rects arrive as plain values so this runs on any OS; the Windows
-/// backend maps its HMONITOR/RECT pairs in and drops the returned keys.
-pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) -> Vec<isize> {
-    let mut stale = Vec::new();
-    for (i, (handle, rect)) in old.iter().enumerate() {
-        let survives = new.get(i).is_some_and(|(h, r)| h == handle && r == rect);
-        if !survives {
-            stale.push(-((i as isize) + 1));
-        }
+/// a stream (keyed by -(display number)) survives only when its display is
+/// still there with the same handle and rect. Plain values, so this runs on
+/// any OS; the Windows backend maps its HMONITOR/RECT pairs in and drops the
+/// returned keys.
+pub fn stale_monitor_keys(old: &[DisplayAt], new: &[DisplayAt]) -> Vec<isize> {
+    old.iter()
+        .filter(|d| !new.contains(d))
+        .map(|(id, ..)| -(*id as isize))
+        .collect()
+}
+
+/// The numbers of the displays that are there now. A display keeps its number
+/// while Freefall runs, also when it is unplugged and comes back. Counting
+/// them anew would give the number of the shared screen to another one.
+///
+/// `known`: every display seen so far, number 1 first; new ones are added.
+/// Each is the names of its monitors: several when they show the same picture,
+/// and one of them that is still there keeps the display.
+pub fn display_ids(known: &mut Vec<Vec<String>>, now: &[Vec<String>]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for names in now {
+        let seen = known
+            .iter()
+            .enumerate()
+            .find(|(i, k)| !ids.contains(&(*i as u32 + 1)) && k.iter().any(|name| names.contains(name)));
+        let i = match seen {
+            Some((i, _)) => i,
+            None => {
+                known.push(names.clone());
+                known.len() - 1
+            }
+        };
+        ids.push(i as u32 + 1);
     }
-    stale
+    ids
 }
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
@@ -1231,32 +1256,61 @@ mod shell_tests {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::stale_monitor_keys;
+    use super::{DisplayAt, display_ids, stale_monitor_keys};
 
-    fn m(handle: isize, rect: [i32; 4]) -> (isize, [i32; 4]) {
-        (handle, rect)
+    fn m(id: u32, handle: isize, rect: [i32; 4]) -> DisplayAt {
+        (id, handle, rect)
     }
 
     #[test]
     fn unchanged_layout_keeps_every_stream() {
-        let a = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
+        let a = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 100, 100])];
         assert!(stale_monitor_keys(&a, &a).is_empty());
     }
 
     #[test]
     fn moved_monitor_drops_only_its_stream() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 156, 200, 200])];
-        let new = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 200, 200])];
+        let old = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 156, 200, 200])];
+        let new = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 200, 200])];
         assert_eq!(stale_monitor_keys(&old, &new), vec![-2]);
     }
 
     #[test]
     fn replugged_or_reordered_monitors_drop_their_streams() {
-        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
-        let new = vec![m(7, [0, 0, 100, 100]), m(8, [100, 0, 100, 100])];
+        let old = vec![m(1, 1, [0, 0, 100, 100]), m(2, 2, [100, 0, 100, 100])];
+        let new = vec![m(1, 7, [0, 0, 100, 100]), m(2, 8, [100, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
-        let shorter = vec![m(1, [0, 0, 100, 100])];
+        let shorter = vec![m(1, 1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+        // The first one is gone and the second is the main screen now.
+        let left = vec![m(2, 2, [100, 0, 100, 100])];
+        assert_eq!(stale_monitor_keys(&old, &left), vec![-1]);
+    }
+
+    #[test]
+    fn a_display_keeps_its_number() {
+        let d = |names: &str| names.split('+').map(str::to_string).collect::<Vec<_>>();
+        let mut known = Vec::new();
+        let mut ids = |now: &[&str]| display_ids(&mut known, &now.iter().map(|n| d(n)).collect::<Vec<_>>());
+        assert_eq!(ids(&["laptop", "desk"]), [1, 2]);
+        // The lid closes: the screen that is left does not become number 1.
+        assert_eq!(ids(&["desk"]), [2]);
+        assert_eq!(ids(&[]), Vec::<u32>::new());
+        // The other one is the main screen now, and a third comes in.
+        assert_eq!(ids(&["desk", "projector", "laptop"]), [2, 3, 1]);
+        // Two equal monitors without a name of their own stay two displays.
+        assert_eq!(ids(&["tv", "tv"]), [4, 5]);
+        assert_eq!(ids(&["tv", "tv"]), [4, 5]);
+    }
+
+    #[test]
+    fn a_picture_shown_on_two_monitors_stays_with_the_one_that_is_left() {
+        let (laptop, projector) = ("laptop".to_string(), "projector".to_string());
+        let mut known = Vec::new();
+        let both = [vec![laptop.clone(), projector.clone()]];
+        assert_eq!(display_ids(&mut known, &both), [1]);
+        assert_eq!(display_ids(&mut known, &[vec![projector]]), [1]);
+        assert_eq!(display_ids(&mut known, &[vec![laptop]]), [1]);
     }
 }
 
