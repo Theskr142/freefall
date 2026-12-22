@@ -3,6 +3,8 @@
 //! a cache request scoped to the target's top-level windows) and hands them
 //! here, so the mapping and the privacy rules are tested on any OS.
 
+use std::collections::HashMap;
+
 use freefall_client_core::backend::AxAction;
 use freefall_client_core::privacy::{AxNode, MAX_VALUE_CHARS, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -459,6 +461,59 @@ pub fn read_subtree<E: Cached>(
 
 fn non_empty(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.to_string())
+}
+
+/// What tells an element from every other one: its runtime id, place and name,
+/// as an app may give two controls the same id. An empty id: not known.
+type Key = (Vec<i32>, [i64; 4], String);
+
+/// Each window of the app is read as a root of its own. An open menu or dialog
+/// often sits below the window it belongs to as well, and Firefox answers for
+/// its menu with a part of the page too, so a control can come twice. List it
+/// once. A copy goes only when another one stays, so nothing gets lost: the one
+/// that lies inside its own window, else the first. `id` answers the runtime id
+/// of an element by its handle.
+pub fn list_once(roots: &mut Vec<UiaElement>, id: &dyn Fn(usize) -> Vec<i32>) {
+    if roots.len() < 2 {
+        return;
+    }
+    fn within([x, y, w, h]: [i64; 4], [a, b, c, d]: [i64; 4]) -> bool {
+        // A menu's window may not say where it is.
+        c <= 0 || d <= 0 || x >= a && y >= b && x + w <= a + c && y + h <= b + d
+    }
+    /// `keys`: by handle. `stays`: the handle of the copy that stays, and
+    /// whether it lies inside its window.
+    fn note(
+        e: &UiaElement,
+        window: [i64; 4],
+        id: &dyn Fn(usize) -> Vec<i32>,
+        keys: &mut HashMap<usize, Key>,
+        stays: &mut HashMap<Key, (usize, bool)>,
+    ) {
+        let (key, inside) = ((id(e.handle), e.rect, e.name.clone()), within(e.rect, window));
+        if !key.0.is_empty() {
+            let stay = stays.entry(key.clone()).or_insert((e.handle, inside));
+            if inside && !stay.1 {
+                *stay = (e.handle, true);
+            }
+            keys.insert(e.handle, key);
+        }
+        // Nothing below a password field is ever listed.
+        if !e.is_password {
+            for c in &e.children {
+                note(c, window, id, keys, stays);
+            }
+        }
+    }
+    fn stays_here(e: &mut UiaElement, keys: &HashMap<usize, Key>, stays: &HashMap<Key, (usize, bool)>) -> bool {
+        e.children.retain_mut(|c| stays_here(c, keys, stays));
+        !e.children.is_empty() || keys.get(&e.handle).is_none_or(|k| stays[k].0 == e.handle)
+    }
+    let (mut keys, mut stays) = (HashMap::new(), HashMap::new());
+    for r in roots.iter() {
+        note(r, r.rect, id, &mut keys, &mut stays);
+    }
+    roots.retain_mut(|r| stays_here(r, &keys, &stays));
 }
 
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
@@ -2410,5 +2465,77 @@ mod tests {
         }
         let budget = read_fake(&deep).1;
         assert_eq!((budget.kept, budget.cut), (MAX_DEPTH + 1, true));
+    }
+
+    #[test]
+    fn a_control_read_below_two_windows_is_listed_once_and_none_is_lost() {
+        // (id, name, rect, children); the handle is the place in `ids`.
+        fn el(ids: &mut Vec<i32>, id: i32, name: &str, rect: [i64; 4], children: Vec<UiaElement>) -> UiaElement {
+            ids.push(id);
+            UiaElement {
+                handle: ids.len() - 1,
+                control_type: control::BUTTON,
+                name: name.into(),
+                rect,
+                children,
+                ..Default::default()
+            }
+        }
+        fn names(roots: &[UiaElement]) -> Vec<String> {
+            roots
+                .iter()
+                .flat_map(|e| [vec![e.name.clone()], names(&e.children)].concat())
+                .collect()
+        }
+        let (all, menu) = ([0, 0, 1000, 800], [700, 100, 300, 600]);
+        let ids = &mut Vec::new();
+        // As Firefox answers: its menu's window has the menu and a part of the
+        // page, and its main window has the page and the menu.
+        let link = |ids: &mut Vec<i32>| el(ids, 4, "Read more", [20, 200, 80, 20], vec![]);
+        let new_tab = |ids: &mut Vec<i32>| el(ids, 3, "New Tab", [720, 120, 200, 20], vec![]);
+        let children = vec![new_tab(ids), link(ids)];
+        let popup = el(ids, 2, "Menu", menu, children);
+        let entries = vec![new_tab(ids), el(ids, 5, "Settings", [720, 150, 200, 20], vec![])];
+        let children = vec![
+            link(ids),
+            // Another control may have the same id, and one may have none.
+            el(ids, 4, "Walmart", [20, 500, 80, 20], vec![]),
+            el(ids, 0, "Reload", [20, 40, 30, 20], vec![]),
+            el(ids, 0, "Reload", [20, 40, 30, 20], vec![]),
+            el(ids, 2, "Menu", menu, entries),
+        ];
+        let main = el(ids, 1, "Holiday", all, children);
+        let id = |handle: usize| {
+            if ids[handle] == 0 {
+                vec![]
+            } else {
+                vec![42, ids[handle]]
+            }
+        };
+        let mut roots = vec![popup.clone(), main.clone()];
+        list_once(&mut roots, &id);
+        // An entry only one of the two has keeps the menu around it.
+        assert_eq!(names(&roots[..1]), ["Menu", "New Tab"]);
+        assert_eq!(
+            names(&roots[1..]),
+            [
+                "Holiday",
+                "Read more",
+                "Walmart",
+                "Reload",
+                "Reload",
+                "Menu",
+                "Settings"
+            ]
+        );
+        // A menu that does not say where it is keeps its entries.
+        let popup = UiaElement { rect: [0; 4], ..popup };
+        let mut roots = vec![popup, main.clone()];
+        list_once(&mut roots, &id);
+        assert_eq!(names(&roots[..1]), ["Menu", "New Tab", "Read more"]);
+        // One window: as it was read.
+        let mut roots = vec![main.clone()];
+        list_once(&mut roots, &id);
+        assert_eq!(names(&roots), names(&[main]));
     }
 }
