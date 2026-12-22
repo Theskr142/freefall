@@ -1,7 +1,9 @@
 """ "Open the attachment" or "open my inbox" names a thing on the screen. The
 app opener is tried first without a model; when it opens nothing, nothing
 has happened yet, so the model gets the same request in the same task. A bare
-name ("open Notes") and every other refusal end the task as before. The planner is a stand-in."""
+name ("open Notes") and every other refusal end the task as before, but with one
+shared app no name can be opened, so there every request goes to the model. The
+planner is a stand-in."""
 
 import asyncio
 import json
@@ -38,13 +40,14 @@ class Planner:
         yield DONE + "\n"
 
 
-async def start(ws, hub, mode="background"):
+async def start(ws, hub, mode="background", capture="app"):
     """A Windows session that shares the made-up app Outlook, with one frame."""
     await send(
         ws,
         "session.create",
         platform="windows",
         target_app="Outlook",
+        capture=capture,
         mode=mode,
         modes=["dry-run", "background", "drive"],
         drive_consent=True,
@@ -58,7 +61,7 @@ async def start(ws, hub, mode="background"):
     await send(ws, "client.state", held=[], frontmost_app="Outlook")
 
 
-def say(monkeypatch, text, answer=MAC, key="test-key", mode="background", model=None):
+def say(monkeypatch, text, answer=MAC, key="test-key", mode="background", model=None, capture="app"):
     """What the client got, the errors, the task states and the planner after
     `text`; the client answers every `open` line with `answer`."""
     as_brain_host(monkeypatch, "windows")
@@ -76,7 +79,7 @@ def say(monkeypatch, text, answer=MAC, key="test-key", mode="background", model=
         hub = Hub(config, owner_token=APP_OWNER_TOKEN)
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-                await start(ws, hub, mode)
+                await start(ws, hub, mode, capture)
                 await send(ws, "input.text.append", text=text)
                 async with asyncio.timeout(10):
                     while True:
@@ -139,6 +142,49 @@ def test_the_windows_answers_go_to_the_model_too(monkeypatch, mode, answer):
     assert len(planner.seen) == 1 and states[-1][1] == "done"
 
 
+@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        ("Open the Photos folder", "Photos"),
+        ("Open one more tab", "one more tab"),
+        ("open bookmarks", "bookmarks"),
+        ("open page 3", "page 3"),
+        ("open invoice.pdf", "invoice.pdf"),
+        ("Open Dana Smith.", "Dana Smith"),
+        ("Open example.com", "https://example.com"),
+        ("open Notepad", "Notepad"),
+        ("open YouTube", "YouTube"),
+        ("open the Notes app", "Notes"),
+    ],
+)
+def test_with_one_shared_app_every_open_goes_to_the_model(monkeypatch, text, name, mode):
+    lines, errors, states, planner = say(monkeypatch, text, answer=ONE_APP, mode=mode)
+    assert lines == [f'open "{name}"', DONE] and errors == []
+    assert len(planner.seen) == 1 and states[-1][1] == "done"
+    assert f'Nothing was opened for "{name}": this session is limited to the shared app' in planner.seen[0]
+    assert "which app to share" in planner.seen[0]
+
+
+@pytest.mark.parametrize("mode, answer", [("background", BACKGROUND), ("drive", NO_OPENER)])
+def test_the_name_of_the_shared_app_goes_to_the_model_too(monkeypatch, mode, answer):
+    lines, errors, states, planner = say(monkeypatch, "open Outlook", answer=answer, mode=mode)
+    assert lines == ['open "Outlook"', DONE] and errors == [] and states[-1][1] == "done"
+    assert "The shared app itself is open already." in planner.seen[0]
+
+
+@pytest.mark.parametrize("answer", [BACKGROUND, NO_OPENER])
+def test_a_bare_name_on_a_shared_screen_ends_the_task(monkeypatch, answer):
+    lines, errors, states, planner = say(monkeypatch, "open Notes", answer=answer, mode="drive", capture="screen")
+    assert len(lines) == len(errors) == 1 and planner.seen == [] and states[-1][1] == "stopped"
+
+
+def test_with_one_shared_app_and_no_key_the_message_stays(monkeypatch):
+    lines, errors, states, planner = say(monkeypatch, "open bookmarks", answer=ONE_APP, key=None)
+    assert lines == ['open "bookmarks"'] and planner.seen == [] and states[-1][1] == "stopped"
+    assert errors == ["“open bookmarks” did not run: this session only acts in its target app"]
+
+
 def test_an_app_that_opens_needs_no_model(monkeypatch):
     lines, errors, states, planner = say(monkeypatch, "open notepad", answer=None)
     assert lines == ['open "notepad"'] and errors == [] and planner.seen == []
@@ -158,8 +204,6 @@ def test_an_app_that_opens_needs_no_model(monkeypatch):
         ("open example.com", MAC),
         ("open Notes", MAC),
         ("open Notes", NO_SUCH_APP),
-        ("open Notes", BACKGROUND),
-        ("open Notes", ONE_APP),
         ("open the Notes app", MAC),
         ("open my Invoices folder.", MAC),
     ],
