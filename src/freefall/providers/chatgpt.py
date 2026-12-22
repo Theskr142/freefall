@@ -561,6 +561,7 @@ class CodexClient:
         self.t = transport
         self._next = 0
         self._pending: dict[Any, asyncio.Future] = {}
+        self._starts: dict[int, float] = {}  # when each thread/start and turn/start was sent
         self._threads: dict[str, asyncio.Queue] = {}
         self._reader: asyncio.Task | None = None
         self.closed = False
@@ -617,12 +618,17 @@ class CodexClient:
 
     async def request(self, method: str, params: dict, timeout: float | None = None) -> Any:
         if self.closed:
-            raise ProviderError("the Codex CLI is not running", status=GONE)
+            raise ProviderError("the Codex CLI is not running", status=GONE if self.account else None)
         timeout = REQUEST_TIMEOUT_S if timeout is None else timeout
         self._next += 1
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
+        # Codex answers these two before the model starts, so no answer means
+        # it is stuck: the next request gets a new one.
+        starts = method in ("thread/start", "turn/start")
+        if starts:
+            self._starts[rid] = self.loop.time()
         try:
             await self.t.send({"method": method, "id": rid, "params": params})
         except ProviderError as exc:
@@ -638,18 +644,21 @@ class CodexClient:
                 msg = await fut
         except TimeoutError as exc:
             self._pending.pop(rid, None)
-            # Codex answers these two before the model starts, so no answer
-            # means it is stuck: the next request gets a new one.
-            stuck = method in ("thread/start", "turn/start")
-            if stuck:
+            if starts:
                 retire(self)
             raise ProviderError(
-                f"the Codex CLI did not answer {method} in {timeout:.0f} s", status=SILENT if stuck else None
+                f"the Codex CLI did not answer {method} in {timeout:.0f} s", status=SILENT if starts else None
             ) from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(codex_error(f"Codex {method} failed", err, None))
         return msg.get("result")
+
+    def silent(self) -> bool:
+        """A start request has been open for too long. It may be one that a
+        stop cancelled: few people wait until REQUEST_TIMEOUT_S is over."""
+        self._starts = {rid: t for rid, t in self._starts.items() if rid in self._pending}
+        return any(self.loop.time() - t > SILENT_AFTER_S for t in self._starts.values())
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
         body: dict[str, Any] = {"id": request["id"]}
@@ -689,6 +698,7 @@ ACCOUNT_ERRORS = ("usageLimitExceeded", "unauthorized")
 # plans the step once more when nothing of it ran (base.blip_delay).
 GONE, SILENT = 502, 504
 REQUEST_TIMEOUT_S = 60
+SILENT_AFTER_S = 10  # the next request then gets a new Codex; the one that waits may still get its answer
 
 
 async def shared_client(
@@ -696,6 +706,8 @@ async def shared_client(
 ) -> CodexClient:
     loop = asyncio.get_running_loop()
     key = tuple(argv)
+    if (kept := _CLIENTS.get(key)) is not None and kept.loop is loop and kept.silent():
+        retire(kept)
     if key not in _LOCKS or _LOCKS[key][0] is not loop:
         _LOCKS[key] = (loop, asyncio.Lock())
     async with _LOCKS[key][1]:
