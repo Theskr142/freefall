@@ -362,6 +362,13 @@ impl Rules {
         }
     }
 
+    /// Typed text goes in as key presses, so a line break in it is Return.
+    /// The Windows and Linux clients put the text of `type #N` straight into
+    /// the field; the Mac app may type it instead.
+    fn presses_keys(&self, cmd: &Command) -> bool {
+        cmd.verb == "type" || self.platform == Platform::Macos
+    }
+
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
@@ -369,7 +376,7 @@ impl Rules {
             if let Some(v) = self.text_rules(text) {
                 return Some(v);
             }
-            if has_line_break(text) {
+            if has_line_break(text) && self.presses_keys(cmd) {
                 // Typing this presses Return mid-text in whatever app has focus.
                 return Some(Verdict::new(Action::Confirm, "multiline text presses Return"));
             }
