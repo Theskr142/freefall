@@ -171,6 +171,9 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+ONE_APP = "The screenshot shows only this app: a file or a link that opens in another app does not show in it."
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -2164,6 +2167,7 @@ class Brain:
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
+            elsewhere = f" {ONE_APP} If opening it was the task, reply with done alone." if self.shows_one_app() else ""
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
@@ -2171,13 +2175,13 @@ class Brain:
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "In web browsers or background mode, Return may not submit the form: "
-                        "try clicking the Search or Submit button or focusing the field first."
+                        "try clicking the Search or Submit button or focusing the field first." + elsewhere
                     )
                 elif cmd.verb in ("click", "double", "el_press"):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
-                        "Verify the target position or try a different control."
+                        "Verify the target position or try a different control." + elsewhere
                     )
             self._last_mutating_cmd = None
         return no_change
@@ -2238,6 +2242,10 @@ class Brain:
     def frontmost_app(self) -> str | None:
         """The frontmost app's name, when the client reports it (None: unknown)."""
         return None
+
+    def shows_one_app(self) -> bool:
+        """The pictures show the windows of one app and nothing else."""
+        return False
 
     def clicks_keep_app(self) -> bool:
         """A click cannot move where keys go (`keeps_app`). Never here: the
@@ -2315,7 +2323,9 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=f"Task: {self.task}\nExpected effect: {summary}"
+            + (f"\n{ONE_APP}" if self.shows_one_app() else "")
+            + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -2518,6 +2528,10 @@ class Brain:
                         "You wrote done, but your last action changed nothing on screen, so it did not take "
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
+                        if not self.shows_one_app()
+                        else "You wrote done, but this app's window has not changed since your last action. "
+                        f"{ONE_APP} If opening it was the task, or the task was already complete before it, reply "
+                        "with done alone; otherwise try another way."
                     )
                     if self._after_repeat(changes0, result):
                         break
