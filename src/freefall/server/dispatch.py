@@ -435,6 +435,10 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    # Windows Background mode waits until the app takes what is typed.
+    "app_not_responding": "the app does not answer right now. What went out before may still happen. Write "
+    "wait 3000, then look at the new screenshot and do only what is missing. If the app stays like this, tell "
+    "the user with say.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say.",
     "other_window": "the keyboard is in another window of this app, which the user may be typing in, so nothing "
