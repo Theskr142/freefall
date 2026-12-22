@@ -14,7 +14,16 @@ from ..act.executor import Executor, ExecResult
 from ..audio.answer import question_kind
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    element_text,
+    parse_line,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -179,7 +188,10 @@ class WireGate(SafetyGate):
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         summary = what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else "")
-        s.question = (key, question_kind(summary, verdict.reason))
+        # What a line types never decides which spoken yes is enough.
+        box = None if cmd.verb in {"press", "click", "double", "el_press"} else f"{element_text(cmd)} {target}"
+        app = s.target_app or s.state.get("frontmost_app") or ""
+        s.question = (key, question_kind(summary, verdict.reason, box=box, app=str(app)))
         try:
             approved = await s.request(
                 key,

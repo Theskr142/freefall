@@ -48,6 +48,8 @@ _SAYS = {
     "send key": r"send(?: (?:it|that|this))?",
 }
 _SAYS = {kind: re.compile(rf"^yes (?:please )?{what}(?: please)?$") for kind, what in _SAYS.items()}
+# "Send" in one of these moves money.
+_MONEY_APP = re.compile(r"\b(?:\w*bank\w*|wallet|cash\w*|paypal|venmo|zelle|crypto\w*)\b")
 # The one thing a bare yes is enough for: a numbered button with this name.
 _SEND = re.compile(r'^(?:press|click) #\d+ \(button "(?:send|send message|send email|send reply|reply|post)"\)$', re.I)
 
@@ -63,15 +65,20 @@ HINTS = {
 }
 
 
-def question_kind(summary: str, reason: str = "") -> str:
+def question_kind(summary: str, reason: str = "", *, box: str | None = None, app: str = "") -> str:
     """ "send" for a plain send, a serious kind that needs its word, else "other":
-    another language, no name or an unknown word is never taken for a send."""
-    text = _norm(f"{summary} {reason}")
-    for kind, found in _SERIOUS:
-        if found.search(text):
-            return kind
+    another language, no name, an unknown word or two kinds at once ("Delete
+    card and pay") is never taken for a send, nor is a send in a money `app`.
+    `box`: for a line that is not a press or a click, the name of what it goes
+    to; the line's own words, such as the text it types, say nothing here."""
+    text = _norm(f"{summary if box is None else box} {reason}")
+    kinds = [kind for kind, found in _SERIOUS if found.search(text)]
+    if box is not None:
+        return "password" if kinds == ["password"] else "other"
+    if kinds:
+        return kinds[0] if len(kinds) == 1 else "other"
     if _SEND.match(summary):
-        return "send"
+        return "other" if _MONEY_APP.search(_norm(app)) else "send"
     # The gate knows this key sends in the app (Enter in a chat).
     return "send key" if reason.startswith("sends: ") else "other"
 
@@ -98,7 +105,7 @@ class AnswerEar:
         self.transcribe, self.kind, self.rate = transcribe, kind, rate
         self.vad = EnergyVAD(rate=rate)
         self.heard = 0  # samples so far
-        self.quiet = 0  # samples of quiet before what comes next
+        self.quiet = 0  # samples of quiet, in one piece, before what comes next
         self.pieces = 0  # things said, also those that are no answer
         self.whole = False  # the current one began after a quiet moment
         self.said: list[tuple[int, int, bytes]] = []  # (which piece, where it ended, its sound)
@@ -106,9 +113,11 @@ class AnswerEar:
 
     def feed(self, pcm: bytes) -> None:
         self.heard += len(pcm) // 2
+        begun = self.vad._voiced_samples
         events = self.vad.feed(pcm, emit_speech=False)
         if not events and not self.vad._active and not self.vad._voiced_samples:
-            self.quiet += len(pcm) // 2
+            # A sound too short to be a piece still ends the quiet before it.
+            self.quiet = (0 if begun else self.quiet) + len(pcm) // 2
         for event in events:
             if event.kind == "start":
                 self.pieces += 1
@@ -136,7 +145,10 @@ class AnswerEar:
                 return answer
 
     async def _last_word(self, piece: int, end: int) -> bool:
-        while self.pieces == piece and self.heard - end < QUIET_AFTER_YES_S * self.rate:
+        # A sound that has just begun may be a "no": wait until it is a piece or gone.
+        while self.pieces == piece and (
+            self.heard - end < QUIET_AFTER_YES_S * self.rate or (self.vad._voiced_samples and not self.vad._active)
+        ):
             await self._more()
         return self.pieces == piece
 
