@@ -55,8 +55,8 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
-If another program uses port 8765, the Start menu launcher tries local ports
-8766 through 8775 for its own brain. It prints the port it chose and checks
+If port 8765 is in use or Windows keeps it, the Start menu launcher tries local
+ports 8766 through 8775 for its own brain, then any free one. It prints the port it chose and checks
 the brain's identity before sending a task.
 
 `--open` opens one app from the Start menu, without a brain, a model or the

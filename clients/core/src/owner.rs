@@ -144,7 +144,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
             return Ok(Place::Start {
                 addr,
                 moved: Some(format!(
-                    "This computer keeps port {p} for itself, so Freefall's brain listens on {} this time.",
+                    "Port {p} cannot be used on this computer right now, so Freefall's brain listens on {} this time.",
                     addr.port()
                 )),
             });
