@@ -393,17 +393,31 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.pump_while(timeout, || true)
+    }
+
+    /// [`Client::pump`] for a run with a time limit. If the PC sleeps during
+    /// the receive, it returns long after `timeout`: once `open` says no, no
+    /// command runs. Other messages still count.
+    pub fn pump_while(
+        &mut self,
+        timeout: Duration,
+        mut open: impl FnMut() -> bool,
+    ) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
+            None if !self.queue.is_empty() && !open() => return Ok(None),
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
-        self.handle(&event)?;
+        if !matches!(event, BrainEvent::Commands(_)) || open() {
+            self.handle(&event)?;
+        }
         Ok(Some(event))
     }
 
