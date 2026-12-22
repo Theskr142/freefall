@@ -494,6 +494,9 @@ RECOVERY_HINTS = {
     "app_not_responding": "the app does not answer right now. What went out before may still happen. Write "
     "wait 3000, then look at the new screenshot and do only what is missing. If the app stays like this, tell "
     "the user with say.",
+    "emoji_only_in_front": "this app takes an emoji only while its window is in front, so nothing of that text was "
+    "typed. Type it again without the emoji and say so with say. If the emoji matter, ask the user to click the "
+    "app's window once.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",

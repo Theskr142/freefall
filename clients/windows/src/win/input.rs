@@ -280,6 +280,8 @@ struct Typist {
     stuck: bool,
     /// How long this line has waited for a busy app.
     waited: Duration,
+    /// The first half of an emoji, until the second one is there.
+    half: u16,
 }
 
 impl Typist {
@@ -343,6 +345,18 @@ impl Typist {
             (self.posted, *focus) = (None, None);
         }
         taken
+    }
+
+    /// Post an emoji with its keys, both halves at once. The next character
+    /// waits until the app has taken them.
+    fn half(&mut self, h: HWND, unit: u16) -> Result<(), String> {
+        if unit < 0xDC00 {
+            self.half = unit;
+            return Ok(());
+        }
+        self.posted = Some(Instant::now());
+        let msgs = background::halves_with_keys([self.half, unit]);
+        msgs.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l))
     }
 
     /// Send one character to `h` and wait until the app is done with it. Asking
@@ -426,6 +440,9 @@ fn type_one(
         Msg::Key { msg, vk } => t.key(h, msg, vk),
         Msg::Char { unit } => {
             go_on()?; // a slow app takes seconds for a long text
+            if is_half(unit) && background::halves_need_a_key(&probe::class_name(h)) {
+                return t.half(h, unit);
+            }
             t.char(h, unit)
         }
         _ => Ok(()),
@@ -450,6 +467,23 @@ fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT), Str
     Ok((h, screen))
 }
 
+/// One of the two halves of an emoji.
+fn is_half(unit: u16) -> bool {
+    (0xD800..0xE000).contains(&unit)
+}
+
+/// Text with an emoji for `h`, of a program made with Qt that is not in front:
+/// everything but the emoji would arrive, so nothing is typed.
+fn takes_emoji(msgs: &[Msg], target: TargetBinding, h: HWND) -> Result<(), String> {
+    let emoji = msgs.iter().any(|m| matches!(m, Msg::Char { unit } if is_half(*unit)));
+    // SAFETY: a plain query; a null window is not the target's.
+    let front = owned_by(unsafe { GetForegroundWindow() }, target);
+    if emoji && !front && background::made_with_qt(&probe::class_name(h)) {
+        return Err("emoji_only_in_front: the app takes an emoji only in the window in front".into());
+    }
+    Ok(())
+}
+
 fn background(
     input: &mut WinInput,
     events: &[PlannedEvent],
@@ -468,7 +502,9 @@ fn background(
     t.waited = Duration::ZERO;
     if events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
         // Before the first character, so a refusal means that nothing was typed.
-        focus = Some(input.text_goes_to(target, t, &go_on)?);
+        let h = input.text_goes_to(target, t, &go_on)?;
+        takes_emoji(&msgs, target, h)?;
+        focus = Some(h);
     } else if events.iter().any(|e| matches!(e, PlannedEvent::KeyDown { .. })) {
         // A web page drops a single key too, such as Return.
         let clicked = input.clicked;
@@ -1084,6 +1120,44 @@ mod tests {
         type_lines(h, &["Dear team,\nsee", " you\n\nMe"]);
         answered(h).unwrap();
         assert_eq!(*TEXT.lock().unwrap(), "Dear team,\nsee you\n\nMe");
+    }
+
+    /// The key messages `takes` got.
+    static TAKEN: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+
+    extern "system" fn takes(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if (WM_KEYFIRST..=WM_KEYLAST).contains(&msg) {
+            TAKEN.lock().unwrap().push((msg, w.0));
+        }
+        // SAFETY: the default handling of this process's own window.
+        unsafe { DefWindowProcW(h, msg, w, l) }
+    }
+
+    #[test]
+    fn an_emoji_comes_with_its_keys_where_the_app_wants_them() {
+        use background::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+        let (down, up) = ((WM_KEYDOWN, 0xE7), (WM_KEYUP, 0xE7));
+        let [a, first, second, b] = [0x61, 0xD83D, 0xDE0A, 0x62].map(|unit| (WM_CHAR, unit));
+        let with_keys = vec![a, down, up, down, first, up, down, second, up, b];
+        let plain = vec![a, first, second, b];
+        for (name, want) in [
+            (w!("Qt6102QWindowIcon"), &with_keys),
+            (w!("MozillaDropShadow"), &with_keys),
+            (w!("FreefallOther"), &plain),
+        ] {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(takes),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            // SAFETY: a class with a procedure of this process.
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+            TAKEN.lock().unwrap().clear();
+            let h = editor(name, Duration::ZERO, Arc::default());
+            type_lines(h, &["a\u{1F60A}b"]);
+            answered(h).unwrap();
+            assert_eq!(*TAKEN.lock().unwrap(), *want);
+        }
     }
 
     /// The text of `office`.
