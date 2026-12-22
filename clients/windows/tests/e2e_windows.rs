@@ -2350,3 +2350,51 @@ fn a_press_waits_for_a_minimized_window() {
     assert!(pressed.starts_with("pressed"), "{pressed}");
     assert!(fx.out.recv_timeout(Duration::from_millis(500)).is_err(), "only once");
 }
+
+/// The open list of a WPF drop-down is a window of its own. An entry pressed
+/// there is chosen and the list closes, as after a click.
+#[test]
+fn an_entry_of_an_open_wpf_list_can_be_chosen() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("wpf_list.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .expect("start Windows PowerShell");
+    let out = lines(&mut child);
+    let app = Proc(child);
+    let ready = out
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the window did not open");
+    assert_eq!(ready, format!("ready pid={}", app.0.id()));
+    let target = win::find_target("powershell").unwrap();
+    assert_eq!(target.pid, app.0.id());
+    let mut b = win::backends(Some(target), false).unwrap();
+    for name in ["Country", "Japan"] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let element = loop {
+            let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, [400, 300]);
+            if let Some(e) = table.iter().find(|e| e.title.as_deref() == Some(name)) {
+                break e.clone();
+            }
+            assert!(Instant::now() < deadline, "no {name} in {table:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        b.ax.act(target, &element, &AxAction::Press).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let said: Vec<String> = (0..2)
+        .map_while(|_| out.recv_timeout(Duration::from_secs(5)).ok())
+        .collect();
+    assert_eq!(said, ["chose Japan", "closed"]);
+}
