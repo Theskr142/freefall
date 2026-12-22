@@ -1511,6 +1511,94 @@ fn text_typed_by_number_is_what_a_windows_forms_program_saves() {
     text_typed_by_number_is_what_the_program_saves("forms");
 }
 
+/// Name, Tab, City with another app in front: the app does not say where the
+/// Tab went, so nothing more goes into the first box.
+#[test]
+fn text_after_a_tab_never_goes_into_the_box_before_it() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    win::init().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("three_boxes.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .expect("start Windows PowerShell");
+    let out = lines(&mut child);
+    let app = Proc(child);
+    let ready = out
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the window did not open");
+    assert_eq!(ready, format!("ready pid={}", app.0.id()));
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("powershell").unwrap();
+    assert_eq!(target.pid, app.0.id());
+    let tab = [
+        PlannedEvent::KeyDown { key: "tab".into() },
+        PlannedEvent::KeyUp { key: "tab".into() },
+    ];
+    let types = |t: &str| [PlannedEvent::Unicode { text: t.into() }];
+    let mut boxes = std::collections::BTreeMap::new();
+    let mut shown = || {
+        std::thread::sleep(Duration::from_millis(700));
+        for line in out.try_iter() {
+            let (name, text) = line.split_once(' ').unwrap();
+            boxes.insert(name.to_string(), text.to_string());
+        }
+        ["Name", "City", "Note"].map(|n| boxes.get(n).cloned().unwrap_or_default())
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let post = |b: &mut freefall_client_core::backend::Backends, e: &[PlannedEvent]| {
+        b.input.post(e, Mode::Background, Some(target))
+    };
+
+    // In front the app says where the keyboard is, and all of it arrives.
+    post(&mut b, &types("a\tb")).unwrap();
+    post(&mut b, &tab).unwrap();
+    post(&mut b, &types("c\td")).unwrap();
+    assert_eq!(shown(), ["a", "b", "c|d"]);
+
+    let _front = fixture();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: a plain read, as below.
+    let front = unsafe { GetForegroundWindow() };
+    let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 260.0], [400, 260]).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [400, 260]);
+    // As after a line that acted in the box.
+    let works_in = |b: &mut freefall_client_core::backend::Backends, name: &str| {
+        let e = table
+            .iter()
+            .find(|e| e.role == "field" && e.title.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} in {table:?}"));
+        let at = (600.0 + (e.x + e.w / 2) as f64, 100.0 + (e.y + e.h / 2) as f64);
+        b.input.acted_in(e.window.expect("its window"), at);
+    };
+    works_in(&mut b, "Name");
+    post(&mut b, &types("1")).unwrap();
+    post(&mut b, &tab).unwrap();
+    assert_eq!(post(&mut b, &types("x")).unwrap_err(), "no_text_field");
+    assert_eq!(shown(), ["a1", "b", "c|d"]);
+
+    works_in(&mut b, "Name");
+    let cut = post(&mut b, &types("2\tx")).unwrap_err();
+    assert!(cut.starts_with("text_cut_short:"), "{cut}");
+    assert_eq!(shown(), ["a12", "b", "c|d"]);
+
+    // An editor takes the Tab as a part of the text.
+    works_in(&mut b, "Note");
+    post(&mut b, &types("e\tf")).unwrap();
+    assert_eq!(shown(), ["a12", "b", "c|de|f"]);
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+}
+
 /// A window that opens because of what the task did gets the next keys, with
 /// another app in front and the person's own window of the same program open.
 /// One that opens without taking the keyboard does not.

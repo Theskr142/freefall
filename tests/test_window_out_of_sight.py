@@ -101,6 +101,25 @@ def test_a_text_that_another_window_of_the_app_cut_short_is_told_as_partly_typed
     asyncio.run(run())
 
 
+def test_a_text_that_a_tab_cut_short_is_told_as_partly_typed():
+    """After a Tab behind another app the Windows app does not know which field has the keyboard."""
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
+            asked = []
+            work = asyncio.create_task(planner(s, 'type "Anna\\tBerlin"', asked=asked).run("write name and city"))
+            error = "text_cut_short: after the Tab no text field has the keyboard"
+            await answer(ws, (await until(ws, "computer.commands"))["cmds"][0], error)
+            await asyncio.sleep(0.4)
+            assert len(asked) == 1 and not work.done()
+            await picture(ws, 18)
+            await finishes(ws, work, on_frame=18)
+            assert "What stands before the Tab is typed" in asked[1]
+            assert "did not run" not in asked[1] and "nothing was typed" not in asked[1]
+
+    asyncio.run(run())
+
+
 def test_no_new_picture_after_a_refused_click_ends_the_task():
     """The screen the model knows may be older than the half of the click that went out."""
 

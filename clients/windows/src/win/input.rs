@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG,
     MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageCallbackW,
-    SendMessageTimeoutW, WM_NULL, WS_CAPTION, WindowFromPoint,
+    SendMessageTimeoutW, WM_GETDLGCODE, WM_NULL, WS_CAPTION, WS_CHILD, WS_TABSTOP, WindowFromPoint,
 };
 
 use super::{ax, monitor, probe};
@@ -63,6 +63,9 @@ const OTHER_WINDOW: &str = "other_window";
 
 /// No text field of the app has the keyboard, and the window throws text away.
 const NO_TEXT_FIELD: &str = "no_text_field";
+
+/// The same after a Tab inside a text: what stands before it is typed.
+const CUT_SHORT: &str = "text_cut_short: after the Tab no text field has the keyboard";
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
@@ -256,6 +259,21 @@ const FROZEN: Duration = Duration::from_secs(5);
 
 /// How long an app gets after a click or press to put the keyboard in a control.
 const AFTER_CLICK: Duration = Duration::from_millis(500);
+
+/// A Tab in this control moves the keyboard to another one.
+fn tab_leaves(h: HWND) -> bool {
+    let mut code = 0;
+    // SAFETY: plain queries; the out pointer outlives the call. A stale handle
+    // has no style and no class.
+    let style = unsafe {
+        let (key, flags) = (WPARAM(keys::VK_TAB as usize), SMTO_ABORTIFHUNG);
+        SendMessageTimeoutW(h, WM_GETDLGCODE, key, LPARAM(0), flags, 500, Some(&mut code));
+        GetWindowLongPtrW(h, GWL_STYLE) as u32
+    };
+    // On a window that is not inside another the same bit means something else.
+    let stop = style & WS_CHILD.0 != 0 && style & WS_TABSTOP.0 != 0;
+    winlist::tab_leaves(&probe::class_name(h), stop, code as isize)
+}
 
 /// Wait until the app answers. It does so between two messages, after
 /// everything that was sent to it before.
@@ -459,6 +477,8 @@ fn background(
         return Ok(via);
     }
     let mut focus: Option<HWND> = None;
+    // A Tab of this line took the keyboard out of the box it was in.
+    let mut left = false;
     let mut asked = false;
     t.waited = Duration::ZERO;
     if events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
@@ -500,7 +520,20 @@ fn background(
                 t.posted = Some(Instant::now());
             }
             Msg::Key { .. } | Msg::Char { .. } => {
-                type_one(t, &m, &mut focus, &mut || input.keys_go_to(target), &go_on)?
+                let up = matches!(m, Msg::Key { msg, .. } if msg == background::WM_KEYUP);
+                if left && !up {
+                    left = false;
+                    let next = input.text_goes_to(target, t, &go_on);
+                    focus = Some(next.map_err(|e| if e == NO_TEXT_FIELD { CUT_SHORT.into() } else { e })?);
+                }
+                type_one(t, &m, &mut focus, &mut || input.keys_go_to(target), &go_on)?;
+                let tab = matches!(m, Msg::Key { vk, .. } if vk == keys::VK_TAB);
+                if tab && !up && focus.is_some_and(tab_leaves) {
+                    // Behind another app nothing tells where the keyboard went,
+                    // only that it is no longer in the box from before.
+                    input.clicked = 0;
+                    left = true;
+                }
             }
             Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
         }

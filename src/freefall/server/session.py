@@ -1572,6 +1572,7 @@ class Session:
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
         "no_text_field": "no text field of this app has the keyboard. Click in the field first, then say it again",
+        "text_cut_short": "only the text before the Tab went in. Click in the next field, then say the rest",
         "other_window": "the keyboard is in another window of this app. Click in the one you mean, then say it again",
         "app_not_responding": "the app does not answer right now. Wait until it does, then say it again",
     }
