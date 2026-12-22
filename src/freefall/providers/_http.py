@@ -11,7 +11,7 @@ import httpx
 
 from ..config import _is_loopback, from_tray
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -83,6 +83,8 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
     text = body.decode("utf-8", "replace")
+    if text.lstrip("\ufeff \t\r\n").lower().startswith(("<!doctype html", "<html")):
+        return WEB_PAGE
     try:
         data = json.loads(text)
         err = data.get("error", data) if isinstance(data, dict) else data
