@@ -238,6 +238,12 @@ pub fn locate<'a>(
     roots.iter().find_map(|r| walk(r, el, start_time, target))
 }
 
+/// LibreOffice's windows. A text given to one of its boxes through accessibility
+/// is only written down there: it reads back, and the box itself keeps the old one.
+pub fn keyboard_only(window_class: &str) -> bool {
+    matches!(window_class, "SALFRAME" | "SALSUBFRAME" | "SALTMPSUBFRAME")
+}
+
 /// What the backend does through UI Automation for one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiaAct {
@@ -313,6 +319,20 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn libreoffice_takes_text_only_from_the_keyboard() {
+        assert!(
+            ["SALFRAME", "SALSUBFRAME", "SALTMPSUBFRAME"]
+                .into_iter()
+                .all(keyboard_only)
+        );
+        assert!(
+            !["", "Edit", "Qt5152QWindowIcon", "MozillaWindowClass"]
+                .into_iter()
+                .any(keyboard_only)
+        );
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

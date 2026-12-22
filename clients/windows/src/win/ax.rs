@@ -66,6 +66,26 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// The class of the window an element is drawn in; empty when not known.
+unsafe fn window_class(uia: &IUIAutomation, e: &IUIAutomationElement) -> String {
+    // SAFETY: walks up from a live element; reads window handles only.
+    unsafe {
+        let Ok(up) = uia.RawViewWalker() else {
+            return String::new();
+        };
+        let mut at = Some(e.clone());
+        for _ in 0..200 {
+            let Some(here) = at else { break };
+            match here.CurrentNativeWindowHandle() {
+                Ok(h) if !h.is_invalid() => return probe::class_name(h),
+                Ok(_) => at = up.GetParentElement(&here).ok(),
+                Err(_) => break,
+            }
+        }
+        String::new()
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -257,6 +277,10 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        // SAFETY: reads on a live element of the target.
+        if matches!(act, UiaAct::SetValue(_)) && uia::keyboard_only(&unsafe { window_class(&self.uia, &live) }) {
+            return Err("keyboard_only".into());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

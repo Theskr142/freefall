@@ -382,6 +382,9 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "keyboard_only": "nothing was typed: this app takes text only from the keyboard. For a box, mark its old text "
+    'with three clicks at its position, click X Y x3, then type "text", then press enter if the box needs it. In a '
+    "document, click once where the text belongs, then type it.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
