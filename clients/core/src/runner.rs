@@ -845,9 +845,12 @@ fn wait_for_task<T: Transport>(
         let hearing = answers.as_deref().is_some_and(Answers::busy);
         let wait = Duration::from_millis(if hearing { 20 } else { 100 });
         let event = c.pump(timeout.min(wait))?;
-        // An answer shows when it comes, not once the task is over.
-        for text in c.said.drain(..) {
-            output(format!("say: {text}"));
+        // An answer shows when it comes, not once the task is over. While a
+        // question is read aloud it is the hint for it: hear_answer takes it.
+        if answers.is_none() || c.question().is_none() {
+            for text in c.said.drain(..) {
+                output(format!("say: {text}"));
+            }
         }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
