@@ -2,7 +2,9 @@
 //! the chosen monitor. Private mode (opt-in): one item per top-level window of
 //! the bound app instance, composited on black; no window means no frame,
 //! and a failed window capture means no frame (never a fallback to the
-//! monitor). D3D11 staging readback, then JPEG through WIC.
+//! monitor). An open menu or dialog has no capture item on some Windows
+//! versions and draws itself instead (paint.rs). D3D11 staging readback,
+//! then JPEG through WIC.
 //!
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
@@ -39,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, IInspectable, Interface, Ref};
 
 use super::jpeg::Jpeg;
+use super::paint;
 use super::probe;
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
@@ -453,15 +456,25 @@ impl WinCapture {
         Ok((img, m.rect))
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
+    /// None: the window closed since it was listed, or it shows nothing.
+    fn window_image(&mut self, hwnd: isize, rect: [f64; 4]) -> Result<Option<Bgra>, String> {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
+            let item: windows::core::Result<GraphicsCaptureItem> =
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) };
+            let item = match item {
+                // Some Windows versions refuse a menu, a drop-down list and a
+                // dialog this way, not an app's main window.
+                Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    return paint::window(probe::hwnd(hwnd), rect)
+                        .map_err(|why| format!("{}; {why}", err("window item")(e)));
+                }
+                item => item.map_err(err("window item"))?,
+            };
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        self.streams.get_mut(&hwnd).unwrap().latest(d3d).cloned().map(Some)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -565,7 +578,9 @@ impl WinCapture {
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+            let Some(img) = self.window_image(hwnd, rect)? else {
+                continue;
+            };
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
