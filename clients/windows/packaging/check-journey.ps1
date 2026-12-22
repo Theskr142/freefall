@@ -349,7 +349,8 @@ public static class FreefallJourneyLimited {
     # 5. Stop in the middle of a task.
     $Long = "say `"Working on it.`"`nwait 10000`nwait 10000`nwait 10000`ndone `"finished`""
     Start-Task "a long task" 0 $Long
-    $null = Wait-For "progress" { (Get-News).Contains("Working on it.") }
+    # What it says is shown when the task ends.
+    $null = Wait-For "progress" { (Get-News).Contains("state: Working") }
     $Timer.Restart()
     Press 105
     $null = Wait-For "Stopped" { (Get-News).Contains("Stopped") } 5
@@ -361,7 +362,7 @@ public static class FreefallJourneyLimited {
     $Brain = Get-Brain
     if (-not $Brain) { throw "journey: the tray has no brain of its own" }
     Start-Task "another long task" 0 $Long
-    $null = Wait-For "progress" { (Get-News).Contains("Working on it.") }
+    $null = Wait-For "progress" { (Get-News).Contains("state: Working") }
     $Timer.Restart()
     Stop-Process -Id $Brain -Force
     $null = Wait-For "word that the brain stopped" { (Get-News).Contains("The brain stopped") } 10
