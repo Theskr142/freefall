@@ -285,7 +285,12 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    /// Nothing once the user stopped: the brain already has the stop, so the
+    /// request would start a new task after it.
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -312,6 +317,12 @@ impl<T: Transport> Client<T> {
         // was posted before this instant and none during the grab.
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        // A stop or a takeover during the grab is reported here, and the brain
+        // takes a frame that arrives after that notice as a newer screen. This
+        // one is older, so it is dropped.
+        if self.poll_user()? != Decision::Ignore {
+            return Ok(false);
+        }
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -353,6 +364,9 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        if self.stopped_during_read()? {
+            return Ok(());
+        }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
@@ -442,6 +456,9 @@ impl<T: Transport> Client<T> {
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        if self.stopped_during_read()? {
+                            return Ok(());
+                        }
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
                     }
                     _ => (Vec::new(), None),
@@ -627,6 +644,14 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(strongest)
+    }
+
+    /// A screen or control read can take seconds in a busy app. Looks at the
+    /// user's input again after one: true when they stopped, and then nothing
+    /// of that read may be sent or kept.
+    fn stopped_during_read(&mut self) -> Result<bool, String> {
+        self.poll_user()?;
+        Ok(self.stopped)
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
