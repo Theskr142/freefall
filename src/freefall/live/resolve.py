@@ -13,6 +13,7 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -253,10 +254,33 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
     return matches
 
 
+# Words that turn a button's name into its opposite: "Don't Save" is not Save,
+# "Ne pas enregistrer" not Enregistrer. "No" and "Undo" do it only in front.
+NOT = set(
+    words("dont not never without ne pas sans jamais nicht ohne nie não nao sem sin nunca non senza niet zonder")
+    + words("inte utan ikke uden uten nie bez не без ei ilman 안 не")
+)
+_NOT = re.compile(r"\w\wn['’]t\b|しない\b")
+
+
+def refuses(text: str) -> bool:
+    w = words(text)
+    return bool(w[:1] in (["no"], ["undo"]) or NOT.intersection(w) or _NOT.search(text.casefold()))
+
+
+def opposite(target: str, c: dict) -> bool:
+    """Named the opposite of what was asked: "Don't Save" for "save", or
+    "Save" for "don't save"."""
+    return refuses(str(c.get("title") or c.get("label") or "")) != refuses(target)
+
+
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
     toks = words(target.lower().replace("check box", "checkbox"))
-    candidates = [c for c in candidates if fits(toks, c)]
+    # A button that does the opposite is no match, not even when it is the only
+    # one. A link or a row may just have such a word in its title.
+    buttons = ("AXButton", "AXMenuItem")
+    candidates = [c for c in candidates if fits(toks, c) and not (role_of(c) in buttons and opposite(target, c))]
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
     for t in toks:
@@ -309,7 +333,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
             s, c = sc
             n = named_in(target, c)
             called = n == 3 and s >= threshold and role_of(c) != "AXStaticText"
-            return called, s, n, bool(c.get("layer"))
+            return called, s, not opposite(target, c), n, bool(c.get("layer"))
 
         ranks = [rank(sc) for sc in scored]
         first = max(ranks)
