@@ -87,6 +87,7 @@ from ..decide.local import (
     readings,
     replaces_file,
     risky,
+    will_delete,
 )
 from ..platforms import resolve_platform
 from ..types import Frame
@@ -2297,11 +2298,13 @@ class SafetyGate:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
-        title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No); or a button that throws unsaved work
-        away (Don't Save, or No under "Save changes to Report 12?") or writes
-        over a file (Yes under "Report 12 already exists. Replace it?"); or
-        one that restarts the PC or ends an app (Restart now, End task)."""
+        title or text is risky (OK under "Delete Report 12?") or says that
+        something will be deleted (Yes under "All data will be deleted"),
+        unless the button backs out (Cancel, No); or a button that throws
+        unsaved work away (Don't Save, or No under "Save changes to Report
+        12?") or writes over a file (Yes under "Report 12 already exists.
+        Replace it?"); or one that restarts the PC or ends an app (Restart
+        now, End task)."""
         els = SafetyGate._elements(cmd, targets)
         if under and risky(SEND_WORDS.sub(" ", under) if ticks(cmd, els) else under):
             return f"target is {under}"
@@ -2313,7 +2316,7 @@ class SafetyGate:
             if any(risky(n) for n in names):
                 return f"target is {element_describe(el)}{window}"
             dialog = element_dialog(el)
-            if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
+            if dialog and (risky(dialog) or will_delete(dialog)) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}{window}"
             name = element_name(el)
             loses = "loses unsaved work" if loses_work(name, dialog) else ""
