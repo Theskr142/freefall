@@ -263,6 +263,15 @@ const DIALOG_NODES: usize = 80;
 /// at DIALOG_LIMIT characters. A bounded walk that never reads under a
 /// secure field nor into another process's nodes.
 pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
+    text_in(d, binding, false)
+}
+
+/// What a person writes in: a web page has that text as nodes of its own.
+const WRITTEN: [&str; 3] = ["field", "combobox", "terminal"];
+
+/// The same for a list item, without the rows nested in it and without what is
+/// written in its fields: our own text does not make it another item.
+fn text_in(d: &AxNode, binding: TargetBinding, item: bool) -> String {
     let own = d
         .title
         .as_deref()
@@ -276,7 +285,7 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
             break;
         }
         seen += 1;
-        if n.secure || n.owner != Some(binding) {
+        if n.secure || n.owner != Some(binding) || item && (n.role == "row" || WRITTEN.contains(&n.role.as_str())) {
             continue; // and nothing under it
         }
         if n.role == "text"
@@ -315,25 +324,127 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (entries.into_iter().map(|e| e.element).collect(), truncated)
 }
 
-/// The nearest row with an ID identifies which item a repeated control belongs to.
-/// Keep it local even when the row itself falls outside the numbered table.
+/// A list, tree or table item: which one of many equal controls is meant.
+/// Windows gives the items of a table or data grid as "cell", its cells too.
+const ITEMS: [&str; 2] = ["row", "cell"];
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Item {
+    id: Option<String>,
+    /// Its name and the text in it, without the rows nested in it.
+    text: String,
+}
+
+/// A numbered element and the items it is in, outermost first. The items stay
+/// in the client, also when they are outside the numbered table themselves.
 #[derive(PartialEq)]
 pub(crate) struct TableEntry {
     pub element: AxElement,
-    pub row_id: Option<String>,
+    items: Vec<Item>,
+    /// The words before and after a control in the app's own order, the
+    /// nearest first, up to a control just like it.
+    beside: [Vec<String>; 2],
+}
+
+/// Cut into words. `numbers`: the words that are none count too.
+fn words(s: &str, numbers: bool) -> impl Iterator<Item = &str> {
+    s.split(move |c: char| !(c.is_alphabetic() || numbers && c.is_numeric()))
+        .filter(|w| !w.is_empty())
+}
+
+/// Many pages have lists without items: a name, "Remove", a name, "Remove".
+/// Are the same words beside both? More of them further away do not count: a
+/// button next door that now says "Added" is no longer a control just like it.
+fn same_beside(a: &[Vec<String>; 2], b: &[Vec<String>; 2], numbers: bool) -> bool {
+    let side =
+        |s: &'_ [String]| -> Vec<String> { s.iter().flat_map(|t| words(t, numbers)).map(str::to_string).collect() };
+    let mut met = a.iter().all(|s| side(s).is_empty());
+    let same = a.iter().zip(b).all(|(a, b)| {
+        let (a, b) = (side(a), side(b));
+        met |= !a.is_empty() && !b.is_empty();
+        a.iter().zip(&b).all(|(a, b)| a == b)
+    });
+    same && met
+}
+
+/// Can `a` be mistaken for `b`, by what they are and by the item they are in?
+fn alike(a: &TableEntry, b: &TableEntry) -> bool {
+    let kind = |e: &TableEntry| {
+        let e = &e.element;
+        (e.role.clone(), e.title.clone(), e.label.clone(), e.id.clone())
+    };
+    a.element.window == b.element.window && kind(a) == kind(b) && a.items == b.items
+}
+
+/// Is the element `live` now in another item than `planned` was? A list can
+/// put the same button in the same place for a different item. `before` and
+/// `now` are the whole tables. What was unknown when planned does not count.
+pub(crate) fn other_item(planned: &TableEntry, live: &TableEntry, before: &[TableEntry], now: &[TableEntry]) -> bool {
+    let unknown = |i: &Item| i.id.is_none() && i.text.is_empty();
+    let others = |all: &[TableEntry], one: &TableEntry| -> Vec<usize> {
+        let other = |e: &TableEntry| e.element.n != one.element.n && alike(e, one);
+        (0..all.len()).filter(|&i| other(&all[i])).collect()
+    };
+    let (were, are) = (others(before, planned), others(now, live));
+    if planned.items == live.items && !(were.is_empty() && are.is_empty()) {
+        // The items do not tell these controls apart, the words beside them may.
+        return !same_beside(&planned.beside, &live.beside, false)
+            || !same_beside(&planned.beside, &live.beside, true)
+                && (are.iter().any(|&i| same_beside(&planned.beside, &now[i].beside, true))
+                    || were.iter().any(|&i| same_beside(&before[i].beside, &live.beside, true)));
+    }
+    if planned.items == live.items || planned.items.iter().all(unknown) {
+        return false;
+    }
+    planned.items.len() != live.items.len()
+        || planned.items.iter().zip(&live.items).any(|(p, l)| {
+            (p.id.is_some() && p.id != l.id) || (!p.text.is_empty() && !words(&p.text, false).eq(words(&l.text, false)))
+        })
+        // Only numbers differ: a clock or a progress count in the same item,
+        // unless either item is seen in another place of the list.
+        || now.iter().any(|e| e.items == planned.items)
+        || before.iter().any(|e| e.items == live.items)
+}
+
+/// The names met from `n` on, up to a control just like it or 100 letters.
+fn beside<'a>(n: &AxNode, nodes: impl Iterator<Item = &'a AxNode>) -> Vec<String> {
+    fn name(n: &AxNode) -> Option<&str> {
+        let text = (n.role == "text").then_some(n.value.as_deref()).flatten();
+        n.title.as_deref().or(n.label.as_deref()).or(text)
+    }
+    fn kind(n: &AxNode) -> [Option<&str>; 4] {
+        [Some(&n.role), n.title.as_deref(), n.label.as_deref(), n.id.as_deref()]
+    }
+    let mut room = 100_usize;
+    let mut out = Vec::new();
+    // A web button has its own name again as a text in it.
+    for t in nodes
+        .take_while(|m| kind(m) != kind(n))
+        .filter_map(name)
+        .filter(|t| Some(*t) != name(n))
+    {
+        out.push(t.chars().take(DIALOG_LIMIT).collect());
+        room = room.saturating_sub(t.chars().count());
+        if room == 0 {
+            break;
+        }
+    }
+    out
 }
 
 pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<TableEntry>, bool) {
-    // Group, node, dialog text, layer, row ID, other window.
+    // Group, node, dialog text, layer, other window, items, place in `order`.
     type Found<'a> = Vec<(
         u8,
         &'a AxNode,
         Option<String>,
         Option<&'a str>,
         Option<&'a str>,
-        Option<&'a str>,
+        Vec<Item>,
+        usize,
     )>;
     let mut found: Found = Vec::new();
+    let mut order: Vec<Option<&AxNode>> = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
     #[allow(clippy::too_many_arguments)] // what a node takes from the ones around it
@@ -343,13 +454,16 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         frame: [u32; 2],
         dialog: Option<&str>,
         layer: Option<&'a str>,
-        row_id: Option<&'a str>,
+        items: &[Item],
         window: Option<&'a str>,
         out: &mut Found<'a>,
+        order: &mut Vec<Option<&'a AxNode>>,
     ) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
+        order.push(Some(n));
+        let at = order.len() - 1;
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
         let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let group = if CONTROLS.contains(&n.role.as_str()) {
@@ -359,34 +473,41 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         } else {
             None
         };
+        let with_own;
+        let items = if ITEMS.contains(&n.role.as_str()) {
+            let mut text = text_in(n, binding, true);
+            if text.chars().count() == DIALOG_LIMIT {
+                // Cut there, maybe inside a word: a longer number moves the cut.
+                text.truncate(text.rfind(' ').unwrap_or(text.len()));
+            }
+            let own = Item {
+                id: n.id.clone().filter(|id| !id.is_empty()),
+                text,
+            };
+            with_own = [items, &[own]].concat();
+            &with_own
+        } else {
+            items
+        };
         let layer = n.layer.as_deref().or(layer);
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), layer, row_id, window));
+            let dialog = dialog.map(str::to_string);
+            out.push((g, n, dialog, layer, window, items.to_vec(), at));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
-        let row_id = if n.role == "row" {
-            n.id.as_deref().filter(|id| !id.is_empty()).or(row_id)
-        } else {
-            row_id
-        };
         for c in &n.children {
-            walk(c, binding, frame, inner, layer, row_id, window, out);
+            walk(c, binding, frame, inner, layer, items, window, out, order);
+        }
+        if WRITTEN.contains(&n.role.as_str()) {
+            order[at + 1..].fill(None);
         }
     }
     for r in roots {
-        walk(
-            r,
-            binding,
-            frame,
-            None,
-            None,
-            None,
-            r.other_window.as_deref(),
-            &mut found,
-        );
+        let window = r.other_window.as_deref();
+        walk(r, binding, frame, None, None, &[], window, &mut found, &mut order);
     }
-    found.sort_by_key(|(g, n, _, layer, _, window)| {
+    found.sort_by_key(|(g, n, _, layer, window, ..)| {
         let place = (*g, n.rect[1], n.rect[0]);
         (layer.is_none(), *g == 2, window.is_some(), place)
     });
@@ -395,8 +516,16 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, layer, row_id, window))| TableEntry {
-            row_id: row_id.map(str::to_owned),
+        .map(|(i, (group, n, dialog, layer, window, items, at))| TableEntry {
+            items,
+            beside: if group == 2 {
+                Default::default()
+            } else {
+                [
+                    beside(n, order[..at].iter().rev().flatten().copied()),
+                    beside(n, order[at + 1..].iter().flatten().copied()),
+                ]
+            },
             element: AxElement {
                 n: Some(i as u32 + 1),
                 role: n.role.clone(),

@@ -752,8 +752,9 @@ fn numbered_button_rechecks_its_enclosing_row() {
 }
 
 #[test]
-fn nested_button_uses_the_nearest_row_with_an_id() {
-    for (inner_id, stale) in [(Some("child"), false), (None, true), (Some(""), true)] {
+fn nested_button_rechecks_the_rows_around_it() {
+    // An inner row's ID can be the same in every outer row.
+    for inner_id in [Some("child"), None, Some("")] {
         let (mut c, mut brain, h) = session(Mode::Background, true);
         let mut outer = item_row(Some("A"));
         outer.rect = [10, 80, 580, 100];
@@ -772,14 +773,166 @@ fn nested_button_uses_the_nearest_row_with_an_id() {
             json!([{"cmd_id":"c1", "line":"press #3", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":3}}]),
         );
         assert_eq!(h.ax_reads.borrow().len(), 2);
-        if stale {
-            assert_eq!(result[0]["error"], "stale_target", "inner ID {inner_id:?}");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(result[0]["observed"]["via"], "ax-press");
-            assert_eq!(h.acted.borrow().len(), 1);
+        assert_eq!(result[0]["error"], "stale_target", "inner ID {inner_id:?}");
+        assert!(h.acted.borrow().is_empty());
+    }
+}
+
+/// Items from the top down, each `(name, text in it)` with the same Remove button.
+fn items(role: &str, list: &[(&str, &str)]) -> Vec<AxNode> {
+    let part = |role: &str, title: &str, rect: [i64; 4]| AxNode {
+        role: role.into(),
+        ..button(title, rect, true)
+    };
+    let rows = list.iter().enumerate().map(|(i, (name, text))| {
+        let y = 100 + 40 * i as i64;
+        AxNode {
+            children: vec![
+                part("text", text, [30, y + 5, 200, 30]),
+                // A table's own cells are "cell" too, named after what is in them.
+                AxNode {
+                    children: vec![part("button", "Remove", [450, y + 5, 90, 30])],
+                    ..part("cell", "Remove", [440, y, 110, 40])
+                },
+            ],
+            ..part(role, name, [20, y, 550, 40])
+        }
+    });
+    rows.collect()
+}
+
+#[test]
+fn a_numbered_press_stays_with_the_item_it_was_planned_for() {
+    let (bob, ada) = (("Bob: invoice", ""), ("Ada: lunch", ""));
+    let (one, two, three) = (("Invoice 1", ""), ("Invoice 2", ""), ("Invoice 3", ""));
+    // Cut inside a word, one letter earlier with "10%".
+    let long = ["9%", "10%"].map(|n| format!("{n} {}", "word ".repeat(45)));
+    let one_more = [("Invoice 0", ""), one, two, three];
+    // The press is planned for the first item before; `pressed`: it still lands.
+    for (before, after, pressed) in [
+        (vec![bob, ada], vec![bob, ada], true),
+        (vec![bob], vec![ada, bob], false),
+        (vec![bob, ada], vec![ada], false),
+        (vec![bob], vec![ada], false),
+        // An item without a name of its own: the text in it tells.
+        (vec![("", "Bob")], vec![("", "Ada")], false),
+        (vec![("App.Mail", "Bob")], vec![("App.Mail", "Ada")], false),
+        // Only numbers changed: a count or a clock in the same item.
+        (vec![("file.zip", "43%")], vec![("file.zip", "44.5%")], true),
+        (vec![(&long[0], "")], vec![(&long[1], "")], true),
+        (
+            vec![("Bob, 2 min ago", ""), ada],
+            vec![("Bob, 3 min ago", ""), ada],
+            true,
+        ),
+        // Not so when the numbers tell the items apart and the list moved.
+        (vec![one, two, three], one_more.to_vec(), false),
+        (vec![one, two, three], vec![two, three], false),
+        // Nothing was known about the item: as before.
+        (vec![("", "")], vec![ada], true),
+    ] {
+        for role in ["row", "cell"] {
+            let (mut c, mut brain, h) = session(Mode::Background, true);
+            *h.tree.borrow_mut() = items(role, &before);
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            let table = brain.expect("ax.elements");
+            let elements = table["elements"].as_array().unwrap();
+            let remove = elements.iter().find(|e| e["role"] == "button").unwrap();
+            assert_eq!(remove["y"], 105);
+            let n = &remove["n"];
+            *h.tree.borrow_mut() = items(role, &after);
+            let result = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id": "c1", "line": format!("press #{n}"), "frame_seq": 1, "mode": "background",
+                        "element": {"table": "t1", "n": n}}]),
+            );
+            let error = if pressed { Value::Null } else { json!("stale_target") };
+            assert_eq!(result[0]["error"], error, "{role}: {before:?} -> {after:?}");
+            assert_eq!(h.acted.borrow().len(), usize::from(pressed));
         }
     }
+}
+
+#[test]
+fn a_numbered_press_lands_while_a_number_in_its_item_keeps_changing() {
+    let other: Vec<AxNode> = (0..160)
+        .map(|i| {
+            let mut text = button(&format!("line {i}"), [10, 1 + i / 2, 5, 5], true);
+            text.role = "text".into();
+            text
+        })
+        .collect();
+    // With and without the count among the elements the model is given.
+    for more in [vec![], other] {
+        let screen = |n: usize| [items("row", &[("Bob", &format!("{n} unread"))]), more.clone()].concat();
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.tree.borrow_mut() = screen(9);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        let elements = table["elements"].as_array().unwrap();
+        let n = &elements.iter().find(|e| e["role"] == "button").unwrap()["n"];
+        // The model needs 20 pictures to answer.
+        for i in 10..30 {
+            *h.tree.borrow_mut() = screen(i);
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            brain.expect("ax.elements");
+        }
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": format!("press #{n}"), "frame_seq": 21, "mode": "background",
+                    "element": {"table": table["table"], "n": n}}]),
+        );
+        assert_eq!(result[0]["error"], Value::Null, "{} elements", elements.len());
+        assert_eq!(h.acted.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn a_numbered_press_is_refused_when_the_button_left_its_item() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let row = item_row(Some("A"));
+    h.tree.borrow_mut().push(row.clone());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    // The same button, in no item any more.
+    *h.tree.borrow_mut() = row.children;
+    let result = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":2}}]),
+    );
+    assert_eq!(result[0]["error"], "stale_target");
+    assert!(h.acted.borrow().is_empty());
+}
+
+#[test]
+fn a_branch_that_opens_does_not_change_the_tree_item_above_it() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut branch = item_row(None);
+    h.tree.borrow_mut().push(branch.clone());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let mut inner = items("row", &[("Inner", "text")]);
+    branch.children.append(&mut inner);
+    h.tree.borrow_mut()[0] = branch;
+    let result = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":2}}]),
+    );
+    assert_eq!(result[0]["observed"]["via"], "ax-press");
 }
 
 #[test]
@@ -2816,4 +2969,177 @@ fn a_closed_app_other_modes_and_a_second_window_are_not_held() {
     press["mode"] = json!("drive");
     command(&mut brain, &mut c, json!([press]));
     assert_eq!(c.frames_held(), None);
+}
+
+/// A page's list without items. Each part of `list` is a text, or a button when
+/// it starts with "@"; the parts of one entry stand side by side.
+fn page(list: &[&[&str]]) -> Vec<AxNode> {
+    let mut all = vec![];
+    for (i, entry) in list.iter().enumerate() {
+        for (k, part) in entry.iter().enumerate() {
+            let rect = [20 + 110 * k as i64, 100 + 40 * i as i64, 100, 30];
+            all.push(match part.strip_prefix('@') {
+                // A web button has its name in it as a text once more.
+                Some(name) => AxNode {
+                    children: vec![AxNode {
+                        role: "text".into(),
+                        ..button(name, rect, true)
+                    }],
+                    ..button(name, rect, true)
+                },
+                None => AxNode {
+                    role: "text".into(),
+                    ..button(part, rect, true)
+                },
+            });
+        }
+    }
+    all
+}
+
+#[test]
+fn our_own_text_beside_a_button_does_not_make_it_another_one() {
+    // Posts, each with a comment box and a button, as rows and without.
+    let posts = |written: &str, rows: bool| -> Vec<AxNode> {
+        let mut all = page(&[&["Ada's post", "@Send"], &["Bob's post", "@Send"]]);
+        let mut comment = button("Comment", [240, 100, 100, 30], true);
+        comment.role = "field".into();
+        comment.value = Some(written.into());
+        // A web box has what is written in it as a text of its own.
+        comment.children = vec![AxNode {
+            role: "text".into(),
+            ..button(written, [240, 100, 100, 30], true)
+        }];
+        all.insert(1, comment);
+        if !rows {
+            return all;
+        }
+        let row = |children: Vec<AxNode>, y: i64| AxNode {
+            role: "row".into(),
+            title: None,
+            children,
+            ..button("", [20, y, 400, 40], true)
+        };
+        let bob = all.split_off(3);
+        vec![row(all, 95), row(bob, 135)]
+    };
+    for rows in [false, true] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.tree.borrow_mut() = posts("", rows);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        let elements = table["elements"].as_array().unwrap();
+        let send = &elements.iter().find(|e| e["title"] == "Send").unwrap()["n"];
+        *h.tree.borrow_mut() = posts("Congratulations", rows);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": format!("press #{send}"), "frame_seq": 1, "mode": "background",
+                    "element": {"table": "t1", "n": send}}]),
+        );
+        assert_eq!(result[0]["error"], Value::Null, "rows: {rows}");
+    }
+}
+
+#[test]
+fn a_numbered_press_in_a_list_without_items_stays_with_its_entry() {
+    let (milk, bread, eggs): (&[&str], &[&str], &[&str]) =
+        (&["Milk", "@Remove"], &["Bread", "@Remove"], &["Eggs", "@Remove"]);
+    let (head, foot): (&[&str], &[&str]) = (&["Cart"], &["Total"]);
+    // The press is planned for the `n`th such button before; `pressed`: it still lands.
+    for (n, before, after, pressed) in [
+        (1, vec![head, milk, bread, foot], vec![head, milk, bread, foot], true),
+        // "Remove the first two": the first is gone, the third moved up.
+        (
+            1,
+            vec![head, milk, bread, eggs, foot],
+            vec![head, bread, eggs, foot],
+            false,
+        ),
+        (
+            0,
+            vec![head, milk, bread, foot],
+            vec![head, eggs, milk, bread, foot],
+            false,
+        ),
+        // One was in the list, a second came in on top.
+        (0, vec![milk], vec![eggs, milk], false),
+        // The last one, and one more below it.
+        (1, vec![head, milk, bread], vec![head, milk, bread, eggs], true),
+        // The name behind the button.
+        (
+            1,
+            vec![&["@Done", "Milk"], &["@Done", "Bread"], &["@Done", "Eggs"]],
+            vec![&["@Done", "Bread"], &["@Done", "Eggs"]],
+            false,
+        ),
+        (
+            0,
+            vec![head, &["@Done", "Milk"], &["@Done", "Bread"]],
+            vec![head, &["@Done", "Eggs"], &["@Done", "Milk"], &["@Done", "Bread"]],
+            false,
+        ),
+        // The button above says something else once it was pressed.
+        (
+            0,
+            vec![&["Shirt", "@Follow", "@Add"], &["Hat", "@Add"], &["Cap", "@Add"]],
+            vec![&["Shirt", "@Following", "@Add"], &["Hat", "@Add"], &["Cap", "@Add"]],
+            false,
+        ),
+        (
+            1,
+            vec![&["Shirt", "@Add"], &["Hat", "@Add"], &["Cap", "@Add"]],
+            vec![&["Shirt", "@Added"], &["Hat", "@Add"], &["Cap", "@Add"]],
+            true,
+        ),
+        // Only numbers changed: a price or a clock in the same entry.
+        (
+            1,
+            vec![milk, &["Bread", "2 min ago", "@Remove"]],
+            vec![milk, &["Bread", "3 min ago", "@Remove"]],
+            true,
+        ),
+        // Not so when the numbers tell the entries apart and the list moved.
+        (
+            0,
+            vec![&["Invoice 1", "@Pay"], &["Invoice 2", "@Pay"], &["Invoice 3", "@Pay"]],
+            vec![&["Invoice 2", "@Pay"], &["Invoice 3", "@Pay"]],
+            false,
+        ),
+        // No words beside them: as before.
+        (0, vec![&["@Up"], &["@Up"]], vec![&["@Up"], &["@Up"]], true),
+        // The only button of its kind is not asked where it stands.
+        (0, vec![&["Draft saved", "@Send"]], vec![&["Saving", "@Send"]], true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.tree.borrow_mut() = page(&before);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        let last = before
+            .iter()
+            .flat_map(|e| e.iter())
+            .filter_map(|p| p.strip_prefix('@'))
+            .next_back()
+            .unwrap();
+        let elements = table["elements"].as_array().unwrap();
+        let e = elements
+            .iter()
+            .filter(|e| e["role"] == "button" && e["title"] == last)
+            .nth(n)
+            .unwrap();
+        *h.tree.borrow_mut() = page(&after);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": format!("press #{}", e["n"]), "frame_seq": 1, "mode": "background",
+                    "element": {"table": "t1", "n": e["n"]}}]),
+        );
+        let error = if pressed { Value::Null } else { json!("stale_target") };
+        assert_eq!(result[0]["error"], error, "{n}: {before:?} -> {after:?}");
+        assert_eq!(h.acted.borrow().len(), usize::from(pressed));
+    }
 }

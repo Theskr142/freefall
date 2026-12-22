@@ -1204,19 +1204,19 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let mut live = now.into_iter().filter(|e| same(&e.element));
-        let found = live.next().ok_or("stale_target")?;
+        let mut lives = now.iter().filter(|e| same(&e.element));
+        let live = lives.next().ok_or("stale_target")?;
         // A row has to name one control. Twins with the same role, names and
         // frame cannot be told apart, in the table the planner read or on
         // this re-read, so the line is refused before anything is acted on.
-        if live.next().is_some() || table.entries.iter().filter(|e| same(&e.element)).count() > 1 {
+        if lives.next().is_some() || table.entries.iter().filter(|e| same(&e.element)).count() > 1 {
             return Err("off_target_element: more than one element matches".into());
         }
         // A list can reuse the same button and bounds for a different item.
-        if planned.row_id.is_some() && planned.row_id != found.row_id {
+        if privacy::other_item(planned, live, &table.entries, &now) {
             return Err("stale_target".into());
         }
-        let current = found.element;
+        let current = live.element.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
