@@ -359,8 +359,10 @@ def _ended_early(timing, parser: LineParser, mouse_held: bool = False, rejected:
     """The reply did not end normally (no stop event, or one for another
     reason than a finished reply), and the unfinished last line in `parser`
     would act: a command that changes something, or a `move` while a mouse
-    button is held, which extends the drag. Parsed on a copy, so the real
-    parser's line count and prose stay as they are when the line does not run.
+    button is held, which extends the drag. A `done` or `say` ends the run, so
+    it also needs its closing quote: `done` may be the start of `done "..."`.
+    Parsed on a copy, so the real parser's line count and prose stay as they
+    are when the line does not run.
 
     When the service stopped the reply for its content, also a line that would
     not run anyway and be quoted back to the model as rejected (a filter often
@@ -370,6 +372,8 @@ def _ended_early(timing, parser: LineParser, mouse_held: bool = False, rejected:
     probe = replace(parser, prose=[])
     for p in probe.flush():
         if isinstance(p, Command) and (p.verb in MUTATING or p.verb == "move" and mouse_held):
+            return True
+        if isinstance(p, Command) and p.verb in ("done", "say") and parser.buffer.strip()[-1] not in "\"'”’":
             return True
         if not timing.may_resend and (rejected or isinstance(p, Rejected)):
             return True
@@ -1986,7 +1990,7 @@ class Brain:
                     # been cut anywhere, so an unfinished last line that acts
                     # does not run (`click #1` could be `click #12`). A reply
                     # that finished still runs a last line without a newline,
-                    # and so do `done` and `say` here.
+                    # and so do a `done` and a `say` with a closed quote here.
                     cut = parser.buffer.strip()
                     parser.buffer = ""
                     self.print(f"reply ended early: {cut[:80]!r} did not run")

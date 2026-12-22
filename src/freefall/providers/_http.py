@@ -94,9 +94,9 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
-    saw_data = False
+    saw_data = done = False
     async for line in resp.aiter_lines():
         if not line:
             yield None
@@ -106,12 +106,16 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                done = True
                 break
             yield data
     if not saw_data:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
         raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
     yield None
+    # After the last event: it may still bring the stop reason.
+    if done and timing:
+        timing.mark_end()
 
 
 def model_not_found_hint(model_spec: str) -> str:
@@ -151,7 +155,7 @@ async def sse_json(
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        async for data in _sse_data(resp, timing):
             if data is None:
                 if not pending:
                     continue

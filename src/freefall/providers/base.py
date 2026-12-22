@@ -185,7 +185,7 @@ class StreamTiming:
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
     # Whether the reply ended normally: its stop event arrived with a normal
-    # reason (see FINISHED_REASONS). None: this adapter does not track it, or
+    # reason (see FINISHED_REASONS), or `[DONE]` arrived and no reason did. None: this adapter does not track it, or
     # raises on a missing one itself. False: the stream closed without one, or
     # the reply was stopped for another reason (a content filter, an aborted
     # request), so the loop does not run an unfinished last line that acts.
@@ -198,6 +198,12 @@ class StreamTiming:
             self.stop_reason = reason
             if reason in FINISHED_REASONS:
                 self.finished = True
+
+    def mark_end(self) -> None:
+        """The stream sent its own end marker, `[DONE]`. A server that sends no
+        stop reason ends a finished reply this way; a reason it did send wins."""
+        if self.finished is False and self.stop_reason is None:
+            self.finished = True
 
     @property
     def may_resend(self) -> bool:
