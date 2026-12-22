@@ -2,6 +2,7 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 pub mod apps;
+pub mod ask_window;
 pub mod audio;
 pub mod awake;
 pub mod ax;
@@ -12,6 +13,7 @@ pub mod monitor;
 pub mod paint;
 pub mod probe;
 pub mod question;
+pub mod speak;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

@@ -225,15 +225,16 @@ fn a_microphone_that_fails_while_talking_starts_nothing_and_says_why() {
     assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
 }
 
-/// A talk that gets `line` on its input after 200 ms.
-fn talk_until(line: &str) -> Run {
+/// A talk that gets `lines` on its input after 200 ms.
+fn talk_until(lines: &[&str]) -> Run {
     let (tx, rx) = channel();
-    let (start, mut line) = (Instant::now(), Some(line.to_string()));
+    let start = Instant::now();
+    let mut lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
     let source: voice::AudioSource = Box::new(move || {
-        if start.elapsed() >= Duration::from_millis(200)
-            && let Some(line) = line.take()
-        {
-            tx.send(line).unwrap();
+        if start.elapsed() >= Duration::from_millis(200) {
+            for line in lines.drain(..) {
+                tx.send(line).unwrap();
+            }
         }
         let samples = vec![1000; 480];
         Ok(voice::Chunk { samples, done: false })
@@ -248,17 +249,20 @@ fn talk_until(line: &str) -> Run {
 
 #[test]
 fn a_talk_the_user_sends_starts_a_task() {
-    let run = talk_until("");
+    let run = talk_until(&[""]);
     assert_eq!(run.result, Ok(()), "{:?}", run.lines);
     assert!(run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
 }
 
 #[test]
 fn a_talk_whose_launcher_went_away_starts_nothing_and_says_why() {
-    let run = talk_until(voice::END);
-    let error = run.result.unwrap_err();
-    assert!(error.contains("nothing was started"), "{error}");
-    assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+    // A late answer to a question that is gone does not send the talk either.
+    for lines in [&[voice::END][..], &["answer k_1 yes", voice::END]] {
+        let run = talk_until(lines);
+        let error = run.result.unwrap_err();
+        assert!(error.contains("nothing was started"), "{error}");
+        assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+    }
 }
 
 #[test]

@@ -28,6 +28,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod open_app;
+pub mod question;
 pub mod runs;
 pub mod starts;
 pub mod tray;
@@ -58,6 +59,11 @@ pub fn disclosure(a: &Args) -> String {
         format!("{what} and your microphone (Live)")
     } else if a.voice == Some(freefall_client_core::runner::Voice::Mic) {
         format!("{what} and your microphone until you press Enter")
+    } else {
+        what
+    };
+    let what = if a.ask_aloud {
+        format!("{what}, and your microphone while it waits for your answer to a question,")
     } else {
         what
     };
@@ -338,6 +344,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         guide_apps: (a.mode == freefall_client_core::protocol::Mode::Guide)
             .then(win::apps::for_guide)
             .flatten(),
+        // The voice is made at the first question, the microphone opens after it.
+        answers: a.ask_aloud.then(|| {
+            let voice = Box::new(win::speak::Voice::default());
+            freefall_client_core::spoken::Answers::new(voice, Box::new(win::audio::open_mic))
+        }),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -379,6 +390,18 @@ mod tests {
         assert!(disclosure(&talk).contains("your microphone until you press Enter"));
         let live = runner::parse_args(&["--live".to_string()]).unwrap();
         assert!(disclosure(&live).contains("your microphone (Live)"));
+        assert!(!disclosure(&talk).contains("your answer"));
+        let asks = [
+            "--tray-asks",
+            "--mode",
+            "background",
+            "--private",
+            "notepad",
+            "--text",
+            "hi",
+        ]
+        .map(String::from);
+        assert!(disclosure(&runner::parse_args(&asks).unwrap()).contains("while it waits for your answer"));
     }
 
     #[test]

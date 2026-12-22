@@ -35,7 +35,9 @@ freefall-windows --list-apps     # local executable names for --private
   same as for `--open` below. It opens nothing with `--private`, or while
   Freefall runs as administrator.
 - **Confirmations** are all denied in this community build, and
-  `--confirm ask` is refused.
+  `--confirm ask` and `--ask-aloud` (questions read aloud and answered by
+  voice) are refused. The tray can ask in Background mode, when you turn that
+  on in its Settings.
 
 If a dry-run reports `bad_command: interrupted by the user`, look for a
 line such as `dry-run: a mouse click interrupted the preview`. The input
@@ -143,11 +145,22 @@ would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Shift+Space) records from the moment the status says
 Listening until it is pressed again, which sends it. Nothing else sends it:
 after 110 s it is dropped. When another program has that key, a notice says
-so; Talk is in the icon's menu too. "Open an app" in that menu lists the apps
-`--open` knows that are on this PC, and asks before it opens one; Enter alone
-answers Cancel. It needs no brain and no model. Live runs until it is pressed again; Drive is not
+so; Talk is in the icon's menu too. While the tray runs, that key does not
+reach other programs: Word uses it for a space that keeps two words on one
+line, VS Code to show a function's parameters. "Open an app" in that menu
+lists the apps `--open` knows that are on this PC, and asks before it opens
+one; Enter alone answers Cancel. It needs no brain and no model. Live runs
+until it is pressed again; Drive is not
 offered; each confirmation the brain asks for is denied, as in the headless
-client. Settings also hold the Live model and its key, and the speech-to-text
+client, until you turn on Background questions in Settings. Then, in Background
+mode, what you asked Freefall to send goes out by itself after a few seconds,
+and it asks you before other steps that need a yes. A small window in the
+corner says what will happen and Freefall reads it aloud. Say yes or no, or
+use its buttons. It never takes the keyboard: to answer with the keys, choose
+"Answer the question" in the icon's menu. Nothing goes by itself while the
+window is covered, the PC is locked or your pointer is in the window, unless
+you heard the question to its end and the microphone is on. No answer means
+no. Settings also hold the Live model and its key, and the speech-to-text
 for Talk. For a follow-up ("April" after "March or April?") the tray sends
 your last three requests and Freefall's answers along with the next one, and
 the dialog says so. They are kept in its memory only, for 30 minutes at most,

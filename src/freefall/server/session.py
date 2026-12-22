@@ -21,6 +21,7 @@ from ..act.keys import MODIFIERS, normalize_key
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.answer import HINTS, AnswerEar
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
@@ -39,6 +40,7 @@ from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety.gate import UserWait
 from ..safety import egress
+from ..safety import order as orders
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
@@ -376,6 +378,15 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # The question that waits for the user, (confirm_id, its kind), and what
+        # hears a spoken answer to it (hear_answer).
+        self.question = None
+        self.ear = self.ear_task = None
+        self.ear_open = False  # the microphone is open for a question, not for push to talk
+        # The one send the user's own words ask for (safety/order.py), until it
+        # is used, the user says anything else or the task ends (as_ordered).
+        self.order = None
+        self.typed_box = None  # the element the last command typed into, if that is what it did
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -597,7 +608,14 @@ class Session:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
             return
+        if kind == 2 and self.ear_open:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            if self.ear is not None:
+                self.ear.feed(payload)
+            return
         if kind == 2:
+            self.order = None  # the user is saying something else
             if len(payload) % 2:
                 self.drop_audio()
                 raise ValueError("invalid PCM16")
@@ -675,6 +693,60 @@ class Session:
             self.early.cancel()
             self.early = None
 
+    async def hear_answer(self, key):
+        """The client has read the question `key` out and opened the microphone
+        for its answer (confirm.listen, capability voice.answer). Until its
+        input.audio.end the sound belongs to the question: written down on this
+        computer or not at all, and never push to talk."""
+        if "voice.answer" not in self.capabilities:
+            raise ValueError("confirm.listen needs the voice.answer capability")
+        self.close_ear()
+        self.drop_audio()
+        self.ear_open = True
+        if self.question is None or self.question[0] != key or self.live is not None:
+            return  # it closed meanwhile, or Live is on: what comes after that is dropped
+        local = voice_stays_local(self.cfg) or split_spec(self.cfg.stt)[0] == "fake"
+        spec = self.cfg.stt if local else local_speech.downloaded()
+        if spec is None:
+            # Not a say: the client would read it out and ask to be heard again.
+            await self.emit(
+                "error", code="voice_answer", message="There is no speech model on this computer. Type the answer."
+            )
+            return
+
+        async def transcribe(pcm):
+            try:
+                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+            except Exception as exc:
+                self.last_error = f"spoken answer: {type(exc).__name__}: {exc}"[:300]
+                return ""
+
+        self.ear = AnswerEar(transcribe, self.question[1])
+        self.ear_task = asyncio.create_task(self.take_answer(key, self.ear))
+
+    async def take_answer(self, key, ear):
+        answer = await ear.answer()
+        # Closed first: a stop below must not cancel itself, and after a hint the
+        # client opens the microphone again once it has read the hint out.
+        self.ear = self.ear_task = None
+        if answer == "hint":
+            await self.emit("say", text=HINTS[ear.kind])
+            return
+        if answer != "yes":
+            self.order = None  # also when the question has just gone ahead by itself
+        self.resolve(key, answer == "yes")
+        if answer == "stop":
+            await self.stop()
+
+    def speaking(self) -> bool:
+        """Somebody has said something, or just begun to, while the question is open."""
+        return self.ear is not None and bool(self.ear.pieces or self.ear.begun)
+
+    def close_ear(self):
+        task, self.ear, self.ear_task = self.ear_task, None, None
+        if task is not None:
+            task.cancel()
+
     def feed_early(self, payload):
         if self.early is None:
             try:
@@ -740,7 +812,7 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                await self.start(text, user=True, own=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -843,7 +915,14 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "confirm.listen":
+                await self.hear_answer(d["confirm_id"])
             case "input.audio.end":
+                if self.ear_open:
+                    self.ear_open = False
+                    self.close_ear()
+                    return
+                self.order = None
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
@@ -870,6 +949,7 @@ class Session:
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
+                self.order = None  # also when this request is refused below
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
                     raise ValueError("invalid replay flag")
@@ -890,7 +970,7 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    await self.start(d["text"], user=not replay, own=not (replay or required))
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -923,6 +1003,8 @@ class Session:
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
                         self.resolve(current, r)
             case "confirm.reply":
+                if self.speaking():
+                    self.order = None  # they were saying something while it went ahead
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
@@ -1196,10 +1278,14 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
-        """user=True only for tasks the user started in the app (typed, spoken,
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, own=False):
+        """own=True only for words the user typed or said just now, in this
+        request: only those can order a send (as_ordered).
+
+        user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        self.order = None
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1246,10 +1332,50 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.typed_box = None
+        self.order = orders.order(text) if own and not routine and self.takes_orders else None
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    @property
+    def takes_orders(self):
+        """Does "text Sarah that I am late" need no yes for its send? Only on
+        Windows, in Background in one app, and only when the app that started
+        this brain says so for this session (its own setting, off)."""
+        return (
+            "send.asked" in self.capabilities
+            and self.owner
+            and self.mode == "background"
+            and self.platform == "windows"
+            and self.private_capture
+            and self.live is None
+        )
+
+    async def as_ordered(self, button):
+        """The Fit when a press on `button` is the send the user asked for,
+        read from the app now, else None. The gate asks for it before the
+        question and again before the press (dispatch.WireGate.ask)."""
+        o, box = self.order, self.typed_box
+        if o is None or box is None or not self.takes_orders:
+            return None
+        elements = await self.ax_query()
+        if elements is None or self.order is not o or not self.takes_orders:
+            return None
+        return orders.fit(o, self.target_app, button, box, elements) or None
+
+    async def text_to_send(self, button):
+        """What a question about a send adds: `, Message Sarah: "I am late"`.
+        A client compares the box's words with the end of the question before
+        it runs the line. "" when the app does not show one text to send."""
+        if "ax.query" not in self.capabilities or not self.private_capture:
+            return ""
+        try:
+            return orders.beside(button, self.typed_box, await self.ax_query() or [])
+        except Exception as exc:  # what the client sent cannot be read
+            self.last_error = f"text to send: {type(exc).__name__}: {exc}"[:300]
+            return ""
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1324,7 +1450,7 @@ class Session:
             return
         self.stopped.add(t.id)
         self.tasks.done(t.id)
-        self.current = None
+        self.current = self.order = None
         with suppress(Exception):  # a disconnected client must not mask cancellation
             await self.label("Listening")
             await self.publish_tasks()
@@ -1409,7 +1535,7 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
-        self.current = None
+        self.current = self.order = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
@@ -1843,6 +1969,7 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
+        self.order = None
         try:
             cancelled = []
             tools = []
