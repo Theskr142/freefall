@@ -1,6 +1,6 @@
 """Instant commands: a small English grammar matched before any model call.
 
-    open <app or folder>       -> open "<name>"
+    open [up] <app or folder>  -> open "<name>"
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
@@ -54,6 +54,9 @@ _TASKY = re.compile(
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+# "open up Chrome" is "open Chrome", and "open it up" is "open it". A capital
+# Up may begin a name ("open Up Next"), so it stays.
+_OPEN_UP = re.compile(r"^(open)\s+(?:(it)\s+up\b|(?-i:up)(?=\s))", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
@@ -211,6 +214,7 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    request = _OPEN_UP.sub(r"\1 \2", request)
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
