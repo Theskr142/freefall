@@ -930,3 +930,122 @@ fn the_guide_question_opens_on_cancel_and_goes_away_with_a_stop() {
         });
     }
 }
+
+#[test]
+fn background_mouse_and_wheel_reach_occluded_target_window() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+
+    win::init().unwrap();
+    let target_fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        if let Ok(t) = win::find_target("freefall-fixture")
+            && t.pid == target_fx.pid
+        {
+            break t;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "target fixture (pid={}) not found",
+            target_fx.pid
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    // Start a second fixture at the exact same position so it covers target_fx.
+    let cover_fx = fixture();
+    let mut b = win::backends(Some(target), true).unwrap();
+
+    // Locate the target's "Press me" button in global physical pixels (DPI-independent).
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let frame = [bounds[2].round() as u32, bounds[3].round() as u32];
+    let tree = b.ax.tree(target, bounds, frame).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, frame);
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .unwrap_or_else(|| panic!("no button in {table:?}"));
+    let bx = bounds[0] + button.x as f64 + button.w as f64 / 2.0;
+    let by = bounds[1] + button.y as f64 + button.h as f64 / 2.0;
+
+    // Wait until cover_fx is actually on top at the button's screen point.
+    let occlude_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut top_pid = 0u32;
+        // SAFETY: plain read-only hit test on screen coordinates.
+        unsafe {
+            let h = WindowFromPoint(POINT {
+                x: bx.floor() as i32,
+                y: by.floor() as i32,
+            });
+            GetWindowThreadProcessId(h, Some(&mut top_pid));
+        }
+        if top_pid == cover_fx.pid {
+            break;
+        }
+        assert!(
+            Instant::now() < occlude_deadline,
+            "cover fixture (pid={}) did not cover target button at ({bx}, {by}); top pid={top_pid}",
+            cover_fx.pid
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Background click must reach target_fx behind cover_fx without clicking cover_fx.
+    let click = [
+        PlannedEvent::MouseMove { x: bx, y: by },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    assert_eq!(
+        b.input.post(&click, Mode::Background, Some(target)).unwrap(),
+        "pid-events"
+    );
+    let pressed = target_fx
+        .out
+        .recv_timeout(Duration::from_secs(5))
+        .expect("occluded target fixture saw no press");
+    assert_eq!(pressed, "pressed name=");
+    assert!(
+        cover_fx.out.recv_timeout(Duration::from_millis(200)).is_err(),
+        "covering fixture must not receive the background click"
+    );
+
+    // Background wheel at the occluded point also routes to target_fx without reaching cover_fx.
+    let wheel = [
+        PlannedEvent::MouseMove { x: bx, y: by },
+        PlannedEvent::Scroll { dx: 0, dy: -1 },
+    ];
+    assert_eq!(
+        b.input.post(&wheel, Mode::Background, Some(target)).unwrap(),
+        "pid-events"
+    );
+    let wheeled = target_fx
+        .out
+        .recv_timeout(Duration::from_secs(5))
+        .expect("occluded target fixture saw no wheel");
+    assert_eq!(wheeled, "wheel delta=-120");
+    assert!(
+        cover_fx.out.recv_timeout(Duration::from_millis(200)).is_err(),
+        "covering fixture must not receive the background wheel"
+    );
+
+    // A point outside the target's window is still refused.
+    let away = [
+        PlannedEvent::MouseMove { x: 5.0, y: 5.0 },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    assert!(
+        b.input
+            .post(&away, Mode::Background, Some(target))
+            .unwrap_err()
+            .contains("off_target_window")
+    );
+}

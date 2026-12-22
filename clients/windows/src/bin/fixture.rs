@@ -2,9 +2,10 @@
 //! (no title bar, so its accessibility tree holds only these controls) with
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
-//! the button, and exits by itself after two minutes. With `--dialog` it also
-//! opens a dialog that belongs to that window and reaches past its right edge;
-//! `--affinity=N` then gives that dialog this `SetWindowDisplayAffinity`.
+//! the button, `wheel delta=N` on vertical mouse-wheel events, and exits by
+//! itself after two minutes. With `--dialog` it also opens a dialog that
+//! belongs to that window and reaches past its right edge; `--affinity=N`
+//! then gives that dialog this `SetWindowDisplayAffinity`.
 
 #[cfg(not(windows))]
 fn main() {
@@ -31,8 +32,8 @@ mod app {
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
         RegisterClassW, SW_SHOW, SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
-        WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER,
-        WS_CAPTION, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_MOUSEWHEEL, WM_TIMER,
+        WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -61,6 +62,12 @@ mod app {
                 if (wparam.0 & 0xFFFF) as i32 == BUTTON_ID && ((wparam.0 >> 16) & 0xFFFF) as u32 == BN_CLICKED =>
             {
                 println!("pressed name={}", text(hwnd, NAME_ID));
+                let _ = std::io::stdout().flush();
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                println!("wheel delta={delta}");
                 let _ = std::io::stdout().flush();
                 LRESULT(0)
             }

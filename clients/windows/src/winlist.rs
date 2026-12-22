@@ -178,6 +178,24 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
+/// The target's topmost on-screen window containing `(x, y)` (global
+/// physical pixels), ignoring other apps' windows in front of it.
+/// Background mouse and wheel messages go to this window even when another
+/// app covers it.
+pub fn window_at(windows: &[(isize, WindowInfo)], binding: TargetBinding, x: f64, y: f64) -> Option<isize> {
+    windows
+        .iter()
+        .find(|(_, w)| {
+            w.owner == binding
+                && w.on_screen
+                && x >= w.rect[0]
+                && x < w.rect[0] + w.rect[2]
+                && y >= w.rect[1]
+                && y < w.rect[1] + w.rect[3]
+        })
+        .map(|(h, _)| *h)
+}
+
 /// The first non-null window of `candidates` (focus, caret, active), else
 /// `fallback` (the target's topmost window). Background keys go there.
 pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
@@ -812,6 +830,33 @@ mod tests {
             .collect();
         let image = |pid: u32| images[pid as usize].map(String::from);
         assert!(private_app_names(&raw_windows, &|_| Some(1), &image).is_empty());
+    }
+
+    #[test]
+    fn background_hit_test_finds_occluded_target_and_respects_target_z_order() {
+        let me = TargetBinding { pid: 10, start_time: 1 };
+        let other = TargetBinding { pid: 11, start_time: 1 };
+        let reused = TargetBinding { pid: 10, start_time: 2 };
+        let win = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
+        // Topmost first: another app's window covers everything, then an
+        // off-screen window of the target, then two overlapping target windows.
+        let list = vec![
+            (99, win(other, [0.0, 0.0, 500.0, 500.0], true)),
+            (98, win(reused, [0.0, 0.0, 500.0, 500.0], true)),
+            (1, win(me, [10.0, 10.0, 200.0, 200.0], false)),
+            (2, win(me, [50.0, 50.0, 100.0, 100.0], true)),
+            (3, win(me, [10.0, 10.0, 200.0, 200.0], true)),
+        ];
+        // Covered by `other` and `reused`, still resolves the target's topmost window at the point.
+        assert_eq!(window_at(&list, me, 75.0, 75.0), Some(2));
+        // Outside window 2, inside window 3.
+        assert_eq!(window_at(&list, me, 20.0, 20.0), Some(3));
+        // Half-open bounds: top-left inclusive, bottom-right exclusive.
+        assert_eq!(window_at(&list, me, 10.0, 10.0), Some(3));
+        assert_eq!(window_at(&list, me, 210.0, 210.0), None);
+        // Outside all target windows and non-finite points return None.
+        assert_eq!(window_at(&list, me, 400.0, 400.0), None);
+        assert_eq!(window_at(&list, me, f64::NAN, 75.0), None);
     }
 
     #[test]
