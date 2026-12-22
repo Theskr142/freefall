@@ -90,7 +90,8 @@ class ProviderError(RuntimeError):
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
 # not retried. 529 is Anthropic's "overloaded".
-BLIP_STATUS = frozenset({500, 502, 503, 504, 529})
+# A 429 counts for callers with one retry; the brain waits longer (limit_delay).
+BLIP_STATUS = frozenset({429, 500, 502, 503, 504, 529})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 # A limit of so many requests a minute (free models, new accounts): the turn

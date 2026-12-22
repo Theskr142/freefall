@@ -263,14 +263,14 @@ def test_the_wait_does_not_use_up_the_tasks_time():
     assert _clicks(backend) == 1
 
 
-def in_the_app(*replies, wait, **cfg):
+def in_the_app(*replies, wait, model=Planner, **cfg):
     """The task as the app runs it, with a limit of its own around it."""
 
     async def go():
         session = Session(Config(**cfg))
         session.emit = AsyncMock()
         brain, _, backend, _ = _live("", decider=FakeDecider({"risk": 0, "step_done": 0.99}), max_turns=4)
-        brain.provider = Planner(*replies)
+        brain.provider = model(*replies)
         brain.executor.s = session
         brain.gate.user_wait = session.user_wait  # as WireGate has it
         brain._waits_for_model = lambda s: SessionBrain._waits_for_model(brain, s)
@@ -299,10 +299,18 @@ def test_the_wait_does_not_use_up_the_tasks_time_in_the_app():
 
 
 def test_control_the_task_in_the_app_still_has_its_time_limit():
-    async def much_longer_than_said(s):
-        await asyncio.sleep(30)
+    class NeverAnswers(Planner):
+        """Half a line, and then nothing more."""
 
-    state, clicks, told = in_the_app(busy(), "click 1 1\n", wait=much_longer_than_said, max_seconds=0.3)
+        async def stream(self, messages, *a, **kw):
+            async for part in super().stream(messages, *a, **kw):
+                yield part
+            await asyncio.sleep(30)
+
+    async def as_long_as_said(s):
+        await asyncio.sleep(0.05)
+
+    state, clicks, told = in_the_app(busy(), "click 1 1", wait=as_long_as_said, model=NeverAnswers, max_seconds=0.3)
     assert (state, clicks) == ("stopped", 0)
     assert told == [call("error", code="timeout", message="Task exceeded its time limit")]
 
