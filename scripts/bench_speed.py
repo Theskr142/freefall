@@ -433,9 +433,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
     async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20) as ws:
 
         async def event(kind, **data):
-            await ws.send(
-                json.dumps(dict(type=kind, id=uuid.uuid4().hex, session="", ts=clock() - t0, data=data))
-            )
+            await ws.send(json.dumps(dict(type=kind, id=uuid.uuid4().hex, session="", ts=clock() - t0, data=data)))
 
         last_table: list = [None, None]
 
