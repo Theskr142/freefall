@@ -2233,7 +2233,7 @@ class SafetyGate:
         name in File Explorer is a field."""
         els = SafetyGate._elements(cmd, targets) if cmd.verb.startswith("el_") else []
         types = cmd.verb == "el_type"
-        if types and not A_WORD.search(cmd.args["text"]):
+        if types and all(word.isupper() for word in A_WORD.findall(cmd.args["text"])):
             return False
 
         def plain(el: dict) -> bool:
