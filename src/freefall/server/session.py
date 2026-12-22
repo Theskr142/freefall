@@ -241,9 +241,12 @@ def slow_local_hint(cfg, platform) -> str:
     if platform == "linux":
         return (
             " The model on this computer is too slow for this screenshot size: start the Linux client "
-            "with --max-width 1280 to send smaller screenshots, or pick a smaller model."
+            "with --max-width 1280, or pick a smaller or a cloud model."
         )
-    return " The model on this computer is too slow: pick a smaller model."
+    return (
+        " The model on this computer is too slow. One that reads pictures usually needs a graphics card. "
+        "Pick a smaller one or a cloud model."
+    )
 
 
 def with_hint(message: str, hint: str, limit: int = 300) -> str:
