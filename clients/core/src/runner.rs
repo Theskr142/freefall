@@ -167,6 +167,9 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+/// This much sound missing between two reads of the Live microphone is told.
+const MISSED: Duration = Duration::from_millis(300);
+const MIC_GAP: &str = "live: the microphone was gone for a moment; say it again if Live missed it";
 const NO_MICROPHONE: &str = "this client has no microphone backend";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
@@ -724,6 +727,7 @@ fn live<T: Transport>(
     let every = Duration::from_secs_f64(1.0 / fps);
     // None: a fresh frame goes out at once, the first one predates the wait.
     let (mut last_frame, mut mic_done_at) = (None, None);
+    let mut heard_at: Option<Instant> = None;
     let mut ended_by_brain = false;
     loop {
         let now = start.elapsed();
@@ -735,6 +739,14 @@ fn live<T: Transport>(
             break;
         }
         let chunk = mic()?;
+        if !chunk.samples.is_empty() {
+            // Less sound than time has passed: another microphone took over.
+            let sound = Duration::from_secs_f64(chunk.samples.len() as f64 / f64::from(voice::RATE));
+            if heard_at.is_some_and(|t| t.elapsed() >= sound + MISSED) {
+                output(MIC_GAP.into());
+            }
+            heard_at = Some(Instant::now());
+        }
         c.send_audio(&chunk.samples)?;
         if chunk.done && mic_done_at.is_none() {
             mic_done_at = Some(now);
@@ -771,6 +783,7 @@ fn live<T: Transport>(
             last_frame = Some(start.elapsed());
         }
     }
+    drop(mic); // off before the brain has said its last word
     if !ended_by_brain {
         c.live_stop()?;
         // The brain says live.state off; read it so the run ends cleanly.

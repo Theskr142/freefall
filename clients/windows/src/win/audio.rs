@@ -204,9 +204,9 @@ fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>, locked: bool
 
 /// Runs `stream` until it ends. Once it was on (it sets the flag), a failure
 /// opens it again after `pause`: headphones that are unplugged or lose their
-/// connection leave the sound on the next default device. When none is on
-/// `limit` after the last one failed, that error is returned, as it is for a
-/// stream that never started.
+/// connection leave the sound on the next default device. When none stays on
+/// within `limit`, the last error is returned, as it is for a stream that
+/// never started. One that starts and fails at once is not back.
 fn keep_on(
     stream: impl Fn(&Cell<bool>) -> Result<(), String>,
     stop: &AtomicBool,
@@ -216,8 +216,9 @@ fn keep_on(
     let on = Cell::new(false);
     let mut lost = None;
     loop {
+        let began = Instant::now();
         let ended = stream(&on);
-        if on.replace(false) {
+        if on.replace(false) && (lost.is_none() || began.elapsed() >= limit) {
             lost = Some(Instant::now());
         }
         let gone = lost.is_none_or(|t| t.elapsed() >= limit);
@@ -410,6 +411,13 @@ mod tests {
         let ended = keep_on(run, &go, pause, Duration::from_millis(100));
         assert_eq!(ended, Err("no device".to_string()));
         assert!(opened.get() > 2);
+        // One that starts and fails at once, for ever, is not back either.
+        let flaps = |on: &Cell<bool>| {
+            on.set(true);
+            Err("broken".to_string())
+        };
+        let ended = keep_on(flaps, &go, pause, Duration::from_millis(100));
+        assert_eq!(ended, Err("broken".to_string()));
         // A talk: one with words missing is not sent, so nothing is opened again.
         opened.set(0);
         assert_eq!(keep_on(run, &go, pause, Duration::ZERO), Err("unplugged".to_string()));
