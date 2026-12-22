@@ -462,6 +462,7 @@ class RunResult:
     # status "unverified": nothing could judge the last screenshot (the offline
     # checker gives even odds, or the check failed). The work may well be done.
     unchecked: bool = False
+    checker_failed: str = ""  # with `unchecked`: why the checker gave no answer, and what to do
     acted: bool = False  # with `unchecked`: a line other than a scroll went to the computer
 
 
@@ -580,6 +581,7 @@ class Brain:
         # no done is judged from, a frame that arrived before the hold.
         self.frames_held = frames_held
         self._verify_held: str | None = None  # why the last done check was not judged
+        self._decide_failed: Exception | None = None  # why the last question got no answer
         self.frame_ready = frame_ready
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
@@ -804,6 +806,7 @@ class Brain:
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
+        self._decide_failed = None
         if self.decider is None:
             return None
         t0 = time.perf_counter()
@@ -813,6 +816,7 @@ class Brain:
             async with asyncio.timeout(8.0):
                 answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
+            self._decide_failed = exc
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
             return None
@@ -3204,7 +3208,7 @@ class Brain:
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
-        self._verify_held = None
+        self._verify_held = self._decide_failed = None
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
             self.print(f"done not judged: the app is holding screen frames ({why})")
             self._verify_held = why
@@ -3577,11 +3581,13 @@ class Brain:
                     # reason to repeat it, and no proof that it worked.
                     result.status, result.summary = "unverified", summary
                     result.unchecked, result.acted = not self._verify_held, self._acted
+                    if self._decide_failed:
+                        result.checker_failed = dq.why_unchecked(getattr(self.decider, "name", ""), self._decide_failed)
                     result.error = (
                         f"model said done but the app held the screen until the deadline ({self._verify_held}), "
                         "so it was not checked"
                         if self._verify_held
-                        else "model said done but step_done returned no verdict"
+                        else result.checker_failed or "model said done but step_done returned no verdict"
                         if p is None
                         else "model said done but step_done was inconclusive (p=0.5)"
                     )
