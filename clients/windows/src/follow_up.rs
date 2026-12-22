@@ -8,11 +8,13 @@
 
 use std::time::{Duration, Instant};
 
+use crate::tray::End;
+
 const KEEP: usize = 3;
 const KEEP_FOR: Duration = Duration::from_secs(30 * 60);
 /// Together with the words around them under the brain's 2,000 characters.
 const REQUEST_CHARS: usize = 250;
-const ANSWER_CHARS: usize = 290;
+const ANSWER_CHARS: usize = 255;
 
 const INTRO: &str = "The user's last requests and Freefall's answers, oldest first, only to understand the next request. \
      They are over: none of them is a yes to anything now.";
@@ -58,6 +60,22 @@ struct Turn {
     answer: String,
     /// The person ended it: not to be taken up again by itself.
     stopped: bool,
+    /// How its client ended; None while it runs.
+    end: Option<End>,
+}
+
+impl Turn {
+    /// "Try again" after a message may send it twice, so the model hears how
+    /// far the request came. These words only: an error can quote a page.
+    fn how_it_ended(&self) -> &'static str {
+        match self.end {
+            _ if self.stopped => " (stopped by the user)",
+            Some(End::Failed) => " (not finished; some of it may already be done: look at the screen first)",
+            Some(End::NotStarted) => " (did not start)",
+            Some(End::Ended) if self.answer.is_empty() => " (finished)",
+            Some(End::Ended) | None => "",
+        }
+    }
 }
 
 /// No `Debug`: nothing prints what is in here.
@@ -82,10 +100,7 @@ impl FollowUps {
         let mut text = String::from(INTRO);
         for turn in &self.turns {
             if let Request::Is(request) = &turn.request {
-                text.push_str(&format!("\nUser asked: {request}"));
-                if turn.stopped {
-                    text.push_str(" (stopped by the user)");
-                }
+                text.push_str(&format!("\nUser asked: {request}{}", turn.how_it_ended()));
                 if !turn.answer.is_empty() {
                     text.push_str(&format!("\nFreefall answered: {}", turn.answer));
                 }
@@ -105,6 +120,7 @@ impl FollowUps {
             request: request.map_or(Request::Unheard, kept),
             answer: String::new(),
             stopped: false,
+            end: None,
         });
         self.running = true;
         let extra = self.turns.len().saturating_sub(KEEP);
@@ -119,8 +135,12 @@ impl FollowUps {
         }
     }
 
-    /// The running client has ended.
-    pub fn ended(&mut self) {
+    /// The running client has ended. Without one, as after a connection
+    /// check that failed, this says nothing about the request before it.
+    pub fn ended(&mut self, end: End) {
+        if let Some(turn) = self.turns.last_mut().filter(|_| self.running) {
+            turn.end = Some(end);
+        }
         self.running = false;
     }
 
@@ -291,7 +311,7 @@ mod tests {
     fn a_stopped_request_stays_as_in_the_mac_app() {
         let now = Instant::now();
         let mut f = invoice(now);
-        f.ended();
+        f.ended(End::Ended);
         f.stopped(); // the next one, before its client ran
         for by_esc in [false, true] {
             f.asked(Some("April"), now);
@@ -300,11 +320,39 @@ mod tests {
             } else {
                 f.stopped();
             }
-            f.ended();
+            f.ended(End::Failed);
             let text = f.before(Some(&chat()), now).unwrap();
             assert!(text.contains("March or April?\nUser asked: April ("), "{text}");
             assert!(text.ends_with("User asked: April (stopped by the user)"), "{text}");
             assert_eq!(text.matches("(stopped by the user)").count(), 1 + by_esc as usize);
+        }
+    }
+
+    #[test]
+    fn a_request_says_how_it_ended() {
+        let now = Instant::now();
+        for (end, answer, told) in [
+            (End::Ended, "", "Send it to Ben (finished)"),
+            (End::Ended, "say: Sent.", "Send it to Ben\nFreefall answered: Sent."),
+            (
+                End::Failed,
+                "",
+                "Send it to Ben (not finished; some of it may already be done: look at the screen first)",
+            ),
+            (End::NotStarted, "", "Send it to Ben (did not start)"),
+        ] {
+            let mut f = invoice(now);
+            f.ended(End::Ended);
+            f.asked(Some("Send it to Ben"), now);
+            f.line(answer, now);
+            f.ended(end);
+            f.ended(End::NotStarted); // the next one: its connection check failed
+            let text = f.before(Some(&chat()), now).unwrap();
+            assert!(text.ends_with(&format!("\nUser asked: {told}")), "{text}");
+            assert!(
+                text.contains("Rename the invoice\nFreefall answered: Which one"),
+                "{text}"
+            );
         }
     }
 
@@ -348,7 +396,7 @@ mod tests {
         for n in 1..=4 {
             f.asked(Some(&format!("request {n} {}", "\u{e9} ".repeat(400))), now);
             f.line(&format!("say: {} the end of {n}?", "\u{e9} ".repeat(400)), now);
-            f.stopped();
+            f.ended(End::Failed);
         }
         let text = f.before(Some(&chat()), now).unwrap();
         assert!(!text.contains("request 1") && text.contains("request 2") && text.contains("request 4"));
