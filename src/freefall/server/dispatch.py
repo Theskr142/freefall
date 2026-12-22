@@ -18,6 +18,7 @@ from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
     ELEMENT_REF_VERBS,
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MUTATING,
     Command,
@@ -534,6 +535,10 @@ NO_REPLACE_RECOVERY_HINTS = {
     "or delete to remove, then type) or the listed elements; if only a shortcut will do, say so with say.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+STALE_NUMBERS = (
+    "The text around that control keeps changing, so its number is out of date each time. "
+    "Click the control by its position in the screenshot instead."
+)
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -645,6 +650,7 @@ class SessionBrain(Brain):
     _selected_all = False  # the line before this one was a Background select-all
     _refused_line = None  # the last action line, when the client refused it
     _skip_settle = False
+    _stale_numbers = 0  # lines with a number in a row that found their control changed
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -851,6 +857,13 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
+                self._stale_numbers += cmd.verb in ELEMENT_VERBS
+                clicks = s.mode != "background" or resolve_platform(s.platform) != "linux"
+                if self._stale_numbers >= 2 and clicks:
+                    # A dialog that counts down or shows a percentage differs
+                    # again by the time the planner has answered. Linux takes no
+                    # click in the background, so there the number is all there is.
+                    self.feedback.append(STALE_NUMBERS)
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._recoveries < MAX_RECOVERIES:
@@ -889,7 +902,7 @@ class SessionBrain(Brain):
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
-            self._recoveries = 0
+            self._recoveries = self._stale_numbers = 0
             self._refused_line = None
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
