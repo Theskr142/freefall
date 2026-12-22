@@ -2517,7 +2517,6 @@ class Brain:
                 self.print(f"{label}: {detail[:300]}")
                 self._log(event, error=detail)
             stopped = True
-            self._forget_focus()
             children = [reader, disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
