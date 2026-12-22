@@ -204,6 +204,20 @@ def with_hint(message: str, hint: str, limit: int = 300) -> str:
     return message[: limit - len(hint)] + hint if hint else message[:limit]
 
 
+# Said when a task ends on its own after a step ran: asking again could do the
+# same thing twice, and in Background the app may not be in view.
+STEPS_RAN = " Some steps already ran, so check the app before you ask again."
+# Lines that are safe to run twice.
+REPEATABLE = {"scroll", "open", "copy", "el_focus"}
+
+
+def with_steps(message: str, hint: str, steps: list[str]) -> str:
+    """`message` and its `hint`, and that steps ran when there are `steps`."""
+    if steps:
+        hint += STEPS_RAN if (message + hint).endswith((".", "!", "?")) else "." + STEPS_RAN
+    return with_hint(message, hint)
+
+
 def timed_out(text: str) -> bool:
     return "Timeout" in text or "timed out" in text or "time limit" in text
 
@@ -240,6 +254,14 @@ def failure_message(result) -> str:
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
     return text[:300]
+
+
+def after_steps(steps: list[str], outcome: str) -> str:
+    """`outcome` of a task that did not finish, led by what it had already
+    done: the next request may ask for the same thing again."""
+    if not steps:
+        return outcome
+    return f"these steps ran before it ended: {'; '.join(steps[-6:])[:200]}. {outcome}"
 
 
 def acting_code(exc: AgentActing) -> str:
@@ -1115,6 +1137,17 @@ class Session:
         self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
+    def steps_since(self, t0) -> list[str]:
+        """The lines the app has run since `t0` that could do harm twice,
+        without the text they typed. None in Dry-run, where nothing happens."""
+        if self.mode == "dry-run":
+            return []
+        return [
+            f"{verb.removeprefix('el_')} ..." if verb in ("type", "el_type") else line
+            for t, verb, line in self.acted
+            if t >= t0 and verb not in REPEATABLE
+        ]
+
     def turn_busy(self):
         """True while a planner task or a Live `act` owns the single turn."""
         return self.stopping or self.acting or (self.job is not None and not self.job.done())
@@ -1267,6 +1300,7 @@ class Session:
 
     async def plan(self, b, t, routine=None):
         candidate = None
+        started = self.clock.now()
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -1301,6 +1335,7 @@ class Session:
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
+                    outcome = after_steps(self.steps_since(started), outcome)
                 self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -1312,14 +1347,21 @@ class Session:
                     candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
+                hint = ""
                 if result.status == "timeout" or timed_out(result.error or ""):
-                    message = with_hint(message, slow_local_hint(self.cfg, self.platform))
+                    hint = slow_local_hint(self.cfg, self.platform)
+                # Not when the user stopped it: they know where it was.
+                steps = self.steps_since(started) if result.status != "stopped" else []
+                message = with_steps(message, hint, steps)
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
         except TimeoutError:
-            message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
+            steps = self.steps_since(started)
+            message = with_steps("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform), steps)
+            if self.mode != "guide":
+                self.remember(t, after_steps(steps, "not finished (timeout)"))
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
