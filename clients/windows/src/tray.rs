@@ -240,7 +240,8 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     let private = r.private.trim();
     if r.mode == "background" && private.is_empty() {
         return Err(
-            "Background mode acts in one app only: name it under \"Only this app\" (for example notepad).".into(),
+            "Background mode acts in one app only: name it under \"Only this app\" (for example Word or Notepad)."
+                .into(),
         );
     }
     let mut args: Vec<String> = vec!["--brain".into(), brain.into(), "--mode".into(), r.mode.clone()];

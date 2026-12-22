@@ -55,6 +55,9 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
+`--private` also takes the usual name of a common app when its executable has
+another one, e.g. `Word` for WINWORD.EXE or `Calculator` for CalculatorApp.exe.
+
 If port 8765 is in use or Windows keeps it, the Start menu launcher tries local
 ports 8766 through 8775 for its own brain, then any free one. It prints the port it chose and checks
 the brain's identity before sending a task.
