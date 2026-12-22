@@ -606,8 +606,13 @@ def recoverable(error, mode, platform=None):
 
 def in_parts(cmd):
     """The Windows app sends these as several messages and looks for another
-    window over the point before each, so a refused one may be half done."""
-    return cmd.verb in ("click", "double", "drag") or (cmd.verb == "scroll" and cmd.args["dx"] and cmd.args["dy"])
+    window over the point before each, so a refused one may be half done. A
+    text with a Return or Tab in it may be sent the same way."""
+    return (
+        cmd.verb in ("click", "double", "drag")
+        or (cmd.verb == "scroll" and cmd.args["dx"] and cmd.args["dy"])
+        or (cmd.verb == "type" and any(c in cmd.args["text"] for c in "\n\r\t"))
+    )
 
 
 def covered(error, cmd, session):
