@@ -96,6 +96,114 @@ def test_fallbacks_stay_with_the_same_company():
         assert all(a.startswith("gemini-") for a in alts)  # Google only
 
 
+@pytest.mark.parametrize("closing", [True, False])
+def test_the_microphone_survives_a_connection_the_server_closes(closing):
+    """What waited on the closing socket goes to the new one, after it is
+    accepted. What was under way may have arrived and is not sent again."""
+    from websockets.exceptions import ConnectionClosed
+    from websockets.protocol import State
+
+    async def run():
+        first, second = FakeSocket(), FakeSocket(created=False)
+        b, _ = backend(first, second)
+        await b.connect("", [])
+        failed = asyncio.Event()
+
+        async def send(raw):
+            failed.set()
+            raise ConnectionClosed(None, None)
+
+        first.state = State.CLOSING if closing else State.OPEN
+        first.send = send
+        speak = asyncio.create_task(b.send_audio(pcm(480), 24000))
+        await failed.wait()
+        if not closing:
+            await speak
+            with pytest.raises(ConnectionClosed):
+                await b.send_tool_result("c1", "act", {"ok": True})
+        read = asyncio.create_task(anext(b.events()))
+        first.q.put_nowait(None)
+        await asyncio.sleep(0.15)
+        assert second.kinds() == ["interaction.connect"]  # not accepted yet: nothing else
+        second.q.put_nowait(json.dumps({"event_type": "interaction.connected"}))
+        await speak
+        await b.send_audio(pcm(480), 24000)
+        said = [e for e in second.sent[1:] if e["data"].strip("A=")]  # without the keepalive's silence
+        assert len(said) == (2 if closing else 1)
+        read.cancel()
+        await b.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_what_waits_behind_a_picture_goes_to_the_new_connection():
+    """An answer and a bit of sound wait while a picture is written, and the
+    server closes: neither was sent yet, so neither is lost."""
+    from websockets.exceptions import ConnectionClosed
+    from websockets.protocol import State
+
+    async def run():
+        first, second = FakeSocket(), FakeSocket(created=False)
+        b, _ = backend(first, second)
+        await b.connect("", [])
+        writing, gone = asyncio.Event(), asyncio.Event()
+
+        async def send(raw):
+            writing.set()
+            await gone.wait()
+            raise ConnectionClosed(None, None)
+
+        first.state, first.send = State.OPEN, send
+        picture = asyncio.create_task(b.send_frame(Frame(jpeg=b"\xff\xd8", width=2, height=2, t=0.0)))
+        await writing.wait()
+        waiting = [
+            asyncio.create_task(b.send_tool_result("c1", "act", {"ok": True})),
+            asyncio.create_task(b.send_audio(pcm(480), 24000)),
+        ]
+        await asyncio.sleep(0)
+        read = asyncio.create_task(anext(b.events()))
+        first.state = State.CLOSED
+        first.q.put_nowait(None)
+        gone.set()
+        await asyncio.sleep(0.15)
+        assert second.kinds() == ["interaction.connect"]
+        second.q.put_nowait(json.dumps({"event_type": "interaction.connected"}))
+        assert await picture is False  # half written: not sent twice
+        await asyncio.gather(*waiting)
+        said = [e for e in second.sent if e["event_type"] == "input.audio.append" and e["data"].strip("A=")]
+        assert "function_result" in second.kinds() and len(said) == 1
+        read.cancel()
+        await b.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_the_reading_loop_never_waits_for_a_reply_to_go_out():
+    """Only that loop opens a new connection, and a reply may wait for one."""
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+
+    async def run():
+        async def no_connection(*a):
+            await asyncio.Event().wait()
+
+        b = FakeLiveBackend()
+        b.send_tool_result = AsyncMock(side_effect=no_connection)
+        agent = LiveAgent(Session(Config(provider="fake:scripted", decider="local", grounder="")), b, None, None)
+        call = LiveEvent("tool_call", call_id="c1", name="act", args={"commands": "enter"})
+        agent._answered["c1"] = {"ok": True}
+        await asyncio.wait_for(agent._on_event(call), 1)  # the same call again
+        agent.heard_stop = True
+        call = LiveEvent("tool_call", call_id="c2", name="act", args={"commands": "enter"})
+        await asyncio.wait_for(agent._on_event(call), 1)  # refused after a spoken stop
+        await asyncio.sleep(0)
+        assert [c.args[0] for c in b.send_tool_result.await_args_list] == ["c1", "c2"]
+        assert not agent._tool_tasks and agent._answered["c2"]["ok"] is False
+        await asyncio.gather(*agent.cancel_tools(), return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_make_backend_builds_the_duplex_backend_and_needs_a_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     b = make_backend("gemini-duplex:gemini-live-duplex-1", Config(), silence_ms=300)
@@ -303,6 +411,29 @@ def test_a_drained_stream_reattaches_to_the_same_interaction():
         assert [e.kind for e in evs] == ["tool_call", "closed"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("first", [None, "interaction.requires_reconnection", "output.transcript.stop"])
+def test_a_stream_that_is_always_closed_again_ends_the_session(first):
+    """Not when the server asked for it, or finished an answer in between."""
+
+    async def run():
+        script = [{"event_type": first}] if first else []
+        socks = [FakeSocket(script, close_after=True)]
+        for _ in range(5):
+            socks.append(FakeSocket(created=False, close_after=False))
+            for ev in ({"event_type": "interaction.connected"}, *script):
+                socks[-1].q.put_nowait(json.dumps(ev))
+            socks[-1].q.put_nowait(None)
+        socks[-1].q._queue.insert(1, json.dumps({"event_type": "interaction.completed"}))
+        b, conn = backend(*socks)
+        await b.connect("", TOOLS)
+        evs = [ev.kind async for ev in b.events()]
+        await b.close()
+        assert len(conn.calls) == (6 if first else 4)
+        assert evs[-1] == "closed" and ("error" in evs) == (first is None)
+
+    asyncio.run(asyncio.wait_for(run(), 5))
 
 
 def test_cumulative_usage_becomes_deltas():

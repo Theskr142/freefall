@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import certifi
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 from ..config import ws_proxy
 from ..redact import redact
@@ -36,6 +37,9 @@ DEFAULT_AUDIO_SAMPLE_RATE = 16_000
 MAX_VIDEO_FPS = 1.0
 RESUMPTION_HANDLE_TTL_S = 2 * 60 * 60  # 2 hours per Gemini Live API docs
 DEFAULT_RECV_TIMEOUT_S = 60.0
+# How long close() lets a socket replaced by a rotation finish its close
+# handshake before it drops the connection (websockets waits up to 10 s).
+OLD_SOCKET_CLOSE_WAIT_S = 1.0
 
 
 def build_ws_url(base_url: str = DEFAULT_BASE_URL) -> str:
@@ -57,6 +61,14 @@ def _decode_ws_message(raw: str | bytes | bytearray) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ProviderError("Gemini Live sent a non-object WebSocket payload")
     return data
+
+
+async def _exit_quietly(cm: Any) -> None:
+    """Close a WebSocket context manager, ignoring a close that fails."""
+    try:
+        await cm.__aexit__(None, None, None)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -200,6 +212,31 @@ class LiveSessionState:
         return self.resumption_handle
 
 
+class LostConnections:
+    """When an always-on session stops opening new connections: the server
+    closed one without notice, and then each of the next three as well, with
+    no finished answer in between (a used-up quota does that). One that held
+    for five minutes was a good one."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._lost = 0
+        self._opened = clock()
+
+    def replaced(self) -> None:
+        self._opened = self._clock()
+
+    def answered(self) -> None:
+        self._lost = 0
+
+    def too_many(self) -> bool:
+        """The connection was lost."""
+        if self._clock() - self._opened > 300:
+            self._lost = 0
+        self._lost += 1
+        return self._lost > 3
+
+
 class GeminiLiveSession:
     """Managed persistent Gemini Live WebSocket session with 1 fps cap,
     barge-in cancel, context compression, and automatic session resumption.
@@ -237,6 +274,12 @@ class GeminiLiveSession:
         self._ws_cm: Any = None
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
+        self._rotation_done = asyncio.Event()
+        self._rotation_done.set()
+        self._rotation_deadline: float | None = None
+        self._renews = False  # recv_message is in use: it replaces a socket that closes
+        self._lost = LostConnections(clock)
+        self._closing: dict[asyncio.Task[None], Any] = {}  # replaced sockets still closing
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
@@ -277,7 +320,7 @@ class GeminiLiveSession:
             await self._await_setup_complete()
         except BaseException:
             # A socket that never finished setup is closed, not left in self._ws.
-            await self.close()
+            await self._shut()
             raise
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
@@ -311,15 +354,61 @@ class GeminiLiveSession:
                 return
 
     async def close(self) -> None:
+        await self._shut()
+        if not self._closing:
+            return
+        # A socket replaced by a rotation may still be in its close handshake.
+        # asyncio.wait, not gather: cancelling close() must not cancel those
+        # closes. Give them a moment, then drop what is left, so a stalled
+        # server cannot keep Live "on" for the whole websockets close_timeout
+        # and no close outlives the session.
+        _, late = await asyncio.wait(set(self._closing), timeout=OLD_SOCKET_CLOSE_WAIT_S)
+        for task in late:
+            transport = getattr(self._closing.get(task), "transport", None)
+            try:
+                if transport is not None:
+                    transport.abort()
+            except Exception:
+                pass
+            task.cancel()
+        if late:
+            await asyncio.wait(late)
+
+    async def _shut(self) -> None:
+        """Close the current socket and wake waiting writers. A failed setup
+        or rotation uses this, so it never waits for an old socket's close."""
         self._closed = True
+        self._rotation_done.set()
+        await self._close_socket()
+
+    def _detach_socket(self) -> Any:
+        # A close during __aenter__ must leave its manager for the rotation
+        # to exit once the socket actually opens.
+        if self._ws is None:
+            return None
         cm = self._ws_cm
         self._ws_cm = None
         self._ws = None
+        return cm
+
+    async def _close_socket(self) -> None:
+        cm = self._detach_socket()
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
+            await _exit_quietly(cm)
+
+    def _close_socket_later(self) -> None:
+        """Close the current socket without waiting for its close handshake.
+
+        The old socket of a rotation can take the whole websockets
+        close_timeout (10 s) to close. Its replacement does not wait for that.
+        """
+        ws = self._ws
+        cm = self._detach_socket()
+        if cm is None:
+            return
+        task = asyncio.get_running_loop().create_task(_exit_quietly(cm))
+        self._closing[task] = ws  # close() can drop its connection
+        task.add_done_callback(lambda done: self._closing.pop(done, None))
 
     async def reconnect(self, timing: StreamTiming | None = None) -> bool:
         """Reconnect using the latest valid session resumption handle."""
@@ -329,23 +418,65 @@ class GeminiLiveSession:
             return False
         if not self.state.valid_handle(self._clock()):
             return False
-        await self.close()
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
-        await self.connect(timing=timing)
+        await self._replace_socket(timing)
         return True
 
-    async def _send_json(self, payload: dict[str, Any]) -> None:
-        if self._ws is None and not self._closed:
-            # A socket rotation (goAway or drop) is in progress: wait for it.
-            for _ in range(50):
-                await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
-                    break
-        if self._ws is None:
-            raise ProviderError("Gemini Live WebSocket is not connected")
+    async def _send_json(self, payload: dict[str, Any]) -> bool:
+        """False: a bit of sound or a picture was lost while the socket was
+        replaced. recv_message says when no new one comes, so the stream of
+        its sender goes on. Everything else raises when it cannot be sent."""
+        # Setup alone can use the new socket while the first queued writer
+        # holds the send lock waiting for setupComplete.
+        if "setup" in payload and not self._rotation_done.is_set():
+            await self._write_json(payload)
+            return True
         async with self._send_lock:
-            await self._ws.send(json.dumps(payload))
+            try:
+                await self._deliver(payload)
+            except (ConnectionClosed, ProviderError):
+                lossy = payload.get("realtimeInput", {}).keys() & {"audio", "video"}
+                if self._closed or not self._renews or not lossy:
+                    raise
+                return False
+        return True
+
+    async def _deliver(self, payload: dict[str, Any]) -> None:
+        # Rotation may start while we're queued behind an earlier send.
+        await self._rotated()
+        ws = self._ws
+        closing = getattr(ws, "state", None) in (State.CLOSING, State.CLOSED)
+        try:
+            await self._write_json(payload)
+        except ConnectionClosed:
+            # On an open socket it may have arrived: it is not sent twice.
+            if not closing or self._closed or not self._renews:
+                raise
+            # The server closed the socket and the reader has not replaced it
+            # yet. Nothing was written: it belongs on the next socket.
+            if self._ws is ws:
+                self._rotation_done.clear()
+                self._rotation_deadline = None
+            await self._rotated()
+            if self._ws is ws:
+                raise
+            await self._write_json(payload)
+
+    async def _rotated(self) -> None:
+        """Wait while the socket is being replaced."""
+        while not self._rotation_done.is_set():
+            # Share the old five-second wait budget across queued writers.
+            if self._rotation_deadline is None:
+                self._rotation_deadline = asyncio.get_running_loop().time() + 5
+            try:
+                async with asyncio.timeout_at(self._rotation_deadline):
+                    await self._rotation_done.wait()
+            except TimeoutError as exc:
+                raise ProviderError("Gemini Live WebSocket rotation timed out") from exc
+
+    async def _write_json(self, payload: dict[str, Any]) -> None:
+        if self._ws is None or self._closed:
+            raise ProviderError("Gemini Live WebSocket is not connected")
+        await self._ws.send(json.dumps(payload))
         self.last_send_at = self._clock()
 
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
@@ -357,10 +488,13 @@ class GeminiLiveSession:
 
         Reconnects with the saved resumption handle when the socket drops, and
         rotates proactively after `goAway` so the 10-minute socket cap never
-        ends the session.
+        ends the session. When every new socket is closed too, it raises.
         """
+        self._renews = True
         while True:
-            if self.state.go_away_received and self.state.valid_handle(self._clock()):
+            # Not while the model answers or acts: that turn would be lost. The
+            # server says when it can go on, and closes by itself otherwise.
+            if self.state.go_away_received and self.state.resumable and self.state.valid_handle(self._clock()):
                 if not await self._rotate():
                     raise ProviderError("Gemini Live WebSocket rotation failed")
             ws = self._ws
@@ -369,30 +503,46 @@ class GeminiLiveSession:
             try:
                 raw = await ws.recv()
             except ConnectionClosed as exc:
-                if not self._closed and self.state.valid_handle(self._clock()) and await self._rotate():
+                gone = self._closed or (not self.state.go_away_received and self._lost.too_many())
+                if not gone and self.state.valid_handle(self._clock()) and await self._rotate():
                     continue
+                self._renews = False
+                self._rotation_done.set()  # no new socket: a waiting writer fails now
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
             self._handle_control_fields(msg)
+            content = msg.get("serverContent")
+            if isinstance(content, Mapping) and content.get("turnComplete"):
+                self._lost.answered()
             return msg
 
     async def _rotate(self) -> bool:
         """Open a new socket with the resumption handle (no reconnect budget)."""
-        cm = self._ws_cm
-        self._ws_cm = None
-        self._ws = None
-        if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self.state.reconnect_count += 1
-        self.state.go_away_received = False
         try:
-            await self.connect()
+            await self._replace_socket()
         except Exception:
             return False
         return True
+
+    async def _replace_socket(self, timing: StreamTiming | None = None) -> None:
+        """Keep queued sends in order across both kinds of reconnect."""
+        self._rotation_deadline = None
+        self._rotation_done.clear()
+        try:
+            self._close_socket_later()
+            if self._closed:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+            self.state.reconnect_count += 1
+            self.state.go_away_received = False
+            await self.connect(timing=timing)
+            self._lost.replaced()
+        except BaseException:
+            # Wake waiting writers on failure or cancellation without letting
+            # them write to a half-open socket.
+            await self._shut()
+            raise
+        finally:
+            self._rotation_done.set()
 
     async def send_audio(self, pcm_chunk: bytes, *, sample_rate: int | None = None) -> None:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""
@@ -418,7 +568,8 @@ class GeminiLiveSession:
     async def send_frame(self, frame: Frame, *, wait: bool = False) -> bool:
         """Send a JPEG screen frame, enforcing Gemini Live's <= 1 fps cap.
 
-        Returns True if the frame was sent, False if dropped due to rate cap.
+        Returns True if the frame was sent, False if dropped due to rate cap
+        or lost while the socket was replaced.
         When `wait=True`, sleeps until the next 1 fps slot instead of dropping.
         """
         min_interval = self.config.clamped_min_frame_interval()
@@ -434,7 +585,7 @@ class GeminiLiveSession:
 
         self._last_frame_at = now
         self.state.frames_sent += 1
-        await self._send_json(
+        return await self._send_json(
             {
                 "realtimeInput": {
                     "video": {
@@ -444,7 +595,6 @@ class GeminiLiveSession:
                 }
             }
         )
-        return True
 
     async def send_text(self, text: str) -> None:
         """Send realtime text input."""
@@ -496,7 +646,8 @@ class GeminiLiveSession:
         self._cancel_event.clear()
 
     def _handle_control_fields(self, msg: Mapping[str, Any]) -> None:
-        update = msg.get("sessionResumptionUpdate") or msg.get("session_resumption_update")
+        # An empty update says "not now": default values are left out.
+        update = msg.get("sessionResumptionUpdate", msg.get("session_resumption_update"))
         if isinstance(update, Mapping):
             self.state.resumable = bool(update.get("resumable", False))
             handle = update.get("newHandle") or update.get("new_handle")
