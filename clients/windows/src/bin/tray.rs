@@ -2533,11 +2533,22 @@ mod app {
                     }
                     .unwrap();
                     let region = [80.0, 80.0, 400.0, 300.0];
-                    let black = shown(region);
+                    // The first picture can still show the desktop from before.
+                    let mut black = shown(region);
+                    for _ in 0..5 {
+                        let again = shown(region);
+                        if again == black {
+                            break;
+                        }
+                        black = again;
+                    }
                     unsafe { SetWindowPos(task, Some(HWND_TOPMOST), 100, 100, 0, 0, on_top) }.unwrap();
                     assert!(shown(region) != black, "the window covers what is behind it");
                     with_app(|a| leave_out_of_pictures(a, true));
-                    assert!(shown(region) == black, "only what is behind the window");
+                    if shown(region) != black {
+                        let later = shown(region) == black;
+                        panic!("only what is behind the window; the next picture is right: {later}");
+                    }
                     with_app(|a| leave_out_of_pictures(a, false));
                     assert!(shown(region) != black, "back in every picture");
                     unsafe { DestroyWindow(behind) }.unwrap();
