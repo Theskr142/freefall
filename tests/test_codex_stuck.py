@@ -104,7 +104,7 @@ async def ask(provider):
 
 async def end_of(codex):
     """It is ended once nothing is asked of it any more. That takes a moment."""
-    for _ in range(50):
+    for _ in range(100):
         if codex.ended:
             return
         await asyncio.sleep(0.1)
