@@ -904,61 +904,68 @@ fn a_program_hears_of_the_text_typed_by_number() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An app that opens behind another one and never was in front still has the
-/// keyboard in its first box. Return after a text typed by number goes to the
-/// box with the text, and the other app stays in front.
-#[test]
-fn return_reaches_the_box_of_an_app_that_opened_behind() {
-    if !enabled() {
-        return;
-    }
-    use freefall_client_core::plan::PlannedEvent;
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+/// A form with the boxes "Chat" and "Search", as if it had opened behind another
+/// app: that one is in front, and the keyboard is in "Chat" all the same.
+/// `leave`: what the program does when "Chat" is left.
+fn opened_behind(leave: &str) -> (Proc, Receiver<String>, TargetBinding, Fixture, HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
+        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, LSFW_LOCK, LSFW_UNLOCK,
+        LockSetForegroundWindow,
     };
-    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+    let form = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
         $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
             [Console]::Out.WriteLine($this.AccessibleName + ': Return ' + $this.Text) } }; \
         foreach ($n in 'Chat','Search') { $c = New-Object Windows.Forms.TextBox; $c.AccessibleName = $n; \
-            $c.Top = $y; $y += 60; $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
+            $c.Top = $y; $y += 60; $c.Add_KeyDown($key); $f.Controls.Add($c) }; $f.Controls[0].Add_Leave({ LEAVE }); \
         $f.Add_Shown({ [Console]::Out.WriteLine([int64]$f.Controls[0].Handle) }); [Windows.Forms.Application]::Run($f)";
-    win::init().unwrap();
+    let in_front = fixture();
+    // While the front is locked no program can take it: the form opens behind.
+    // SAFETY: plain calls.
+    let front = unsafe {
+        LockSetForegroundWindow(LSFW_LOCK).expect("lock the front");
+        GetForegroundWindow()
+    };
     let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .args(["-NoProfile", "-STA", "-Command", &form.replace("LEAVE", leave)])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let out = lines(&mut child);
     let pid = child.id();
-    let _form = Proc(child);
+    let form = Proc(child);
     let chat = out.recv_timeout(Duration::from_secs(120)).expect("the form is open");
     let chat = win::probe::hwnd(chat.parse().unwrap());
-    let _in_front = fixture();
     std::thread::sleep(Duration::from_millis(500));
-    // As if it had opened behind: the keyboard is in "Chat", the other app in front.
-    // SAFETY: the test's own form; plain queries and calls.
-    let (front, focus) = unsafe {
-        let front = GetForegroundWindow();
-        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
-        let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(chat, None));
-        assert!(AttachThreadInput(own, theirs, true).as_bool());
-        let _ = SetFocus(Some(chat));
-        let _ = AttachThreadInput(own, theirs, false);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        GetGUIThreadInfo(theirs, &mut gui).unwrap();
-        (front, gui.hwndFocus)
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
     };
-    assert_eq!((focus, unsafe { GetForegroundWindow() }), (chat, front));
+    // SAFETY: plain calls; the structure has its size.
+    let now = unsafe {
+        LockSetForegroundWindow(LSFW_UNLOCK).unwrap();
+        GetGUIThreadInfo(GetWindowThreadProcessId(chat, None), &mut gui).unwrap();
+        GetForegroundWindow()
+    };
+    assert_eq!((gui.hwndFocus, now), (chat, front));
     let target = TargetBinding {
         pid,
         start_time: win::probe::start_time(pid).unwrap(),
     };
+    (form, out, target, in_front, front)
+}
+
+/// Return after a text typed by number goes to the box with the text, also in an
+/// app that opened behind another one. That one stays in front.
+#[test]
+fn return_reaches_the_box_of_an_app_that_opened_behind() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    win::init().unwrap();
+    let (_form, out, target, _in_front, front) = opened_behind("");
     let mut b = win::backends(Some(target), true).unwrap();
     let screen = b.capture.display_bounds(1).unwrap();
     let size = [screen[2] as u32, screen[3] as u32];
@@ -976,6 +983,34 @@ fn return_reaches_the_box_of_an_app_that_opened_behind() {
     let heard = out.recv_timeout(Duration::from_secs(5));
     assert_eq!(heard.as_deref(), Ok("Search: Return invoice"));
     assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+}
+
+/// The box that is left opens a message box, and Windows waits for its answer.
+/// The task does not: nothing is typed, and the next list has the "OK".
+#[test]
+fn a_message_box_of_the_box_that_is_left_does_not_hold_the_task() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let ask = "[void][Windows.Forms.MessageBox]::Show($f, 'Name is missing', 'Question')";
+    let (_form, _out, target, _in_front, _) = opened_behind(ask);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let search = |e: &&AxElement| e.role == "field" && e.title.as_deref() == Some("Search");
+    let search = table.iter().find(search).unwrap_or_else(|| panic!("{table:?}"));
+    let start = Instant::now();
+    let typed = b.ax.act(target, search, &AxAction::Insert("invoice".into()));
+    assert_eq!(typed, Err("stale_target".into()));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let ok = |e: &&AxElement| e.role == "button" && e.title.as_deref() == Some("OK");
+    let ok = table.iter().find(ok).unwrap_or_else(|| panic!("{table:?}"));
+    b.ax.act(target, ok, &AxAction::Press).unwrap();
 }
 
 /// "Save this as ..." went over the old file: the dialog showed the new name

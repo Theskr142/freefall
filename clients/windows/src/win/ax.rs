@@ -374,29 +374,53 @@ fn in_front(h: HWND) -> bool {
 }
 
 /// Moves the keyboard to another control of a window that is behind another
-/// app: that app stays in front.
-fn move_keyboard(to: HWND) {
+/// app: that app stays in front. Windows waits until the app is done with it,
+/// and a box that is left may open a message box first. So this waits in a
+/// thread of its own, two seconds at most: a new picture shows the message box.
+fn move_keyboard(to: HWND) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
-    // SAFETY: plain calls; the two threads share their input only in between.
-    unsafe {
-        // A thread has its own message queue after the first look at it.
-        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
-        let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(to, None));
-        if AttachThreadInput(own, theirs, true).as_bool() {
-            let _ = SetFocus(Some(to));
-            let _ = AttachThreadInput(own, theirs, false);
-        }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, PM_NOREMOVE, PeekMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
+    };
+    const WAIT_MS: u32 = 2000;
+    // SAFETY: a message without data; a stale handle fails.
+    if unsafe { SendMessageTimeoutW(to, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, WAIT_MS, None) }.0 == 0 {
+        return Err(NOT_RESPONDING.into());
     }
+    let (done, moved) = std::sync::mpsc::channel();
+    let to = to.0 as isize;
+    std::thread::spawn(move || {
+        let to = probe::hwnd(to);
+        // SAFETY: plain calls; the two threads share their input only in between.
+        unsafe {
+            // A thread has its own message queue after the first look at it.
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(to, None));
+            if AttachThreadInput(own, theirs, true).as_bool() {
+                let _ = SetFocus(Some(to));
+                let _ = AttachThreadInput(own, theirs, false);
+            }
+        }
+        let _ = done.send(());
+    });
+    let limit = std::time::Duration::from_millis(WAIT_MS.into());
+    moved.recv_timeout(limit).map_err(|_| "stale_target".into())
 }
 
 /// The next key, often Return, goes to the control with the keyboard: give it
 /// to the box that gets the text. An app that lost the front has it nowhere,
 /// and the key goes to the box used last. One that opened behind another app
-/// keeps it in a control all the same. A box that does not take it is behind a
-/// new dialog: a new picture shows it.
+/// keeps it in a control all the same. While a dialog is open its app switches
+/// the window behind it off, and a box there gets nothing: a new picture shows
+/// the dialog.
 unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    // SAFETY: plain queries; a stale handle is off.
+    if !unsafe { IsWindowEnabled(GetAncestor(field, GA_ROOT)) }.as_bool() {
+        return Err("stale_target".into());
+    }
     let (now, front) = (keyboard_in(field), in_front(field));
     // SAFETY: plain queries. Another window of the app: the person may be typing there.
     let same = unsafe { GetAncestor(now, GA_ROOT) == GetAncestor(field, GA_ROOT) };
@@ -407,7 +431,7 @@ unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), 
         // SAFETY: a live element of the target.
         let _ = unsafe { live.SetFocus() };
     } else {
-        move_keyboard(field);
+        move_keyboard(field)?;
     }
     for _ in 0..10 {
         if keyboard_in(field) == field {
