@@ -90,6 +90,7 @@ ANSWERS = {
         TODAY,
     ),
     "OpenRouter, the key's limit": (OPENROUTER, 403, openrouter_limit(403, "openrouter_key_limit"), SPENT),
+    "OpenRouter, the key's limit as 402": (OPENROUTER, 402, openrouter_limit(402, "openrouter_key_limit"), SPENT),
     "OpenRouter, a team budget": (OPENROUTER, 403, openrouter_limit(403, "openrouter_guardrail_budget"), SPENT),
     "OpenRouter, a refused key": (OPENROUTER, 403, dict(code=403, message="Invalid credentials"), KEY_STEP),
     "OpenRouter, too many at once": (OPENROUTER, 402, openrouter_limit(402, "openrouter_in_flight_budget"), MINUTE),

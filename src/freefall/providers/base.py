@@ -203,7 +203,7 @@ def refusal(e: BaseException) -> str | None:
     status, text = _status(e), str(e)
     if status == 402 and IN_FLIGHT in text:
         return "limit"
-    if status == 403 and SPENT in text:
+    if status in (402, 403) and SPENT in text:
         return "budget"
     if status == 402 or (status in (400, 429) and _NO_CREDIT.search(text)):
         return "credit"
