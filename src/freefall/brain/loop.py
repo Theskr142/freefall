@@ -43,6 +43,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..elements import ElementTable
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, too_long, unreadable_reply
 from ..redact import error_text
@@ -107,6 +108,10 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
+# How long after the request a mouse line waits for the list of controls read
+# for the planner's frame. Reading a long web page took 0.5 to 1.1 s. The time
+# counts from the request, so a planner that needs longer never waits here.
+NAMES_WAIT_S = 1.0
 # Turns in a row whose every desktop line was refused before a run stops as stuck
 # (public #1226): a refused line never reaches the client, so the screen
 # cannot change and more turns only repeat the refusal.
@@ -594,6 +599,9 @@ class Brain:
         # line may bring another forward (`_plan`); None = unknown.
         self._plan_app: str | None = None
         self._hold_points: dict[int, tuple[int, int] | None] = {}  # id(hold mouse line) -> where it presses
+        self._lands: dict[int, tuple[int, int]] = {}  # id(line) -> the point its mouse button fires at
+        self._names_from: Frame | None = None  # a list read for this frame or later may name what a line lands on
+        self._names_due = (-1, 0.0)  # frame seq, loop time: how long a line waits for that list
         self._held_at: tuple[int, int] | None = None  # where the held mouse button went down
         self._focus_moved_t = 0.0  # monotonic time the last focus-moving line ran
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
@@ -1042,9 +1050,11 @@ class Brain:
             self.draw_budget.dismissed(ids or [])
         self.feedback = merge_feedback(self.feedback, [draw.feedback_line(kind, ids, by)])
 
-    def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
-        table = self.table
+    def _hit(self, x: int, y: int, table: ElementTable | None = None) -> dict | None:
+        """The smallest element of a table (this turn's by default) under a
+        point, or None."""
+        if table is None:
+            table = self.table
         if table is None:
             return None
         hits = [
@@ -1053,6 +1063,37 @@ class Brain:
             if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
         return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+
+    def _names_at(self, x: int, y: int) -> list[dict]:
+        """What the safety check calls the control under a point. A slow app's
+        list can arrive while the planner writes: the newest list that fits
+        its frame comes first, then the list the planner saw."""
+        tables, f = [self.table], self._names_from
+        if self.elements and f is not None:
+            newest = self.elements.for_frame(f.width, f.height)
+            if newest is not None and newest is not self.table and newest.frame_seq >= f.seq:
+                tables.insert(0, newest)
+        return [el for t in tables if t is not None and (el := self._hit(x, y, t))]
+
+    async def _late_name(self, cmd: Command, frame: Frame, held: frozenset[str], assessed: Verdict) -> Verdict:
+        """Right before a mouse line goes out: ask when the newest list names
+        a risky control where it lands. The list for the planner's frame may
+        have come after the line was checked, or still be on its way: wait for
+        it at most NAMES_WAIT_S from the request, once per frame. With none by
+        then, the list before it is better than no name."""
+        at = self._lands.pop(id(cmd), None)
+        if at is None or not self.elements or assessed.action != "allow" or self._stopping() or self._releasing:
+            return assessed
+        if not self.gate.needs_risk_check(cmd, held):
+            return assessed
+        now = asyncio.get_running_loop().time()
+        if self._names_due[0] != frame.seq:
+            self._names_due = (frame.seq, now + NAMES_WAIT_S)
+        left = max(0.0, self._names_due[1] - now)
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height, left)
+        el = self._hit(*at, table) if table is not None and not self._stopping() else None
+        why = self.gate.floor(cmd, targets=[el]) if el else ""
+        return replace(assessed, action="confirm", reason=why) if why else assessed
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -1122,20 +1163,25 @@ class Brain:
         v, a = cmd.verb, cmd.args
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
-        out: list[dict | None] = []
+        out: list[dict] = []
+        at: tuple[int, int] | None = None
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
         if v in ("click", "double") and "x" in a:
-            out.append(self._hit(a["x"], a["y"]))
+            at = (a["x"], a["y"])
         elif v == "drag":
-            out.append(self._hit(a["x2"], a["y2"]))
+            at = (a["x2"], a["y2"])
         elif (
             v in ("hold", "release")
             and (a.get("key") == "mouse" or (a.get("key") == "all" and "mouse" in self._planned_held))
             and self._pointer_at is not None
         ):
-            out.append(self._hit(*self._pointer_at))
+            at = self._pointer_at
         elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
+        self._lands.pop(id(cmd), None)
+        if at is not None:
+            self._lands[id(cmd)] = at
+            out += self._names_at(*at)
         targets = [e for e in out if e]
         focused = self._focused()
         in_field = bool(focused) and all(e.get("role") in TEXT_ROLES for e in focused)
@@ -1675,6 +1721,7 @@ class Brain:
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            self._names_from = frame
             plan = self._plan(cmd)
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context, **plan))
         mouse = cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse"
@@ -1689,7 +1736,8 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize_or_discard(cmd, await assessment, timing, held)
+            assessed = await self._late_name(cmd, frame, (plan or {}).get("held", frozenset()), await assessment)
+            verdict = await self._finalize_or_discard(cmd, assessed, timing, held)
             if verdict is None:
                 return
         timing.extra["verdict"] = verdict.action
@@ -2107,6 +2155,9 @@ class Brain:
         if not frames or frames[-1] is not frame or (self.elements and self.frames_held and self.frames_held()):
             self.table = None
             return None
+        self._lands.clear()
+        self._names_from = frame
+        self._names_due = (frame.seq, asyncio.get_running_loop().time() + NAMES_WAIT_S)
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
