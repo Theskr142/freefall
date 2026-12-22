@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator, Sequence
 
 from ._http import read_to_end, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+# Claude 5 thinks before it writes unless it is told not to, and max_tokens
+# covers both: a long thought left no line. So it gets this much on top. Billed
+# only when used. Older models think only when asked, and some take 4,096 at most.
+THINKING_HEADROOM = 8192
+_THINKS = re.compile(r"claude-[a-z]+-(?:[5-9]|[1-9]\d)(?!\d)")
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -25,6 +31,8 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         ]
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
+    if _THINKS.match(model):
+        max_tokens += THINKING_HEADROOM
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
         payload["system"] = system
