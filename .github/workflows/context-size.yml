@@ -1,0 +1,46 @@
+# Try-only. A window that does not fit a local model's default context: is the smaller
+# second request taken by a real Ollama? No secrets, no cloud model. Do not merge.
+name: Context size
+on:
+  push:
+    branches: [windows-rc-try-context-size-4]
+permissions:
+  contents: read
+jobs:
+  ask:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      OLLAMA_VERSION: v0.40.25
+      OLLAMA_SHA256: cdc2e8b70f6550fc42979eafc2dc1b8d1d2ed9343f430660696bb0a81027c373
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: 60m
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "3.13"}
+      - run: python -m venv venv && ./venv/bin/pip install -q -e '.[dev]'
+      - name: Ollama and the model
+        run: |
+          curl -fsSL -o ollama.tar.zst "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-linux-arm64.tar.zst"
+          echo "$OLLAMA_SHA256  ollama.tar.zst" | sha256sum -c -
+          mkdir ollama && tar --zstd -xf ollama.tar.zst -C ollama && rm ollama.tar.zst
+          nohup ./ollama/bin/ollama serve > ollama.log 2>&1 &
+          for i in $(seq 30); do curl -fs http://127.0.0.1:11434/api/version && break; sleep 1; done
+          ./ollama/bin/ollama pull qwen3-vl:2b-instruct 2>&1 | tail -1
+          for h in bd2179e37645d5435e0214e5399e5997408a7e9685ba527cbb60726e6a32fd99 4dc7bc5863d7fc3ad784acf677f72f009ab5fd3758855f1996b678b621817190; do
+            echo "$h  $HOME/.ollama/models/blobs/sha256-$h" | sha256sum -c -
+          done
+      - name: As Ollama is by default, started fresh for each case
+        run: |
+          for c in short100 long150 short20; do
+            pkill -x ollama || true; sleep 3; pkill -f llama-server || true
+            nohup ./ollama/bin/ollama serve >> ollama.log 2>&1 &
+            for i in $(seq 30); do curl -fs http://127.0.0.1:11434/api/version > /dev/null && break; sleep 1; done
+            echo "== $c" | tee -a ollama.log
+            ./venv/bin/python context-size/second_try.py ollama:qwen3-vl:2b-instruct 480 "$c"
+          done
+      - name: What the server saw
+        if: always()
+        run: grep -E "^== |new prompt|exceed|truncat|n_ctx_slot|default context" ollama.log | cut -c1-240 || true
