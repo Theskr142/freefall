@@ -164,7 +164,7 @@ def windows_pipe(monkeypatch, waiting: list[int]):
         available._obj.value = waiting.pop(0) if len(waiting) > 1 else waiting[0]
         return 1
 
-    kernel32 = types.SimpleNamespace(PeekNamedPipe=peek)
+    kernel32 = types.SimpleNamespace(PeekNamedPipe=peek, GetFileType=lambda handle: 3)
     monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
     monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
 
@@ -263,7 +263,12 @@ def test_a_redirected_windows_stream_that_never_answers_expires(monkeypatch):
     reads = []
     monkeypatch.setattr(sys, "stdin", NeverAnswering())
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(terminal, "_wait_readable_windows", lambda fd, remaining: False)
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
+    import ctypes as real_ctypes
+
+    kernel32 = types.SimpleNamespace(GetConsoleMode=lambda handle, mode: 0)  # not a console
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(terminal, "_wait_readable_windows", lambda fd, remaining, cancelled=None: False)
     monkeypatch.setattr(terminal.os, "read", lambda fd, size: reads.append(fd) or b"")
 
     started = time.monotonic()
@@ -313,12 +318,23 @@ class FakeTty(io.StringIO):
     def isatty(self) -> bool:
         return True
 
+    def fileno(self) -> int:
+        return 0  # a console has a descriptor; GetConsoleMode is asked about it
+
 
 def windows_console(monkeypatch, keys: str | None) -> FakeConsole:
     out = io.StringIO()
     console = FakeConsole(keys, out)
+    import ctypes as real_ctypes
+
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch))
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch, get_osfhandle=lambda fd: 1234),
+    )
+    kernel32 = types.SimpleNamespace(GetConsoleMode=lambda handle, mode: 1)
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
     monkeypatch.setattr(sys, "stdin", FakeTty())
     monkeypatch.setattr(sys, "stdout", out)
     return console
@@ -360,3 +376,189 @@ def test_windows_console_ctrl_c_interrupts(monkeypatch):
     windows_console(monkeypatch, "\x03")
     with pytest.raises(KeyboardInterrupt):
         terminal.ask_line("[y/N] ", 5.0)
+
+
+def windows_handle(monkeypatch, file_type: int, waiting: list[int], reads: list[int], polls: list[int] | None = None):
+    """The Windows API surface the wait uses: what kind of handle stdin is, how
+    many bytes a pipe has waiting, and what a read returns."""
+    import ctypes as real_ctypes
+
+    def peek(handle, buffer, size, read, available, left):
+        if polls is not None:
+            polls.append(1)
+        available._obj.value = waiting.pop(0) if len(waiting) > 1 else waiting[0]
+        return 1
+
+    kernel32 = types.SimpleNamespace(
+        PeekNamedPipe=peek,
+        GetFileType=lambda handle: file_type,
+        GetConsoleMode=lambda handle, mode: 0,  # not a console
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(terminal.os, "read", lambda fd, size: reads.append(fd) or b"")
+
+
+class HandleStdin(io.RawIOBase):
+    """A redirected stdin as Windows shows it: no console, but a handle."""
+
+    def fileno(self) -> int:
+        return 0
+
+    def isatty(self) -> bool:
+        return False
+
+    def readable(self) -> bool:
+        return True
+
+
+class NulStdin(io.RawIOBase):
+    """A NUL device as Windows presents it: a character device that reports
+    itself as a tty, which is what sent the prompt down the console path."""
+
+    def fileno(self) -> int:
+        return 0
+
+    def isatty(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+
+def test_a_nul_that_reports_a_tty_is_not_read_as_a_console(monkeypatch):
+    """Windows reports isatty() for NUL, so the prompt took the console path and
+    polled kbhit() until the deadline instead of reading the EOF that was
+    already there. GetConsoleMode is what tells a console from another character
+    device: it fails on NUL."""
+    reads: list[int] = []
+    windows_handle(monkeypatch, 2, [0], reads)  # FILE_TYPE_CHAR, not a console
+    monkeypatch.setattr(sys, "stdin", NulStdin())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setitem(
+        sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234, kbhit=lambda: False)
+    )
+
+    started = time.monotonic()
+    with pytest.raises(EOFError):
+        terminal.ask_line("[y/N] ", 5.0)
+    took = time.monotonic() - started
+
+    assert took < 1.0, f"polled the console for {took:.2f} s on a NUL device"
+    assert reads == [0], "the read behind the wait never answered"
+
+
+@windows_only
+def test_the_real_windows_nul_reads_as_eof_at_once():
+    """The same thing against the real device: stdin opened on NUL reports
+    isatty() true and answers a read with EOF at once."""
+    started = time.monotonic()
+    with open("NUL", "r") as nul:
+        assert nul.isatty(), "Windows is expected to report NUL as a tty"
+        old_stdin, old_stdout = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = nul, io.StringIO()
+        try:
+            with pytest.raises(EOFError):
+                terminal.ask_line("[y/N] ", 5.0)
+        finally:
+            sys.stdin, sys.stdout = old_stdin, old_stdout
+    took = time.monotonic() - started
+    assert took < 2.0, f"waited {took:.2f} s on a NUL device with a 5 s deadline"
+
+
+def test_a_nul_device_is_read_at_once_instead_of_polled(monkeypatch):
+    """stdin redirected from NUL is a character device, not a pipe: a read on it
+    answers immediately with EOF. Asking PeekNamedPipe about it reported no
+    bytes forever, so the prompt sat there for the whole deadline before
+    refusing a run nobody could answer."""
+    reads: list[int] = []
+    windows_handle(monkeypatch, 2, [0], reads)  # FILE_TYPE_CHAR
+    monkeypatch.setattr(sys, "stdin", HandleStdin())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+
+    started = time.monotonic()
+    with pytest.raises(EOFError):
+        terminal.ask_line("[y/N] ", 5.0)
+    took = time.monotonic() - started
+
+    assert took < 1.0, f"waited {took:.2f} s for a deadline it did not need"
+    assert reads == [0], "the read behind the wait never answered"
+
+
+def test_a_nul_device_wait_returns_before_the_deadline(monkeypatch):
+    """The wait itself, without a read behind it: a handle that is not a pipe is
+    readable now."""
+    windows_handle(monkeypatch, 2, [0], [])
+    started = time.monotonic()
+    assert terminal._wait_readable_windows(0, 1.0) is True
+    assert time.monotonic() - started < 0.5
+
+
+def test_a_withdrawn_prompt_stops_polling(monkeypatch):
+    """A prompt whose turn is cancelled must stop waiting: nothing is listening
+    for the answer any more, and the poll loop used to hold the process open
+    until the deadline ran out."""
+    windows_handle(monkeypatch, 3, [0], [])  # FILE_TYPE_PIPE, never any bytes
+    monkeypatch.setattr(sys, "stdin", HandleStdin())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    withdrawn = threading.Event()
+    threading.Timer(0.2, withdrawn.set).start()
+
+    started = time.monotonic()
+    with pytest.raises(terminal.PromptCancelled):
+        terminal.ask_line("[y/N] ", 30.0, withdrawn)
+    took = time.monotonic() - started
+
+    assert took < 2.0, f"kept polling {took:.2f} s after the prompt was withdrawn"
+
+
+def test_a_cancelled_confirm_leaves_nothing_polling(monkeypatch):
+    """The gate's confirmation, cancelled while it waits: the thread behind it
+    has to stop instead of reading to the deadline and delaying exit."""
+    polls: list[int] = []
+    windows_handle(monkeypatch, 3, [0], [], polls)
+    monkeypatch.setattr(sys, "stdin", HandleStdin())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(gate, "CONFIRM_TIMEOUT_S", 5.0)
+    cmd = parse_line("press return")
+
+    async def cancel_mid_prompt() -> None:
+        task = asyncio.create_task(terminal_confirm(cmd, Verdict("confirm", reason="sends a message")))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    started = time.monotonic()
+    asyncio.run(cancel_mid_prompt())
+    assert time.monotonic() - started < 2.0, "the cancelled prompt held the run open"
+
+    settled = len(polls)
+    time.sleep(0.3)
+    assert len(polls) <= settled + 1, "the prompt kept polling after the turn was cancelled"
+
+
+def test_an_in_memory_stream_keeps_the_deadline(monkeypatch):
+    """A stdin with no file descriptor cannot be polled, so the read runs in a
+    worker thread: the deadline still has to hold, as it did before the prompt
+    owned it."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    blocked = threading.Event()
+
+    def never_answers(prompt: str) -> str:
+        blocked.wait(10)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", never_answers)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            terminal.ask_line("[y/N] ", 0.2)
+        took = time.monotonic() - started
+        assert took < 2.0, f"waited {took:.2f} s with a 0.2 s deadline"
+    finally:
+        blocked.set()
