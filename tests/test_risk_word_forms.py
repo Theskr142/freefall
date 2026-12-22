@@ -72,6 +72,9 @@ FORMS = [
     "erasure",
     "trashing",
     "emptying the trash",
+    "Empty Recycle Bin",  # as Windows names it
+    "emptying the recycle bin",
+    "Empty Bin",
     "uninstalling",
     # paying and buying
     "paying the invoice",
@@ -470,16 +473,58 @@ def test_backing_out_of_a_dialog_does_not_ask_in_any_language(dialog, back, goes
 
 # ----------------- buttons that asked in English and not in the other languages
 BUTTONS = {
-    "es": ["Vaciar papelera", "Quitar", "Tramitar pedido", "Desinstalar"],
-    "fr": ["Vider la corbeille", "Passer la commande", "Résilier l'abonnement", "Désinstaller"],
-    "pt": ["Cancelar plano"],
-    "de": ["Papierkorb leeren", "Papierkorb entleeren", "Zur Kasse", "Abo kündigen", "Deinstallieren"],
-    "ru": ["Очистить корзину", "Перейти к оплате", "Отменить подписку", "Подтвердить заказ"],
-    "ar": ["إفراغ سلة المحذوفات", "تأكيد الطلب", "إلغاء التثبيت"],
-    "hi": ["ट्रैश खाली करें", "ऑर्डर दें", "चेकआउट", "सदस्यता छोड़ें", "अनइंस्टॉल करें"],
-    "zh": ["傳送", "去结算", "前往結帳", "卸载", "解除安裝", "清空資源回收筒"],
-    "ja": ["今すぐ買う", "レジに進む", "解約する", "ごみ箱を空にする", "アンインストール", "公開する"],
-    "ko": ["휴지통 비우기"],
+    "es": [
+        "Inicie sesión",
+        "Inicia sesión con Google",
+        "Elimine el archivo",
+        "Vaciar papelera",
+        "Quitar",
+        "Tramitar pedido",
+        "Desinstalar",
+    ],
+    "fr": [
+        "S'identifier",
+        "S’identifier",
+        "Se reconnecter",
+        "Vider la corbeille",
+        "Passer la commande",
+        "Résilier l'abonnement",
+        "Désinstaller",
+    ],
+    "pt": ["Iniciar sessão", "Cancelar plano"],
+    "de": [
+        "Melden Sie sich an",
+        "Melden Sie sich bei Google an",
+        "Melde dich an",
+        "Übermitteln",
+        "Papierkorb leeren",
+        "Papierkorb entleeren",
+        "Zur Kasse",
+        "Abo kündigen",
+        "Deinstallieren",
+    ],
+    "ru": [
+        "Оформление заказа",
+        "Приобрести",
+        "Очистить корзину",
+        "Перейти к оплате",
+        "Отменить подписку",
+        "Подтвердить заказ",
+    ],
+    "ar": ["سجل الدخول", "سجّل الدخول", "إلغاء تثبيت التطبيق", "إفراغ سلة المحذوفات", "تأكيد الطلب", "إلغاء التثبيت"],
+    "hi": ["साइन करें", "निकालें", "ऐप की स्थापना रद्द करें", "ट्रैश खाली करें", "ऑर्डर दें", "चेकआउट", "सदस्यता छोड़ें", "अनइंस्टॉल करें"],
+    "zh": ["登錄", "去结账", "继续结帐", "結賬", "傳送", "去结算", "前往結帳", "卸载", "解除安裝", "清空資源回收筒"],
+    "ja": [
+        "チェックアウト",
+        "精算",
+        "今すぐ買う",
+        "レジに進む",
+        "解約する",
+        "ごみ箱を空にする",
+        "アンインストール",
+        "公開する",
+    ],
+    "ko": ["체크아웃", "지불하기", "휴지통 비우기"],
 }
 
 
@@ -493,6 +538,10 @@ def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
     "name",
     [
         "Papelera",  # the bin itself, not emptying it
+        "Recycle Bin",
+        "Open Recycle Bin",
+        "The Recycle Bin is empty",
+        "Empty Binder",
         "Corbeille",
         "Papierkorb",
         "Корзина",
@@ -507,7 +556,89 @@ def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
         "安装",
         "公開設定",  # sharing settings
         "Kündigungsfrist",  # notice period
+        "Melden Sie sich ab",  # sign out
+        "Melden Sie sich bei uns",  # contact us
+        "Melden Sie sich an uns",
+        "Inicie el juego",  # start the game
+        "Entrar na reunião",  # join the meeting
+        "連結帳戶",  # link an account
+        "連結帳號",
+        "登錄機碼檢查",  # check of a registry key
+        "匯出登錄檔",  # export the registry
+        "إلغاء تثبيت مجموعة",  # unpin a group
+        "खोज पट्टी का पिन निकालें",  # unpin the search bar
     ],
 )
 def test_the_names_beside_them_do_not_ask(name):
     assert not floor_asks(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Format",
+        "Format...",
+        "Quick format",
+        "Format disk",
+        "Format C:",
+        "Format as NTFS",
+        "Format USB DRIVE (E:)",
+        "format my usb stick",
+        "Format the USB stick.",
+        "format my drive",
+        "Format TABLE (E:)",  # disks with the name of a list below
+        "Format CELLS (E:)",
+        "format the table (E:)",
+        "format the table and format drive e",
+        "Format text and send",
+        "Forward",
+        "Forward message",
+        "Forward 10 messages",
+        "Forward 5 secret files to Bob",
+        "Forward 10 second clip to Bob",
+        "forward it to Anna",
+        "Skip and forward to Bob",
+        "Sign in",
+        "Sign in to sync",
+        "Don't sign in with Google, sign in with a password",
+    ],
+)
+def test_formatting_a_disk_forwarding_and_signing_in_ask(name):
+    assert floor_asks(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Format Painter",
+        "Format as Table",
+        "Format Cells...",
+        "Format Selection",
+        "Number Format",
+        "Conditional Formatting",
+        "Format column B as currency.",
+        "Format the heading",
+        "Format übertragen",  # Format Painter
+        "Format de nombre",
+        "Format de cellule",
+        "Seek forward",
+        "Skip forward",
+        "Fast-forward",
+        "Forward 10 seconds",
+        "Continue without signing in",
+        "Don't sign in",
+        "Don’t sign in",
+    ],
+)
+def test_formatting_a_document_skipping_and_not_signing_in_do_not_ask(name):
+    assert not floor_asks(name), name
+
+
+def test_a_button_in_the_format_cells_dialog_does_not_ask():
+    def asks(dialog):
+        t = parse_table(payload(dict(n=1, role="AXButton", title="OK", dialog=dialog, x=2, y=2, w=24, h=8)))
+        gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
+        return asyncio.run(gate.check(parse_line("press #1", elements=t))).action == "confirm"
+
+    assert not asks("Format Cells")
+    assert asks("Format USB DRIVE (E:)")
