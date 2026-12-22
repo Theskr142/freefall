@@ -165,7 +165,8 @@ def test_it_is_off_everywhere_else(monkeypatch, create):
 def test_a_replay_a_browser_and_other_words_ask(monkeypatch):
     assert go(monkeypatch, event=dict(replay=True)).asked == ASKED
     for app in ("Google Chrome", "Pale Moon", "Coinbase"):
-        assert go(monkeypatch, create=dict(target_app=app)).asked == ASKED
+        # Not a known chat or mail app: a bare yes is not enough there.
+        assert go(monkeypatch, create=dict(target_app=app)).asked == [("send key", ASKED[0][1])]
     assert go(monkeypatch, request="Text Sarah Cohen that I'm not coming").asked == ASKED
     assert go(monkeypatch, request="Text Dana that I'm running late").asked == ASKED
     c = go(monkeypatch, request="Tell me what Sarah wrote", yes=True)
