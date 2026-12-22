@@ -357,8 +357,8 @@ pub(crate) struct Asks {
     open: Option<Open>,
     /// By `cmd_id`. A look: the person said yes and it was not used yet.
     answers: VecDeque<(String, Option<Look>)>,
-    /// The command whose question last went ahead by itself.
-    went_ahead: Option<String>,
+    /// The command whose question last came with a count.
+    counted: Option<String>,
     /// It went ahead by itself just now: the brain may still hear the person.
     still_heard: Option<(Question, Instant)>,
     /// The command that last used its yes.
@@ -407,17 +407,21 @@ impl Asks {
         self.is_open_for(cmd_id) || self.answers.iter().any(|(c, _)| c == cmd_id)
     }
 
-    /// A question that went ahead by itself may be asked once more, for a real
+    /// The brain offered to let this command go ahead by itself.
+    pub(crate) fn counts(&mut self, cmd_id: &str) {
+        self.counted = Some(cmd_id.to_string());
+    }
+
+    /// A question that came with a count may be asked once more, for a real
     /// answer: the person said something else meanwhile, or the app changed.
     /// The yes it had is gone.
     pub(crate) fn ask_again(&mut self, cmd_id: &str, question: &Question) -> bool {
         let unused = |(c, look): &(String, Option<Look>)| c == cmd_id && look.is_some();
-        let again = question.goes_ahead.is_none()
-            && self.went_ahead.as_deref() == Some(cmd_id)
-            && self.answers.iter().any(unused);
+        let again =
+            question.goes_ahead.is_none() && self.counted.as_deref() == Some(cmd_id) && self.answers.iter().any(unused);
         if again {
             self.answers.retain(|(c, _)| c != cmd_id);
-            self.went_ahead = None;
+            self.counted = None;
         }
         again
     }
@@ -426,9 +430,6 @@ impl Asks {
     pub(crate) fn open(&mut self, question: Question, cmd_id: String, look: Look, now: Instant) {
         debug_assert!(self.open.is_none());
         self.still_heard = None;
-        if question.goes_ahead.is_some() {
-            self.went_ahead = Some(cmd_id.clone());
-        }
         self.events.push(AskEvent::Opened(question.clone()));
         self.open = Some(Open {
             cmd_id,

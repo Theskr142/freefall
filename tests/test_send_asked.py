@@ -442,6 +442,32 @@ def test_who_speaks_as_it_goes_ahead_is_heard_out(monkeypatch, begun_ms, words, 
     assert c.asked == (ASKED if asks else [])
 
 
+def test_a_microphone_that_closes_in_the_middle_of_a_word_asks(monkeypatch):
+    """The word began while the app was read again, the last thing before it goes out."""
+    chats = []
+
+    async def show(c, key):
+        chats.append(c)
+        await send(c.ws, "confirm.listen", confirm_id=key)
+        for n in range(25):
+            await c.ws.send(HEADER.pack(2, 0.5, n) + b"\0\0" * 480)
+
+    async def ax_query(self):
+        found = await real(self)
+        if self.ear is not None:
+            for _ in range(2):
+                self.ear.feed(b"\0\x20\0\xe0" * 240)
+            await send(chats[0].ws, "input.audio.end")
+            await asyncio.sleep(0.1)
+        return found
+
+    real = server.Session.ax_query
+    monkeypatch.setattr(server.Session, "ax_query", ax_query)
+    create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
+    c = go(monkeypatch, create=create, show=show)
+    assert len(c.went) == 1 and PRESS not in c.ran and c.asked == ASKED
+
+
 def test_a_sound_that_was_no_word_does_not_stop_it(monkeypatch):
     late = []
 

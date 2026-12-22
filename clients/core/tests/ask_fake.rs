@@ -706,6 +706,12 @@ fn a_send_the_user_asked_for_goes_ahead_only_where_the_launcher_shows_it() {
     s.lines();
     s.ask_as("c3", goes.clone());
     assert_eq!(s.lines(), [format!("ask kc3 55 {ASKS}")]);
+    // It may be asked once more too: the app changed after the yes.
+    s.c.answer("kc3", true).unwrap();
+    s.lines();
+    s.ask_as("c3", json!({"about": "send"}));
+    assert_eq!(s.lines(), [format!("ask kc3 55 {ASKS}")]);
+    assert_eq!(s.run("c3", "press #1"), NOT_YES);
     // A launcher that did not say it shows this.
     let mut s = start(Mode::Background);
     s.ask_as("c1", goes);

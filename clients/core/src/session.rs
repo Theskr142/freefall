@@ -948,6 +948,9 @@ impl<T: Transport> Client<T> {
                     "Freefall cannot check this window well enough to ask you. Please {step} yourself."
                 ));
             })?;
+            if q.goes_ahead.is_some() {
+                self.asks.counts(&cmd_id);
+            }
             // Only words the person can see go ahead without a yes.
             q.goes_ahead = q.goes_ahead.filter(|_| look.words_asked && self.cfg.sends_as_asked);
             Ok((q, cmd_id, look))

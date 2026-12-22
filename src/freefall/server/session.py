@@ -965,6 +965,8 @@ class Session:
             case "input.audio.end":
                 if self.ear_open:
                     self.ear_open = False
+                    if self.speaking():
+                        self.order = None  # cut off: nobody knows what they were going to say
                     self.close_ear()
                     return
                 self.order = None
