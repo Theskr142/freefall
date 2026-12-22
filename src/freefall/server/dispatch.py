@@ -619,6 +619,7 @@ class SessionBrain(Brain):
     _recoveries = 0
     _selected_all = False  # the line before this one was a Background select-all
     _refused_line = None  # the last action line, when the client refused it
+    _skip_settle = False
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -748,6 +749,9 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        previous_dispatch = self._last_dispatch_t
+        previous_dispatch_client = self._last_dispatch_client_t
+        previous_client_t = self._last_posted_client_t
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
@@ -829,6 +833,12 @@ class SessionBrain(Brain):
             ):
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
+                # Nothing was posted. Keep both clocks on the last real input
+                # and wait only if an earlier action still needs a reaction.
+                self._last_dispatch_t = previous_dispatch
+                self._last_dispatch_client_t = previous_dispatch_client
+                self._last_posted_client_t = previous_client_t
+                self._skip_settle = self._last_mutating_cmd is None
                 self._recoveries += 1
                 code = refusal_code(error, s.mode, platform)
                 if select_all(cmd) and code in NO_REPLACE_RECOVERY_HINTS:
@@ -888,6 +898,19 @@ class SessionBrain(Brain):
         elif table is not None and table.frame_seq >= fresh.seq:
             return
         self.killswitch.trigger("no fresh element list")
+
+    async def _settle(self) -> bool:
+        if self._skip_settle:
+            return False
+        return await super()._settle()
+
+    async def _watch_app_response(self, timing: ActionTiming) -> None:
+        # Don't attribute a later screen change to an action the client refused.
+        s = getattr(self.executor, "s", None)
+        error = timing.extra.get("error")
+        if isinstance(self.executor, WireSink) and recoverable(error, s.mode, resolve_platform(s.platform)):
+            return
+        await super()._watch_app_response(timing)
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
@@ -952,6 +975,7 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        self._skip_settle = False
         try:
             result = await super()._turn(turn)
         except Exception as exc:
