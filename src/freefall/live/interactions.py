@@ -50,7 +50,7 @@ from ..providers.base import ProviderError
 from ..providers.gemini_live import LostConnections
 from ..redact import redact
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
+from .base import LiveEvent, Usage, resample_pcm16, with_now
 
 DEFAULT_MODEL = "gemini-live-duplex-1"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -191,6 +191,7 @@ class GeminiInteractionsBackend:
         self._ws = await self._cm.__aenter__()
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        system = with_now(system)
         self._system, self._tools = system, tuple(tools)
         self._closed = False
         await self._open()
