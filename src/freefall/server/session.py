@@ -2035,18 +2035,67 @@ class Session:
         await self.publish_tasks()
 
     async def close(self):
-        async with AsyncExitStack() as cleanup:
-            if self.telemetry:
-                cleanup.callback(self.telemetry.close)
-            cleanup.callback(self.tasks.close)
-            if self.capture:
-                cleanup.callback(self.capture.stop)
-            cleanup.push_async_callback(self.live_stop, notify=False)
-            if self.warming and not self.warming.done():
-                self.warming.cancel()  # a half-started app-server is closed by shared_client
-                with suppress(asyncio.CancelledError):
-                    await self.warming
+        # The socket handler runs this in its finally block, and a shutdown
+        # cancels socket tasks: the caller of a close in flight can be
+        # cancelled, once or repeatedly. Speech, planning and the warm-up are
+        # stopped right here, before the first yield to the loop, and the
+        # cleanup stack runs to the end whatever happens to the caller: a
+        # cancellation is parked and takes effect only after the warm-up join
+        # and the cleanup have finished.
+        cleanup = AsyncExitStack()
+        if self.telemetry:
+            cleanup.callback(self.telemetry.close)
+        cleanup.callback(self.tasks.close)
+        if self.capture:
+            cleanup.callback(self.capture.stop)
+        cleanup.push_async_callback(self.live_stop, notify=False)
+        if self.warming and not self.warming.done():
+            self.warming.cancel()  # a half-started app-server is closed by shared_client
+            # Stop speech and planning before yielding to warm-up cleanup: a
+            # transcription that is ready to run must not reach its provider
+            # while the session goes away. The join also consumes the warm-up's
+            # result or exception (the old inline gather(return_exceptions=True)),
+            # so a warm() that cleans up asynchronously and then fails never
+            # leaves the loop reporting "Task exception was never retrieved".
+            cleanup.push_async_callback(asyncio.gather, self.warming, return_exceptions=True)
+        parked = None
+        failure = None
+        try:
             await self.stop(False)
+        except asyncio.CancelledError as cancel:
+            parked = cancel  # the job cancels were already issued; the cleanup still runs
+        except BaseException as exc:
+            failure = exc  # unwind the cleanup stack first, then report it
+        finishing = asyncio.create_task(cleanup.aclose())
+        while True:
+            try:
+                await asyncio.shield(finishing)
+                break
+            except asyncio.CancelledError as cancel:
+                # AsyncExitStack itself may finish cancelled if a cleanup
+                # callback raises CancelledError. Do not retry a completed
+                # task forever; its callbacks have already unwound.
+                if finishing.done():
+                    if parked is None:
+                        parked = cancel
+                    break
+                parked = cancel
+            except BaseException as exc:
+                # The cleanup itself failed (a backend that will not close);
+                # when the caller was cancelled as well, the parked
+                # cancellation wins and the failure stays chained to it.
+                if parked is not None:
+                    raise parked from exc
+                raise
+        if parked is not None:
+            # Consume the cleanup outcome so it is never left unretrieved,
+            # then let the parked cancellation through.
+            if not finishing.cancelled():
+                finishing.exception()
+            raise parked
+        if failure is not None:
+            raise failure
+        return finishing.result()
 
     async def call(self, op, **args):
         if self.local and op == "run_task":
