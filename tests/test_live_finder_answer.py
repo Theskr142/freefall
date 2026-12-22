@@ -1,4 +1,4 @@
-"""Only one plain click in the finder's answer is the place of a control. A
+"""Only a click in the finder's answer is the place of a control. A
 scroll or a move says that the model does not see it. Offline."""
 
 import asyncio
@@ -24,8 +24,6 @@ def locate(reply, provider=None):
         "move 80 50",
         "inspect 10 15 30 20",
         "drag 10 10 80 50",
-        "click 80 50 right",
-        "click 80 50 left x3",
         "scroll 80 50 0 30\nclick 35 20",
         "click 35 20\nscroll 80 50 0 30",
         "click 35 20\nclick 80 50",
@@ -33,7 +31,7 @@ def locate(reply, provider=None):
         "It is not on this picture.",
     ],
 )
-def test_an_answer_that_is_not_one_plain_click_is_no_place(reply):
+def test_an_answer_that_is_not_one_click_is_no_place(reply):
     assert locate(reply) is None
 
 
@@ -41,6 +39,10 @@ def test_an_answer_that_is_not_one_plain_click_is_no_place(reply):
     "reply",
     [
         "click 35 20",
+        # For a file or an icon. What is done there comes from Live's own line.
+        "double 35 20",
+        "click 35 20 right",
+        "click 35 20 left x3",
         "```\nclick 35 20\n```",
         "```text\nclick 35 20\n```",
         "The search box is at the top left.\nclick 35 20",

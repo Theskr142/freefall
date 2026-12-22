@@ -455,8 +455,8 @@ class ProviderGrounder:
             else:
                 p = parse_line(line, width=frame.width, height=frame.height)
             if isinstance(p, Command) and p.verb in POINTER:
-                left = p.verb == "click" and p.args["button"] == "left" and p.args["count"] == 1
-                places.add((int(p.args["x"]), int(p.args["y"])) if left else None)
+                clicks = p.verb in ("click", "double")  # which button does not matter here
+                places.add((int(p.args["x"]), int(p.args["y"])) if clicks else None)
         # A scroll or a move names a place too, often the middle of the
         # picture, when the model does not see the target. Two places are none.
         return places.pop() if len(places) == 1 else None
