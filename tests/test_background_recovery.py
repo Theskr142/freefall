@@ -857,6 +857,8 @@ def test_the_question_says_when_a_yes_replaces_the_fields_text(monkeypatch, plat
         ):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[field])
+            while not s.elements.received:  # the brain reads `type #5` with this table
+                await asyncio.sleep(0)
             questions = []
             for lines in (["press ctrl+a", line], [line]):
                 work = asyncio.create_task(s.call("act", lines=lines))
