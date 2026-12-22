@@ -280,6 +280,27 @@ pub fn start_lost_brain_again(last: Option<Duration>) -> bool {
 
 pub const LOST_BRAIN_PAUSE: Duration = Duration::from_secs(5 * 60);
 
+/// How a request ended, for the notice while the task window is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Its client ended well: done, or stopped with Esc twice.
+    Ended,
+    /// Its client ended with an error or because time ran out.
+    Failed,
+    /// No client started, so nothing was shared.
+    NotStarted,
+}
+
+/// What the notice says about it. Never the answer or what the user asked:
+/// Windows keeps notices, and one can be on a screen that is shared.
+pub fn end_notice(end: End) -> &'static str {
+    match end {
+        End::Ended => "Your request has ended. Click to read the log.",
+        End::Failed => "Your request stopped before it was finished. Click to see why.",
+        End::NotStarted => "Your request did not start. Click to see why.",
+    }
+}
+
 /// How often the tray looks whether its brain still runs.
 pub const BRAIN_CHECK_MS: u32 = 2000;
 
