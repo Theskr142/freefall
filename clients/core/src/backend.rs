@@ -25,7 +25,8 @@ pub trait Capture {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
-    /// Top-level windows with their owning process (for Private mode).
+    /// Top-level windows with their owning process (for Private mode),
+    /// topmost first (Linux: bottom first).
     fn windows(&self) -> Vec<WindowInfo>;
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
