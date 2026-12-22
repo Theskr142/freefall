@@ -103,9 +103,9 @@ SHOW_VERBS = {"point_at", "el_point"} | draw.ALL_DRAW_VERBS
 ELEMENT_REF_VERBS = ELEMENT_VERBS | {"el_point"} | draw.ELEMENT_DRAW_VERBS
 # Lines with screenshot coordinates (grid conversion, stale checks).
 COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
-# Everything Guide mode lets through. Anything else (including `open`) is
-# refused in code (brain and client), so a verb added later is refused until
-# it is listed here.
+# Everything Guide mode lets through. Anything else is refused in code (brain
+# and client), so a verb added later is refused until it is listed here. The
+# one exception is an `open` line guide_open.py allows (capability `app.open`).
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000

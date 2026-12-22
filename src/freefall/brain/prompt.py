@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
+from ..guide_open import PROMPT as OPEN_APP_PROMPT
 from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
 from ..types import Frame
 
@@ -261,6 +262,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    guide_open: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -279,6 +281,7 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    guide_open: Guide may open one app the user named (guide_open.py).
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -295,7 +298,7 @@ def system_prompt(
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language)
+        return prompt + (OPEN_APP_PROMPT if guide_open else "") + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 

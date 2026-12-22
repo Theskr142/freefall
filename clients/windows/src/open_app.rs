@@ -2,6 +2,7 @@
 //! after one question. No brain, no model and no screen take part.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
 use freefall_client_core::consent;
 
@@ -18,6 +19,28 @@ pub trait StartMenu {
     /// The name on the Start menu of the app that `name` means.
     fn look_up(&self, name: &str, added: &[String]) -> Result<String, String>;
     fn open(&self, name: &str, added: &[String]) -> Result<(), String>;
+}
+
+/// Whether an app may still start. Reading the Start menu takes a moment, and
+/// a stop or a time limit in that moment holds: either the start begins or it
+/// is called off, never both.
+#[derive(Default)]
+pub struct Start(AtomicU8);
+
+impl Start {
+    const OPEN: u8 = 0;
+    const BEGUN: u8 = 1;
+    const OFF: u8 = 2;
+
+    /// Take the start. False when it was called off, or was taken before.
+    pub fn begin(&self) -> bool {
+        self.0.compare_exchange(Self::OPEN, Self::BEGUN, SeqCst, SeqCst).is_ok()
+    }
+
+    /// Nothing starts after this returns true. False: the start has begun.
+    pub fn call_off(&self) -> bool {
+        self.0.compare_exchange(Self::OPEN, Self::OFF, SeqCst, SeqCst) != Err(Self::BEGUN)
+    }
 }
 
 /// Look `name` up, ask with the name the Start menu shows, and open the app
@@ -70,8 +93,23 @@ pub fn added_path() -> Option<PathBuf> {
 
 /// The apps this user added; none when there is no such file.
 pub fn added() -> Vec<String> {
-    let text = added_path().and_then(|p| std::fs::read_to_string(p).ok());
-    added_names(&text.unwrap_or_default())
+    let file = added_path().and_then(|p| std::fs::read(p).ok());
+    added_names(&text_of(&file.unwrap_or_default()))
+}
+
+/// Text as the usual Windows tools save it: UTF-8, or the UTF-16 that `>`
+/// writes in Windows PowerShell.
+fn text_of(file: &[u8]) -> String {
+    match file.strip_prefix(&[0xff, 0xfe]) {
+        Some(utf16) => {
+            let units: Vec<u16> = utf16
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        None => String::from_utf8_lossy(file).into_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +188,20 @@ mod tests {
         let text = "\u{feff}# my apps\r\nPaint.NET\r\n\r\n  Notepad++  \n";
         assert_eq!(added_names(text), ["Paint.NET", "Notepad++"]);
         assert!(added_names("").is_empty());
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for file in [text.as_bytes(), &utf16] {
+            assert_eq!(added_names(&text_of(file)), ["Paint.NET", "Notepad++"]);
+        }
+    }
+
+    #[test]
+    fn a_start_begins_or_is_called_off() {
+        let start = Start::default();
+        assert!(start.call_off() && start.call_off());
+        assert!(!start.begin(), "called off");
+        let start = Start::default();
+        assert!(start.begin());
+        assert!(!start.call_off(), "it has begun");
+        assert!(!start.begin(), "once");
     }
 }

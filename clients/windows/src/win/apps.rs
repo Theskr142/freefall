@@ -2,6 +2,7 @@
 //! which entry a name means; Windows is handed that entry and nothing the
 //! brain wrote.
 
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -12,7 +13,8 @@ use windows::Win32::Storage::EnhancedStorage::{
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, OpenProcessToken};
 use windows::Win32::UI::Shell::{
@@ -25,27 +27,35 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult};
 
 use crate::apps::{self, StartApp};
-use crate::open_app::StartMenu;
+use crate::open_app::{Start, StartMenu};
 
 /// Windows can wait for a shell extension or a disk; the session must not.
 const SHELL_WAIT: Duration = Duration::from_secs(10);
 
 /// Open the Start menu app that `asked` names (see [`apps::find`]) and return
 /// its process id when Windows gives one. An app inherits administrator
-/// rights, so with `elevated` nothing opens.
-pub fn open(asked: &str, added: &[String], elevated: bool) -> Result<Option<u32>, String> {
-    with_app(asked, added, elevated, |app, item| start(app, item).map_err(failed))
+/// rights, so with `elevated` nothing opens. Nor does it once `go` is called
+/// off, by the caller or because Windows took too long.
+pub fn open(asked: &str, added: &[String], elevated: bool, go: &Arc<Start>) -> Result<Option<u32>, String> {
+    let begin = go.clone();
+    with_app(asked, added, elevated, go, move |app, item| {
+        if !begin.begin() {
+            return Err("open_failed: called off".into());
+        }
+        start(app, item).map_err(failed)
+    })
 }
 
 /// The name on the Start menu of the app that [`open`] would open.
 pub fn look_up(asked: &str, added: &[String], elevated: bool) -> Result<String, String> {
-    with_app(asked, added, elevated, |app, _| Ok(app.name.clone()))
+    with_app(asked, added, elevated, &Arc::default(), |app, _| Ok(app.name.clone()))
 }
 
 fn with_app<T: Send + 'static>(
     asked: &str,
     added: &[String],
     elevated: bool,
+    go: &Start,
     job: impl FnOnce(&StartApp, &IShellItem2) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Before anything is read: most refusals need no Start menu.
@@ -58,7 +68,7 @@ fn with_app<T: Send + 'static>(
         );
     }
     let (asked, added) = (asked.to_string(), added.to_vec());
-    in_the_shell(move || {
+    in_the_shell(go, move || {
         let (menu, items) = entries().map_err(failed)?;
         let app = apps::find(&asked, &menu, &added).map_err(|r| r.to_string())?;
         let at = menu.iter().position(|a| std::ptr::eq(a, app)).ok_or("open_failed")?;
@@ -68,7 +78,7 @@ fn with_app<T: Send + 'static>(
 
 /// The entries of the Start menu.
 pub fn start_menu() -> Result<Vec<StartApp>, String> {
-    in_the_shell(|| entries().map(|(menu, _)| menu).map_err(failed))
+    in_the_shell(&Start::default(), || entries().map(|(menu, _)| menu).map_err(failed))
 }
 
 /// Whether this process runs with administrator rights. Yes when Windows
@@ -94,8 +104,12 @@ fn failed(e: windows::core::Error) -> String {
 }
 
 /// Run `job` on a thread of its own: the shell wants a single-threaded
-/// apartment, and a hung shell must not hold up the session.
-fn in_the_shell<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+/// apartment, and a hung shell must not hold up the session. A job that is
+/// still on its way when the wait ends starts nothing any more.
+fn in_the_shell<T: Send + 'static>(
+    go: &Start,
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         // SAFETY: paired with CoUninitialize on this thread, after `job` let go of its objects.
@@ -110,8 +124,13 @@ fn in_the_shell<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Sen
         };
         let _ = tx.send(done);
     });
-    rx.recv_timeout(SHELL_WAIT)
-        .unwrap_or_else(|_| Err("open_failed: Windows did not answer in time".into()))
+    rx.recv_timeout(SHELL_WAIT).unwrap_or_else(|_| {
+        Err(if go.call_off() {
+            "open_failed: Windows did not answer in time, so nothing opens".into()
+        } else {
+            "open_failed: Windows is still starting the app. It may open later".into()
+        })
+    })
 }
 
 /// The Start menu with the shell's own item for each entry.
@@ -194,6 +213,8 @@ fn start(app: &StartApp, item: &IShellItem2) -> WinResult<Option<u32>> {
             // the shell would give that of a helper that ends at once.
             let manager: IApplicationActivationManager =
                 CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            // Else the app could open behind the window in front. It opens either way.
+            let _ = CoAllowSetForegroundWindow(&manager, None);
             let id = HSTRING::from(app.id.as_str());
             return manager.ActivateApplication(&id, PCWSTR::null(), AO_NOERRORUI).map(Some);
         }
@@ -225,7 +246,7 @@ impl StartMenu for Real {
         look_up(name, added, elevated())
     }
     fn open(&self, name: &str, added: &[String]) -> Result<(), String> {
-        open(name, added, elevated()).map(|_| ())
+        open(name, added, elevated(), &Arc::default()).map(|_| ())
     }
 }
 
@@ -236,12 +257,21 @@ mod tests {
     /// Both are refused before the Start menu is read.
     #[test]
     fn no_app_opens_with_administrator_rights_or_by_a_refused_name() {
-        let refused = open("Calculator", &[], true).unwrap_err();
+        let refused = open("Calculator", &[], true, &Arc::default()).unwrap_err();
         assert!(refused.contains("administrator"), "{refused}");
         for name in ["cmd", "Not An Everyday App", r"C:\Windows\System32\calc.exe"] {
-            let refused = open(name, &[], false).unwrap_err();
+            let refused = open(name, &[], false, &Arc::default()).unwrap_err();
             assert!(refused.starts_with("bad_command: "), "{refused}");
         }
+    }
+
+    /// The job here stands for a start; it never reaches Windows.
+    #[test]
+    fn a_start_that_was_called_off_never_begins() {
+        let go = Arc::new(Start::default());
+        assert!(go.call_off());
+        let begin = go.clone();
+        assert_eq!(in_the_shell(&go, move || Ok(begin.begin())), Ok(false));
     }
 
     #[test]
