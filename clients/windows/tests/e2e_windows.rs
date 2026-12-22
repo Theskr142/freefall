@@ -1253,3 +1253,108 @@ fn a_packaged_app_opens_from_the_start_menu() {
     let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
     assert!(listed.contains("SystemSettings.exe"), "{listed}");
 }
+
+/// The user minimizes the app while a Background task runs. The press that
+/// comes then is not made, and the brain hears why before it hears that.
+/// With the window back, the next picture ends the wait and the press works.
+#[test]
+fn a_press_waits_for_a_minimized_window() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::protocol::ev;
+    use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+    use serde_json::{Value, json};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_RESTORE, ShowWindow};
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let (transport, mut brain) = mem_pair();
+    let say = |brain: &mut MemTransport, kind: &str, data: Value| {
+        let text = json!({"type": kind, "id": "evt_b", "session": "s_1", "ts": 1.0, "data": data});
+        brain.send_text(text.to_string()).unwrap();
+    };
+    // What the client sent since the last call, without the pictures.
+    let heard = |brain: &mut MemTransport| {
+        let mut all: Vec<(String, Value)> = Vec::new();
+        while let Some(m) = brain.recv(Duration::from_millis(50)).unwrap() {
+            if let Incoming::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                all.push((v["type"].as_str().unwrap().into(), v["data"].clone()));
+            }
+        }
+        all
+    };
+    say(
+        &mut brain,
+        "session.created",
+        json!({"session": "s_1", "brain": "test"}),
+    );
+    let mut c = Client::new(cfg, transport, win::backends(Some(target), true).unwrap());
+    c.start(Duration::from_secs(5)).unwrap();
+    // A press of the button, planned on the newest picture and its list.
+    let press = |sent: &[(String, Value)], n: &Value| {
+        let list = sent.iter().rev().find(|(kind, _)| kind == ev::AX_ELEMENTS);
+        let list = &list.expect("a list").1;
+        json!({"cmds": [{
+            "cmd_id": "c1", "line": format!("press #{n}"), "mode": "background",
+            "frame_seq": list["frame_seq"], "element": {"table": list["table"], "n": n},
+        }]})
+    };
+    assert!(c.capture_once().unwrap(), "{:?}", c.log);
+    let first = heard(&mut brain);
+    let list = &first.last().unwrap().1["elements"];
+    let button = list.as_array().unwrap().iter().find(|e| e["title"] == "Press me");
+    let n = &button.expect("the button")["n"];
+    let window = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == target.pid && w.on_screen())
+        .expect("the fixture's window");
+    let show = |how| {
+        // SAFETY: a window of our own fixture.
+        let _ = unsafe { ShowWindow(win::probe::hwnd(window.hwnd), how) };
+        std::thread::sleep(Duration::from_millis(700));
+    };
+
+    show(SW_MINIMIZE);
+    assert!(!c.capture_once().unwrap(), "nothing of it can be seen");
+    assert!(heard(&mut brain).is_empty(), "nothing is said without a press");
+    say(&mut brain, "computer.commands", press(&first, n));
+    c.pump(Duration::from_secs(1)).unwrap();
+    let sent = heard(&mut brain);
+    assert_eq!(sent[0].0, "client.state", "{sent:?}");
+    assert_eq!(
+        sent[0].1["frames_held"],
+        "its window is minimized or on another desktop"
+    );
+    assert_eq!(sent[1].1["results"][0]["error"], "off_target_window", "{sent:?}");
+    assert!(fx.out.recv_timeout(Duration::from_millis(500)).is_err(), "not pressed");
+
+    show(SW_RESTORE);
+    assert!(c.capture_once().unwrap(), "{:?}", c.log);
+    let sent = heard(&mut brain);
+    assert_eq!(sent[0].0, "client.state", "said before the picture: {sent:?}");
+    assert!(sent[0].1.get("frames_held").is_none(), "{sent:?}");
+    say(&mut brain, "computer.commands", press(&sent, n));
+    c.pump(Duration::from_secs(1)).unwrap();
+    let sent = heard(&mut brain);
+    assert_eq!(sent[0].1["results"][0]["ok"], true, "{sent:?}");
+    let pressed = fx.out.recv_timeout(Duration::from_secs(5)).expect("pressed");
+    assert!(pressed.starts_with("pressed"), "{pressed}");
+    assert!(fx.out.recv_timeout(Duration::from_millis(500)).is_err(), "only once");
+}

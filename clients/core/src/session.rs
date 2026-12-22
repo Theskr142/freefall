@@ -188,6 +188,8 @@ pub struct Client<T: Transport> {
     pub(crate) reply_tx: Option<std::sync::mpsc::SyncSender<String>>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Why the target cannot be seen, as last told to the brain.
+    frames_held: Option<&'static str>,
     /// Asks the user about a confirmation (a launcher with UI, or a terminal
     /// with `--confirm ask`). None: `cfg.confirm` answers.
     confirmer: Option<Confirmer>,
@@ -230,6 +232,7 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             reply_tx: None,
             refusals: Vec::new(),
+            frames_held: None,
             confirmer: None,
             speaker: None,
             audio_seq: 0,
@@ -461,6 +464,7 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        self.hold_frames(None)?; // the window is back: said before its picture
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -504,6 +508,41 @@ impl<T: Transport> Client<T> {
         self.tables.clear();
         if !self.b.input.held().is_empty() {
             self.release_input();
+        }
+    }
+
+    /// While the target cannot be seen: why.
+    pub fn frames_held(&self) -> Option<&'static str> {
+        self.frames_held
+    }
+
+    /// Tell the brain that no frames come, and why, or that they come again.
+    fn hold_frames(&mut self, why: Option<&'static str>) -> Result<(), String> {
+        if self.frames_held == why {
+            return Ok(());
+        }
+        self.frames_held = why;
+        self.send_state(Vec::new(), Point { x: 0.0, y: 0.0 }, None)
+    }
+
+    /// Background: the user may put the target's window away while a task
+    /// runs. Then nothing is posted, and the brain hears why first: it waits
+    /// for the window instead of ending the task. Asked only before input, so
+    /// a task that minimizes or closes the window itself still ends as done.
+    fn in_sight(&mut self) -> Result<(), String> {
+        if self.cfg.mode != Mode::Background {
+            return Ok(());
+        }
+        let Some(bounds) = self.b.capture.display_bounds(self.cfg.scope.display()) else {
+            return Ok(());
+        };
+        let windows = self.b.capture.windows();
+        match privacy::out_of_sight(&self.cfg.scope, bounds, &windows) {
+            None => Ok(()),
+            why => {
+                self.hold_frames(why)?;
+                Err("off_target_window".into())
+            }
         }
     }
 
@@ -854,6 +893,9 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if !matches!(&line, Line::Release { .. } | Line::Open { .. }) {
+            self.in_sight()?;
+        }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
@@ -1169,6 +1211,7 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            frames_held: self.frames_held.map(str::to_string),
         };
         self.send(ev::CLIENT_STATE, &state)
     }

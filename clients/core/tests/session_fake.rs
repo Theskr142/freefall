@@ -1,13 +1,15 @@
 //! A whole client session against a scripted brain in memory, with the fake
 //! OS backends. Nothing on this machine is captured or touched.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, Capture, Frame, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -2318,4 +2320,126 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+/// The fake capture with windows the test can move and minimize.
+struct Desk {
+    inner: Box<dyn Capture>,
+    windows: Rc<RefCell<Vec<WindowInfo>>>,
+}
+
+impl Capture for Desk {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.inner.displays()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        self.inner.display_bounds(display)
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        self.windows.borrow().clone()
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.inner.grab(display, plan)
+    }
+}
+
+type Windows = Rc<RefCell<Vec<WindowInfo>>>;
+
+fn desk_session(mode: Mode) -> (Client<MemTransport>, Brain, FakeHandles, Windows) {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(Some(APP));
+    let windows = Rc::new(RefCell::new(backends.capture.windows()));
+    backends.capture = Box::new(Desk {
+        inner: backends.capture,
+        windows: windows.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    h.tree.borrow_mut().push(button("Save", [10, 10, 80, 20], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, h, windows)
+}
+
+const PRESS: &str =
+    r#"{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background", "element": {"table": "t1", "n": 1}}"#;
+
+#[test]
+fn a_press_while_the_window_is_away_says_why_and_the_task_can_go_on() {
+    let minimized: fn(&mut WindowInfo) = |w| w.on_screen = false;
+    let moved: fn(&mut WindowInfo) = |w| w.rect[0] += 5000.0;
+    for (away, why) in [
+        (minimized, "its window is minimized or on another desktop"),
+        (moved, "its window is on another display"),
+    ] {
+        let (mut c, mut brain, h, windows) = desk_session(Mode::Background);
+        let before = windows.borrow().clone();
+        windows.borrow_mut().iter_mut().for_each(away);
+        // No picture, and nothing said yet: a task that put it away ends as done.
+        assert!(!c.capture_once().unwrap());
+        assert!(brain.idle());
+        assert_eq!(c.frames_held(), None);
+
+        let click = json!({"cmd_id": "c2", "line": "click 20 20", "frame_seq": 1, "mode": "background"});
+        let mut press = serde_json::from_str::<Value>(PRESS).unwrap();
+        brain.say("computer.commands", json!({ "cmds": [press.clone(), click] }));
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("client.state")["frames_held"], why, "before the results");
+        let results = brain.expect("computer.command.results");
+        assert_eq!(results["results"][0]["error"], "off_target_window");
+        assert_eq!(results["results"][1]["error"], "off_target_window");
+        assert!(!c.capture_once().unwrap());
+        assert!(brain.idle(), "the reason goes out once");
+        assert_eq!(c.frames_held(), Some(why));
+        assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+
+        *windows.borrow_mut() = before;
+        assert!(c.capture_once().unwrap());
+        let state = brain.expect("client.state");
+        assert!(state.get("frames_held").is_none(), "{state}");
+        assert_eq!(brain.expect("media")["seq"], 2);
+        brain.expect(ev::FRAME_META);
+        press["frame_seq"] = json!(2);
+        press["element"]["table"] = brain.expect(ev::AX_ELEMENTS)["table"].take();
+        let r = command(&mut brain, &mut c, json!([press]));
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        assert_eq!(h.acted.borrow().len(), 1);
+        assert_eq!(c.frames_held(), None);
+    }
+}
+
+#[test]
+fn a_closed_app_other_modes_and_a_second_window_are_not_held() {
+    // The app has closed its last window: that is no window to wait for.
+    let (mut c, mut brain, _h, windows) = desk_session(Mode::Background);
+    windows.borrow_mut().clear();
+    let press = serde_json::from_str::<Value>(PRESS).unwrap();
+    command(&mut brain, &mut c, json!([press.clone()]));
+    assert_eq!(c.frames_held(), None);
+
+    // One of its windows is minimized and the other can be seen.
+    let (mut c, mut brain, _h, windows) = desk_session(Mode::Background);
+    let mut second = windows.borrow()[0].clone();
+    second.on_screen = false;
+    windows.borrow_mut().insert(0, second);
+    let r = command(&mut brain, &mut c, json!([press]));
+    assert_eq!((&r[0]["ok"], c.frames_held()), (&json!(true), None));
+
+    // Drive brings the window to the front itself.
+    let (mut c, mut brain, _h, windows) = desk_session(Mode::Drive);
+    windows.borrow_mut()[0].on_screen = false;
+    let mut press = serde_json::from_str::<Value>(PRESS).unwrap();
+    press["mode"] = json!("drive");
+    command(&mut brain, &mut c, json!([press]));
+    assert_eq!(c.frames_held(), None);
 }
