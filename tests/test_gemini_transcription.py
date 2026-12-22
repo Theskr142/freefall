@@ -1,6 +1,7 @@
 """Gemini speech responses must yield at most one complete request."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import httpx
@@ -19,7 +20,8 @@ def candidate(text, reason="STOP"):
 
 def transcribe(monkeypatch, response):
     async def run():
-        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=response))
+        answer = response if callable(response) else lambda _: httpx.Response(200, json=response)
+        transport = httpx.MockTransport(answer)
         async with httpx.AsyncClient(transport=transport) as client:
             monkeypatch.setattr(stt, "client", lambda _: client)
             model = stt.GeminiTranscription("test", "fixture", "https://example.invalid")
@@ -53,6 +55,24 @@ def test_complete_transcript_joins_visible_parts_and_allows_silence(monkeypatch)
     response = {"candidates": [complete], "promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"}}
     assert transcribe(monkeypatch, response) == "scroll down"
     assert transcribe(monkeypatch, {"candidates": [candidate("")]}) == ""
+
+
+@pytest.mark.parametrize(
+    ("words", "tokens_a_word", "thinking"),
+    [(150, 1.3, 0), (300, 1.3, 0), (400, 4, 0), (400, 4, 2048)],
+    ids=["one minute", "two minutes", "many tokens", "thinks first"],
+)
+def test_a_long_talk_comes_back_with_its_last_words(monkeypatch, words, tokens_a_word, thinking):
+    said = [f"word{n}" for n in range(words - 3)] + ["but", "never", "send"]
+
+    def reply(request):
+        # As the service does: stop at the limit the request asked for.
+        limit = json.loads(request.content)["generationConfig"]["maxOutputTokens"]
+        kept = said[: max(0, int((limit - thinking) / tokens_a_word))]
+        done = candidate(" ".join(kept), "STOP" if kept == said else "MAX_TOKENS")
+        return httpx.Response(200, json={"candidates": [done]})
+
+    assert transcribe(monkeypatch, reply) == " ".join(said)
 
 
 def test_truncated_speech_cannot_start_a_task_and_next_request_works(monkeypatch):
