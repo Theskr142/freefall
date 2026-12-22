@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
+use freefall_client_core::backend::{Accessibility, AxAction, Backends, Capture, Frame};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -27,6 +27,8 @@ use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
 const SECRET: &str = "fixture-secret-7f3a";
 
@@ -117,7 +119,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn fixture_with(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -571,6 +578,146 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// One Private-mode picture of the fixture's window.
+fn picture(b: &mut Backends, scope: &CaptureScope) -> Frame {
+    b.capture.refresh();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(scope, bounds, &b.capture.windows()).unwrap();
+    b.capture.grab(1, &plan).unwrap()
+}
+
+/// The fixture, its Private-mode scope, a capture that already runs, and the
+/// first picture. After a change that capture must show the same as a new one.
+fn watched() -> (Fixture, TargetBinding, CaptureScope, Backends, Frame) {
+    win::init().unwrap();
+    let f = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, f.pid);
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let mut running = win::backends(Some(target), true).unwrap();
+    let first = picture(&mut running, &scope);
+    (f, target, scope, running, first)
+}
+
+#[test]
+fn the_picture_after_several_changes_shows_the_last_one() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    for _ in 0..5 {
+        let tree = running
+            .ax
+            .tree(target, [120.0, 120.0, 440.0, 200.0], [440, 200])
+            .unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [440, 200]);
+        let field = table.iter().find(|e| e.role == "field").unwrap();
+        running
+            .ax
+            .act(target, field, &AxAction::Insert("word ".into()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert!(first.jpeg != fresh.jpeg, "the typed words can be seen");
+    assert!(
+        after.jpeg == fresh.jpeg,
+        "the picture after typing shows an earlier moment"
+    );
+}
+
+#[test]
+fn a_window_that_grows_and_then_stays_still_is_captured_whole() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    let hwnd = win::probe::hwnd(win::probe::windows().iter().find(|(_, w)| w.owner == target).unwrap().0);
+    // SAFETY: the fixture's own window; no activation and no move.
+    unsafe { SetWindowPos(hwnd, None, 0, 0, 700, 420, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert_eq!((after.width, after.height), (fresh.width, fresh.height));
+    assert!(
+        after.width > first.width && after.jpeg == fresh.jpeg,
+        "the grown window is cut off"
+    );
+}
+
+/// The fixture with its dialog open: the target, the dialog and its bounds.
+fn with_dialog(args: &[&str]) -> (Fixture, TargetBinding, HWND, [f64; 4]) {
+    win::init().unwrap();
+    let fx = fixture_with(args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let dialog = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == target.pid && w.class == "FreefallFixtureDialog")
+        .expect("the dialog is open");
+    (fx, target, win::probe::hwnd(dialog.hwnd), dialog.rect())
+}
+
+#[test]
+fn a_dialog_its_app_keeps_out_of_captures_is_not_drawn() {
+    if !enabled() {
+        return;
+    }
+    // WDA_MONITOR and WDA_EXCLUDEFROMCAPTURE.
+    for affinity in ["--affinity=1", "--affinity=17"] {
+        let (_fx, _, dialog, rect) = with_dialog(&["--dialog", affinity]);
+        assert_eq!(win::paint::window(dialog, rect), Ok(None), "{affinity}");
+    }
+}
+
+#[test]
+fn private_mode_shares_an_open_dialog_with_its_window() {
+    if !enabled() {
+        return;
+    }
+    let (_fx, target, dialog, [x, y, w, h]) = with_dialog(&["--dialog"]);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    // The window is 120 to 560 across, the dialog reaches 720.
+    assert!(plan.region[0] + plan.region[2] > 700.0, "{:?}", plan.region);
+    let f = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(f.owner, Some(target));
+
+    let img = win::paint::window(dialog, [x, y, w, h])
+        .unwrap()
+        .expect("it drew something");
+    assert_eq!(
+        [img.width as f64, img.height as f64],
+        [w, h],
+        "exactly its visible bounds"
+    );
+    let middle = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+    assert_eq!(
+        img.data[middle..middle + 3],
+        [0x32, 0x96, 0xC8],
+        "its own pixels, as BGR"
+    );
 }
 
 #[test]
