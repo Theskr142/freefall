@@ -27,7 +27,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
@@ -62,6 +62,9 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+SHOWN_S = 1.5  # how long the answer to a step waits for a picture of what it did
+NO_CHANGE = "no change to see yet: the app may only be slow, so check before you repeat the step"
+NO_PICTURE = "no picture came since the step: check before you repeat it"
 
 TOOLS = [
     ToolSpec(
@@ -215,6 +218,13 @@ def _trailing_group(text: str) -> str | None:
     return None
 
 
+def taken(f: Frame) -> float:
+    """When a picture was taken, on the session's clock. A client says so on
+    its own clock; without that it is when the picture came in."""
+    at, sent = f.meta.get("captured"), f.meta.get("client_ts")
+    return f.t if at is None or sent is None else f.t - (sent - at)
+
+
 def act_denied(status: str) -> bool:
     """True when one `act` or `draw` result says the safety gate or the user
     denied that line: a bare `denied: ...` or the brain's trailing
@@ -279,6 +289,11 @@ class LiveAgent:
         # backend's `burst_fps` (public #71): the next step usually depends
         # on what the action just changed on screen.
         self.burst_s = burst_s
+        # When the last step of an act was done, and how many changes of the
+        # screen were counted before that act (`_wait_shown`).
+        self.step: tuple[float, int] | None = None
+        self.sent_t = -1e9  # when the newest picture the model has was taken
+        self.spoke = 0  # how often the user started to talk
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
@@ -419,6 +434,7 @@ class LiveAgent:
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
+                self.sent_t = taken(f)
                 last_sent = time.monotonic()
                 prev = img
 
@@ -505,6 +521,7 @@ class LiveAgent:
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
+                self.spoke += 1
                 self.user_text = ""
                 if self.duplex:
                     self.heard_stop = False
@@ -515,6 +532,7 @@ class LiveAgent:
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
+            self.spoke += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
@@ -568,15 +586,21 @@ class LiveAgent:
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
+        result: dict = {}
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            if ev.name == "act":
+                await self._wait_shown(result)
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
+                if result.get("done"):
+                    self._note_ran(result)
                 raise
             barged = ev.call_id in self._barged
             self._barged.discard(ev.call_id)
-            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"}
+            ran = {"done": result["done"]} if result.get("done") else {}  # it ran, only the wait was cut short
+            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"} | ran
             await self._reply(ev, result)
             raise
         except TypeError as exc:
@@ -694,10 +718,12 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                self.step, changes = None, self.s.ring.changes
                 for line in batch:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    began = self.s.clock.now()
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -706,7 +732,59 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    self._note_step(resolved, began, changes)
         return {"ok": True, "done": done}
+
+    async def _wait_shown(self, result: dict) -> None:
+        """The answer to a step starts the model's next turn, so the picture
+        of what the step did has to be there first. A typed task waits the
+        same way (BrainLoop._settle). It ends early when the user talks: a
+        service may drop a call that has no answer by then. The microphone
+        hears it before the service says so."""
+        step, self.step = self.step, None
+        if step is None or self.s.mode == "dry-run":
+            return
+        since, changes = step
+        now, loop, ring, spoke = self.s.clock.now(), asyncio.get_running_loop(), self.s.ring, self.spoke
+        self.last_tool_t = now  # the step is done: small changes go out at once from here
+        end, heard = loop.time() + SHOWN_S - max(0.0, now - since), self.last_voice_t
+        while self.sent_t <= since:
+            talks = self.spoke != spoke or self.last_voice_t - heard >= 0.3  # a voice after some quiet
+            if talks or getattr(self.s, "frames_held", None) is not None:
+                return
+            heard = self.last_voice_t
+            if (left := end - loop.time()) <= 0:
+                if (f := ring.newest()) is None or taken(f) <= since:
+                    result["screen"] = NO_PICTURE
+                elif ring.changes == changes:
+                    result["screen"] = NO_CHANGE
+                return
+            await asyncio.sleep(min(left, 0.02))
+
+    def _note_ran(self, ran: dict) -> None:
+        """The service dropped the call, but lines of it had run. Untold, the
+        model runs them again."""
+
+        async def tell() -> None:
+            lines = "; ".join([*ran["done"], *filter(None, [ran.get("unsure")])])
+            try:
+                await self.backend.send_text(f"[Freefall note] Your call was dropped, but this ran: {lines}"[:500])
+            except Exception as exc:
+                self.metrics.errors.append(f"note: {exc}"[:200])
+
+        t = asyncio.create_task(tell())
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+
+    def _note_step(self, line: str, began: float, changes: int) -> None:
+        """`line` ran. Its picture is one taken after the client did it. That
+        can reach the brain before the client's word that it did."""
+        verb = m[1].lower() if (m := _VERB.match(line)) else ""
+        if VERB_ALIASES.get(verb, verb) not in MUTATING - {"copy"} | {"release"}:
+            return
+        last = (getattr(self.s, "action_times", None) or [{}])[-1]
+        did = last.get("posted_t") if last.get("decided_t", -1e9) >= began else None
+        self.step = (self.last_act_t if did is None else min(max(did, began), self.last_act_t)), changes
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
