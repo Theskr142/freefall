@@ -427,6 +427,9 @@ def test_start_menu_skips_occupied_ports_and_releases_the_probe():
         spare.close()
         assert launcher_port([occupied]) is None
         assert launcher_port([occupied, free]) == free
+        # Windows can keep all of 8765 to 8775: any free port is next.
+        any_free = launcher_port([occupied, 0])
+        assert any_free not in (None, 0, occupied)
         with socket.socket() as brain:
             brain.bind(("127.0.0.1", free))
 
