@@ -12,6 +12,7 @@ import pytest
 from freefall.decide.fake import FakeDecider
 from freefall.decide.local import LocalDecider
 from freefall.commands import parse_line
+from freefall.providers.base import ProviderError
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.plain_editor import CELL, NAME_BOX, TEXT, EditingArea, area_kind, plain_cell_text, program
@@ -34,6 +35,19 @@ B2 = el(1, "cell", "B2", id="B2")
 BOX = el(2, "combobox", "Name Box", 24, id="NameBox")
 BAR = el(3, "field", "Formula Bar", 44, id="FormulaBar")
 OK = el(4, "button", "OK", 64, dialog="Find what?")
+
+
+class Fails(FakeProvider):
+    """The second call to the model fails before it says anything."""
+
+    failed = False
+
+    async def stream(self, *a, **kw):
+        if self.calls and not self.failed:
+            self.failed = True
+            raise ProviderError("HTTP 503 from x", status=503)
+        async for piece in super().stream(*a, **kw):
+            yield piece
 
 
 class Stalls(FakeProvider):
@@ -61,11 +75,12 @@ async def replay(
     cut=False,
     yes=False,
     replan=False,
+    planner=FakeProvider,
 ):
     """Each turn is planned on the next screen of `screens` (the last one stays).
     `replan`: the first turn is dropped while its first line still runs."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": 0, "step_done": 0}))
-    planner = (Stalls if replan else FakeProvider)(script=turns)
+    planner = (Stalls if replan else planner)(script=turns)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     as_brain_host(monkeypatch, platform)
     ran, asked, seq = [], [], 17
@@ -144,6 +159,12 @@ def test_a_click_in_a_dropped_turn_does_not_count(monkeypatch):
     ran, asked = run(monkeypatch, "notepad", [dropped, "press enter\n", DONE], [[NOTE]], replan=True)
     assert ran == ["click 90 90"]
     assert asked == ["press enter (the focused element is unknown)"]
+
+
+def test_a_model_call_that_failed_once_does_not_forget_the_field(monkeypatch):
+    note = el(1, "field", "Note")
+    ran, asked = run(monkeypatch, "sticky", ["click 20 12\n", 'type "milk and eggs"\n', DONE], [[note]], planner=Fails)
+    assert (ran, asked) == (["click 20 12", 'type "milk and eggs"'], [])
 
 
 def test_a_number_goes_into_a_cell_through_the_name_box(monkeypatch):
