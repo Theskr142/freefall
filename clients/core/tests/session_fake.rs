@@ -574,6 +574,30 @@ fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
 }
 
 #[test]
+fn a_press_planned_on_an_old_list_still_lands_while_a_song_plays() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    for second in 0..=60 {
+        let mut position = button("Position", [100, 400, 400, 20], true);
+        position.value = Some(format!("0:{second:02}"));
+        *h.tree.borrow_mut() = vec![button("Pause", [600, 300, 80, 30], true), position];
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        assert_eq!(brain.expect("ax.elements")["table"], json!(format!("t{}", second + 1)));
+    }
+    let press = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 60, "mode": "background",
+        "element": {"table": "t1", "n": 1}}]);
+    assert_eq!(
+        command(&mut brain, &mut c, press.clone())[0]["observed"]["via"],
+        "ax-press"
+    );
+    // Gone from the app: refused, however new the list.
+    h.tree.borrow_mut().remove(0);
+    assert_eq!(command(&mut brain, &mut c, press)[0]["error"], "stale_target");
+    assert_eq!(h.acted.borrow().len(), 1);
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it
