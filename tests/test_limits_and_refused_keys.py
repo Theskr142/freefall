@@ -18,6 +18,7 @@ from test_network_answers_instead import KEY_STEP, failed
 CREDIT = "Your account with this provider does not have enough credit. Add credit on its website or pick another model."
 TODAY = "Today's limit for this model is used up. Pick another model or try again tomorrow."
 PLAN = "Your plan with this provider does not include this model. Pick another model or check the plan on its website."
+SPENT = "The spending limit of this key is used up. Raise it on the provider's website or pick another model."
 MINUTE = "Wait a minute or pick another model."
 
 GEMINI_QUOTA = (
@@ -44,6 +45,11 @@ def gemini_quota(quota_id, limit=20):
 def gemini_key(message):
     details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}]
     return dict(code=400, message=message, status="INVALID_ARGUMENT", details=details)
+
+
+def openrouter_limit(code, source):
+    # openrouter.ai/docs/limits.md
+    return dict(code=code, message="Budget limit exceeded (weekly limit).", metadata={"limit_source": source})
 
 
 GEMINI, OPENAI = "gemini:gemini-3-flash", "openai:gpt-6-luna"
@@ -83,6 +89,10 @@ ANSWERS = {
         dict(code=429, message="Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 requests"),
         TODAY,
     ),
+    "OpenRouter, the key's limit": (OPENROUTER, 403, openrouter_limit(403, "openrouter_key_limit"), SPENT),
+    "OpenRouter, a team budget": (OPENROUTER, 403, openrouter_limit(403, "openrouter_guardrail_budget"), SPENT),
+    "OpenRouter, a refused key": (OPENROUTER, 403, dict(code=403, message="Invalid credentials"), KEY_STEP),
+    "OpenRouter, too many at once": (OPENROUTER, 402, openrouter_limit(402, "openrouter_in_flight_budget"), MINUTE),
     "a bad request": (ANTHROPIC, 400, dict(type="invalid_request_error", message="max_tokens: too large"), None),
 }
 
@@ -98,3 +108,10 @@ def test_a_long_message_keeps_its_code():
     text = _safe_error_text(body, limit=200)
     assert len(text) == 200 and text.endswith(" (insufficient_quota)")
     assert len(_safe_error_text(json.dumps({"error": {"message": "no", "code": "x" * 999}}).encode(), limit=80)) <= 80
+
+
+def test_a_key_in_the_code_field_is_hidden_before_it_is_cut(monkeypatch):
+    key = "correct horse battery staple " * 4  # no known shape: only its value hides it
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    text = _safe_error_text(json.dumps({"error": {"message": "refused", "code": key}}).encode())
+    assert "horse" not in text and text.startswith("refused (")

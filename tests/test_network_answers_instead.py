@@ -125,5 +125,10 @@ def test_an_ordinary_port_and_what_follows_stay():
     assert redact("Invalid port: 'made-up' (try again)") == "Invalid port: [redacted] (try again)"
 
 
+def test_another_address_that_cannot_be_read_is_not_blamed_on_the_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    assert next_step(httpx.InvalidURL("Invalid non-printable ASCII character in URL, '\\x01' at position 9.")) is None
+
+
 def test_a_model_that_mentions_html_is_not_a_page():
     assert next_step(ProviderError("HTTP 403 from api.example: <b>no access</b> to this model")) == KEY_STEP

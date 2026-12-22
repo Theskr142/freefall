@@ -161,7 +161,7 @@ def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
                 "http://NAME:PASSWORD@HOST:PORT and start Freefall again, or use another network."
             )
         return "Check your connection or proxy, then try again."
-    if isinstance(e, httpx.InvalidURL) and getproxies():
+    if isinstance(e, httpx.InvalidURL) and "Invalid port" in str(e) and getproxies():
         return (
             "The address of your proxy cannot be read. In its password in HTTPS_PROXY write # as %23, / as %2F "
             "and ? as %3F, then start Freefall again."
@@ -176,9 +176,11 @@ def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
     return None
 
 
-# How `_http._safe_error_text` starts for a Gemini limit that waiting a minute does not end.
-DAILY = "daily limit"
-NOT_IN_PLAN = "not in this plan"
+# How `_http._safe_error_text` starts when only a field of the reply, or the end of a long message, says which limit it is.
+DAILY = "daily limit"  # Gemini
+NOT_IN_PLAN = "not in this plan"  # Gemini
+SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the workspace
+IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
 _NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
 _BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
 _FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
@@ -190,8 +192,14 @@ def next_step(exc: BaseException) -> str | None:
         status = _status(e)
         if step := _blocked_on_the_way(e, status):
             return step
+        if status == 402 and IN_FLIGHT in str(e):
+            return "Wait a minute or pick another model."
         if status == 402 or (status in (400, 429) and _NO_CREDIT.search(str(e))):
             return "Your account with this provider does not have enough credit. Add credit on its website or pick another model."
+        if status == 403 and SPENT in str(e):
+            return (
+                "The spending limit of this key is used up. Raise it on the provider's website or pick another model."
+            )
         if status in (401, 403) or (status == 400 and _BAD_KEY.search(str(e))):
             from ..config import from_tray
 
