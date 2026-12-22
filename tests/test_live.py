@@ -1383,7 +1383,8 @@ def test_live_prompt_matches_the_session_platform(monkeypatch, brain_os, fallbac
         try:
             for platform, session in sessions.items():
                 client = {"platform": platform} if platform else {}
-                await session.create({"mode": "dry-run", "modes": ["dry-run"], **client})
+                # All can draw: without that Windows and Linux get other words for it.
+                await session.create({"mode": "dry-run", "modes": ["dry-run"], "capabilities": ["draw"], **client})
             await asyncio.gather(*(s.live_start("fake:fixture") for s in sessions.values()))
             return {p: s.live.backend.system for p, s in sessions.items()}
         finally:

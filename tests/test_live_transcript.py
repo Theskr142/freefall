@@ -44,11 +44,12 @@ def test_long_user_transcript_replaces_the_partial_and_resets_on_speech_start():
         LiveEvent("activity", active=True),
         LiveEvent("transcript_in", text="next"),
     )
+    # A final text is whole, so what comes after it is the start of the next.
     expected = [
         (first, False),
         (partial, False),
         ("corrected", True),
-        ("corrected!", False),
+        ("!", False),
         (long_final, True),
         ("next", False),
     ]

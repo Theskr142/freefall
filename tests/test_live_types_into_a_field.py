@@ -205,8 +205,8 @@ def test_live_is_told_to_select_again_when_only_that_got_through():
 def test_no_such_note_without_a_select_all_or_after_a_no():
     gone = Form(FORM[:1])
     assert "note" not in run(gone, 'type @"Name" "Bob"')
-    asked = Form([control("field", "Message", 80)])
-    result = run(asked, "press ctrl+a", 'type @"Message" "hi\\n"')
+    asked = Form([control("field", "Send to", 80)])
+    result = run(asked, "press ctrl+a", 'type @"Send to" "Bob"')
     assert len(asked.questions) == 1 and not result["ok"] and "note" not in result
 
 
@@ -284,9 +284,17 @@ def test_it_asks_exactly_when_the_planners_same_lines_ask(title, text, answer):
 
 
 def test_a_risky_line_does_ask():
+    form = Form([control("field", "Send to", 80)])
+    result = run(form, 'type @"Send to" "Bob"')
+    assert len(form.questions) == 1 and form.sent == [] and not result["ok"]
+
+
+def test_a_line_break_goes_into_the_field_as_text():
+    """The client writes it into the numbered field and presses no key, so
+    nothing is sent and there is nothing to ask."""
     form = Form([control("field", "Message", 80)])
     result = run(form, 'type @"Message" "hi\\n"')
-    assert len(form.questions) == 1 and form.sent == [] and not result["ok"]
+    assert result["ok"] and form.questions == [] and form.sent == ['type #1 "hi\\n"']
 
 
 @pytest.mark.parametrize(

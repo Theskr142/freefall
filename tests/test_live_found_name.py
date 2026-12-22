@@ -67,10 +67,12 @@ def act(lines, elements=(), *, picture=False, before=None, answer=False, table=N
                 def with_table(*a, **k):
                     b = brain(*a, **k)
 
-                    async def wait_for(*_):
-                        return SimpleNamespace(table="1", elements={1: table})
+                    listed = SimpleNamespace(table="1", elements={1: table}, frame_seq=1)
 
-                    b.elements = SimpleNamespace(wait_for=wait_for)
+                    async def wait_for(*_):
+                        return listed
+
+                    b.elements = SimpleNamespace(wait_for=wait_for, for_frame=lambda *_: listed)
                     return b
 
                 s.brain = with_table
@@ -117,7 +119,7 @@ def test_a_control_asks_by_its_own_name_not_the_words_of_the_request():
     # Asked for "next", and what matched is a button that sends.
     questions, ran, _ = act(['click @"next"'], [button("Next: send the form")])
     assert len(questions) == 1 and not ran
-    questions, ran, _ = act(['click @"send box"'], [button("Message box")])
+    questions, ran, _ = act(['click @"send message box button"'], [button("Message box")])
     assert questions == [] and ran
 
 
