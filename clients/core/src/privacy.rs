@@ -317,7 +317,7 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// List controls in open dialogs and menus first. Within each group list
 /// enabled controls, disabled controls, then text and images in reading order,
 /// and the window in front before the app's other windows.
-/// Keep at most 150 (`truncated` when more). Nodes of other processes, secure fields and
+/// Keep at most 150 (`truncated` when more), links and list items last. Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
     let (entries, truncated) = table_entries(roots, binding, frame);
@@ -512,6 +512,18 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         (layer.is_none(), *g == 2, window.is_some(), place)
     });
     let truncated = found.len() > MAX_ELEMENTS;
+    if truncated {
+        // A "Send" below 200 links stays: links and list items, with what is in
+        // them, make way for it. The order is the same as in a short list.
+        let mut kept: Vec<_> = found.into_iter().enumerate().collect();
+        kept.sort_by_key(|(i, (g, n, _, layer, window, items, _))| {
+            let makes_way = *g > 0 || n.role == "link" || !items.is_empty();
+            (layer.is_none(), *g == 2, window.is_some(), makes_way, *i)
+        });
+        kept.truncate(MAX_ELEMENTS);
+        kept.sort_by_key(|(i, _)| *i);
+        found = kept.into_iter().map(|(_, f)| f).collect();
+    }
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
@@ -713,6 +725,51 @@ mod tests {
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+    }
+
+    #[test]
+    fn a_button_below_hundreds_of_links_or_cells_stays_in_the_list() {
+        for role in ["link", "cell"] {
+            let mut page: Vec<AxNode> = (0..200).map(|i| node(role, "l", APP, [0, i * 2, 30, 2])).collect();
+            page.insert(0, node("text", "Mail", APP, [0, 0, 30, 2]));
+            page.push(node("field", "Message", APP, [0, 410, 300, 20]));
+            let mut later = node("button", "Later", APP, [0, 430, 60, 20]);
+            later.enabled = false;
+            page.push(later);
+            page.push(node("button", "Send", APP, [0, 440, 60, 20]));
+            let (table, truncated) = element_table(&page, APP, [1000, 800]);
+            assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+            // The first ones stay, in the order of a short list.
+            assert_eq!((table[0].role.as_str(), table[0].y, table[147].y), (role, 0, 294));
+            let last: Vec<_> = table[148..].iter().map(|e| e.title.as_deref().unwrap()).collect();
+            assert_eq!(last, ["Message", "Send"]);
+            assert_eq!(table[149].n, Some(150));
+        }
+    }
+
+    #[test]
+    fn a_row_of_a_long_list_makes_way_with_the_fields_in_it() {
+        // 60 files with four fields each, as Explorer shows them in Details.
+        let mut page: Vec<AxNode> = (0..60)
+            .map(|i| {
+                let mut row = node("row", "file", APP, [0, i * 10, 400, 10]);
+                row.children = (0..4)
+                    .map(|k| node("field", "part", APP, [k * 90, i * 10 + 1, 80, 8]))
+                    .collect();
+                row
+            })
+            .collect();
+        page.push(node("button", "New", APP, [0, 700, 60, 20]));
+        let (table, _) = element_table(&page, APP, [1000, 800]);
+        let count = |role: &str| table.iter().filter(|e| e.role == role).count();
+        assert_eq!((count("row"), count("field"), count("button")), (30, 119, 1));
+
+        let mut editor: Vec<AxNode> = (0..160)
+            .map(|i| node("button", "b", APP, [i * 5, 710, 5, 20]))
+            .collect();
+        editor.push(node("document", "Letter", APP, [0, 0, 900, 700]));
+        let (table, _) = element_table(&editor, APP, [1000, 800]);
+        assert_eq!(table[0].role, "document", "there are never hundreds of pages");
     }
 
     #[test]
