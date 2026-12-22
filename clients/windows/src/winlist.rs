@@ -263,7 +263,9 @@ pub fn private_app_names(
         let key = name.to_ascii_lowercase();
         // The brain checks target_app with str.isprintable(). Do not list a
         // name it will reject or let direction controls reorder the output.
-        if !key.ends_with(".exe")
+        // LibreOffice's windows belong to soffice.bin; no other app is known
+        // to show windows from a program that is not an .exe.
+        if !(key.ends_with(".exe") || key == "soffice.bin")
             || key == ".exe"
             || !freefall_pycompat::text::is_printable(name)
             || is_frame_host_image(name)
@@ -296,7 +298,7 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 /// The programs behind a name people use for an app when the two differ
 /// (Word is WINWORD.EXE). Only names the app itself shows; no guesses.
 fn programs_called(name: &str) -> &'static [&'static str] {
-    let name = name.trim().to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
     match name.strip_prefix("microsoft ").unwrap_or(&name) {
         "word" => &["winword"],
         "excel" => &["excel"],
@@ -317,6 +319,14 @@ fn programs_called(name: &str) -> &'static [&'static str] {
         "google chrome" => &["chrome"],
         "mozilla firefox" => &["firefox"],
         "vlc media player" => &["vlc"],
+        // Its own windows say Writer, Calc and so on; all belong to one program.
+        "libreoffice"
+        | "libreoffice writer"
+        | "libreoffice calc"
+        | "libreoffice impress"
+        | "libreoffice draw"
+        | "soffice"
+        | "soffice.exe" => &["soffice.bin"],
         _ => &[],
     }
 }
@@ -912,16 +922,20 @@ mod tests {
             raw(3, 2, [0, 0, 10, 10]),
             raw(4, 3, [0, 0, 10, 10]),
             raw(5, 4, [0, 0, 10, 10]),
+            raw(6, 5, [0, 0, 10, 10]),
+            raw(7, 6, [0, 0, 10, 10]),
         ];
         let image = |pid| match pid {
             2 => Some(r"C:\Apps\笔记.exe".into()),
             3 => Some(r"D:\Apps\My Editor.EXE".into()),
             4 => Some("C:/Tools/my editor.exe".into()),
+            5 => Some("C:/Program Files/LibreOffice/program/soffice.bin".into()),
+            6 => Some("C:/Tools/viewer.bin".into()),
             _ => panic!("queried a minimized window"),
         };
         let names = private_app_names(&windows, &|_| Some(1), &image);
         let list = window_infos(&windows, &|_| Some(1));
-        assert_eq!(names, ["My Editor.EXE", "笔记.exe"]);
+        assert_eq!(names, ["My Editor.EXE", "soffice.bin", "笔记.exe"]);
         for name in names {
             assert!(find_target(&list, &name, &image).is_ok());
         }
@@ -1372,6 +1386,32 @@ mod everyday_names {
     }
 
     #[test]
+    fn libreoffice_is_found_though_its_windows_are_not_an_exes() {
+        // soffice.exe only starts it; the windows belong to soffice.bin.
+        let open = [
+            (
+                "sums.ods \u{2014} LibreOffice Calc",
+                r"C:\Program Files\LibreOffice\program\soffice.bin",
+                1,
+            ),
+            ("Calculator", r"C:\Apps\CalculatorApp.exe", 2),
+        ];
+        for typed in [
+            "LibreOffice",
+            "LibreOffice Writer",
+            "libreoffice calc",
+            "soffice",
+            "soffice.exe",
+            "soffice.bin",
+        ] {
+            assert_eq!(find(typed, &open), Ok(1), "{typed}");
+        }
+        assert_eq!(find("Calculator", &open), Ok(2));
+        // Not a guess between the two.
+        assert!(find("Calc", &open).is_err());
+    }
+
+    #[test]
     fn for_any_other_app_the_message_says_what_to_type() {
         let open = [
             ("June - Acme Ledger", r"C:\Apps\acmelgr64.exe", 1),
@@ -1428,6 +1468,8 @@ mod everyday_names {
             ("Word", r"C:\Games\word.exe", 2),
         ];
         assert_eq!(find("word", &both), Ok(2));
+        // A space typed too much never turns it into the other one.
+        assert_ne!(find(" Word ", &both), Ok(1));
     }
 
     #[test]
