@@ -124,7 +124,10 @@ def test_a_stop_ends_the_wait(monkeypatch, how):
     brain, _, pressed = app([PRESS, PRESS, 'done "ok"\n'])
     monkeypatch.setattr(brain, "_answers_late", lambda frame, presses, wait=brain._answers_late: held(wait, frame))
 
+    waiting = []
+
     async def held(wait, frame):
+        waiting.append(True)
         brain.cfg.app_response_timeout_s = 10.0  # the press waits 40 s from here
         try:
             return await wait(frame, True)
@@ -133,7 +136,7 @@ def test_a_stop_ends_the_wait(monkeypatch, how):
 
     async def run():
         task = asyncio.create_task(brain.run("send the reply"))
-        while brain._quiet_since is None:
+        while not waiting:
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.3)  # the second press is waiting
         start = time.monotonic()
