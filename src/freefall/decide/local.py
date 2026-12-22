@@ -22,14 +22,22 @@ from .base import Answer, Question
 # ("postcard", "payload", "deleterious", "spending") never matches. Past
 # participles stay out: they name folders and states ("Deleted Items",
 # "Paid"), not actions ("sent" and "trash" were already listed).
+# "Format" is for a disk. The lists after it are for documents ("Format
+# Cells...", "Format Painter"); a drive letter behind them asks again. "Skip
+# forward" is a player's button, "Continue without signing in" sends nothing.
 RISKY = re.compile(
-    r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
+    r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|"
+    r"(?<!seek )(?<!skip )(?<!fast[ -])(?<!step )(?<!scroll )forward(?:s|ing)?(?!\s+[0-9]{1,3}\s+sec(?:onds?|s)?\b(?!\s+\w))|"
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
     r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?(?:trash|(?:recycle\s+)?bin)|permanently|"
-    r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
+    r"uninstall(?:s|ing)?|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
-    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
+    r"(?<!number )format(?![\s-]+(?:painter|as\s+table|selection|cells?|columns?|rows?|[üu]bertragen|de\s+(?:nombre|cellules?)|"
+    r"(?:the|this|my)\s+(?:cells?|columns?|rows?|table|text|headings?|paragraphs?|numbers?|dates?))\b"
+    r"(?![^\n]{0,40}\b[a-z]:))|"
+    r"unsubscrib(?:e|es|ing)|(?<!without )(?<!don['’]t )(?:sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in)|"
+    r"logins?|resend(?:s|ing)?|"
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
     re.I,
 )
