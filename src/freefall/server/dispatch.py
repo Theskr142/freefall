@@ -12,7 +12,8 @@ from .. import draw, guide_open
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..audio.answer import question_kind
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain, select_all
+from ..brain.prompt import NO_REPLACE_HINTS
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -23,8 +24,10 @@ from ..commands import (
     describe_command,
     element_text,
     parse_line,
+    quote,
 )
 from ..elements import _clean_text
+from ..config import from_tray
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
@@ -129,6 +132,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    replacing = False  # this `type #N` follows a select-all: the field's old text goes
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -187,6 +192,8 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if self.replacing:
+            what = f"replace the text in {target or element_text(cmd)} with {quote(cmd.args['text'])}"
         summary = what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else "")
         # What a line types never decides which spoken yes is enough.
         box = None if cmd.verb in {"press", "click", "double", "el_press"} else f"{element_text(cmd)} {target}"
@@ -294,7 +301,12 @@ class MissingKey(ValueError):
         """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
-        if os.environ.get("FREEFALL_APP_KEYS") is not None:
+        if from_tray():
+            super().__init__(
+                f"No key for {name}. Open Settings from the Freefall tray icon, enter the planner model "
+                "and its API key, then press Save."
+            )
+        elif os.environ.get("FREEFALL_APP_KEYS") is not None:
             # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
             # inherited keys from it: a variable would never reach it.
             super().__init__(f"No key for {name}. Paste it in Settings > Models.")
@@ -443,6 +455,7 @@ class WireSink(Executor):
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
+# None of these names Drive: the community Windows build refuses it.
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
@@ -453,8 +466,35 @@ RECOVERY_HINTS = {
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
-    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
-    "and ask the user to switch to Drive mode.",
+    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say.",
+    # Linux Background mode acts through accessibility only (no pointer, no keys).
+    "elements_only": "on this computer Background mode acts only on the listed elements: use press #N to press, "
+    'type #N "text" to type into a field, press ctrl+a then type #N "the whole new text" to replace its text '
+    "(only when you can see all of it). Clicks, scrolls, other key presses and type without #N are refused. If no "
+    "listed element does what you need, say so with say.",
+    "element_no_action": "that element cannot be pressed from Background mode (it offers no press action). Use "
+    "another listed element that leads to the same place, or say so with say.",
+    # Windows Background mode posts messages, which carry no modifier state.
+    "background_modifiers": "shortcuts with ctrl, alt, shift or win cannot be sent in Background mode on "
+    "Windows. To replace a field's text when you can see all of it, "
+    'press ctrl+a then type #N "the whole new text". Otherwise use single '
+    "keys (arrows to move, backspace or delete to remove, then type) or the listed elements; if only a shortcut "
+    "will do, say so with say.",
+    # The client will not set a whole text the planner cannot have seen.
+    "replace_too_long": "that field holds more text than the screen shows, so it was not replaced and nothing "
+    "changed. Click where the change belongs, then use single keys (arrows, backspace, delete) and type, or say "
+    "so with say.",
+}
+# The same hints for a client that refused press ctrl+a: it cannot replace a
+# field's text, so the replace recipe is never offered to it again.
+NO_REPLACE_RECOVERY_HINTS = {
+    "elements_only": "on this computer Background mode acts only on the listed elements: use press #N to press, "
+    'type #N "text" to type into a field (it adds to the text there; this client cannot replace it). Clicks, '
+    "scrolls, key presses and type without #N are refused. If no listed element does what you need, say so "
+    "with say.",
+    "background_modifiers": "shortcuts with ctrl, alt, shift or win cannot be sent in Background mode on "
+    "Windows, and this client cannot replace a field's text there. Use single keys (arrows to move, backspace "
+    "or delete to remove, then type) or the listed elements; if only a shortcut will do, say so with say.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -467,11 +507,36 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
-    """The planner hint for a client refusal it may recover from, else None."""
+# The released v0.3.0 Windows and Linux clients send these Background
+# refusals as bad_command, before they had their own codes: the same refusal,
+# nothing posted. Matched by OS and message prefix; any other bad_command stops.
+RELEASED_REFUSALS = {
+    "windows": {"bad_command: shortcuts with modifiers need drive mode on Windows": "background_modifiers"},
+    "linux": {
+        "bad_command: background mode on Linux acts on elements only": "elements_only",
+        "bad_command: the element has no action": "element_no_action",
+        "bad_command: the element has no press action": "element_no_action",
+    },
+}
+
+
+def refusal_code(error, mode, platform=None):
+    """The code of a client refusal: the part before the colon, or the code a
+    released client's Background bad_command refusal has now."""
+    if mode == "background" and error.startswith("bad_command:"):
+        for prefix, code in RELEASED_REFUSALS.get(platform, {}).items():
+            if error.startswith(prefix):
+                return code
+    return error.split(":")[0].strip()
+
+
+def recoverable(error, mode, platform=None):
+    """The planner hint for a client refusal it may recover from, else None.
+    `platform`: the client's OS (resolve_platform), for a released client's
+    refusal text."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    return RECOVERY_HINTS.get(refusal_code(error, mode, platform))
 
 
 def client_to_session(at, frame):
@@ -487,6 +552,7 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _selected_all = False  # the line before this one was a Background select-all
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -581,6 +647,8 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
+        replacing = self.gate.replacing = self._selected_all and cmd.verb == "el_type"
+        self._selected_all = False
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
             if assessment:
@@ -622,6 +690,9 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        self._selected_all = (
+            select_all(cmd) and s.mode == "background" and not error and timing.extra.get("verdict") != "deny"
+        )
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -642,13 +713,29 @@ class SessionBrain(Brain):
             ):
                 await self._replan_refused_insert(frame)
             elif error == "stale_target":
+                if replacing:
+                    # The client let the select-all go with this line: the
+                    # same type alone would add to the field's text.
+                    self.feedback.append(
+                        "The field's text was not replaced. To replace it, write press ctrl+a again before type #N."
+                    )
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+            elif (hint := recoverable(error, s.mode, platform := resolve_platform(s.platform))) and (
+                self._recoveries < MAX_RECOVERIES
+            ):
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
-                self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                code = refusal_code(error, s.mode, platform)
+                if select_all(cmd) and code in NO_REPLACE_RECOVERY_HINTS:
+                    # A client of an earlier release: no replace, for the
+                    # rest of the session (this task's hint and later ones).
+                    s.replaces_text = False
+                    self.hints[:] = [NO_REPLACE_HINTS.get(h, h) for h in self.hints]
+                if not getattr(s, "replaces_text", True):
+                    hint = NO_REPLACE_RECOVERY_HINTS.get(code, hint)
+                self.feedback.append(f"{cmd.raw} did not run ({code}): {hint}")
             elif error and s.mode == "guide" and cmd.verb == "open":
                 # Not found, not an app Freefall opens, or the person said no:
                 # nothing opened. Guide goes on and tells them.
@@ -770,6 +857,25 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
+    def refuses_lone_select_all(self, cmd, timing) -> bool:
+        """Direct commands: `press ctrl+a` as the last line of a call. In
+        Background mode on Windows and Linux the client only remembers it for
+        the `type #N` right after it, and forgets it when the call ends: a
+        `type` in the next call (Live sends each line on its own) would add to
+        the text and look as if it had replaced it. A failed line instead."""
+        s = self.executor.s
+        if not select_all(cmd) or s.mode != "background" or resolve_platform(s.platform) not in ("windows", "linux"):
+            return False
+        why = "in Background mode select all works only with type #N after it in the same call"
+        self._not_run(cmd)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["error"] = f"background_modifiers: {why}"
+        self.confirmed.append(f"{cmd.as_written} (refused: {why})")
+        self.print(f"  REFUSED {cmd.raw}: {why}")
+        self._finish_timing(timing)
+        return True
+
     async def raw(self, lines):
         frame = self.ring.newest()
         if not frame or not lines:
@@ -797,7 +903,10 @@ class SessionBrain(Brain):
                         newest = self.ring.newest() or frame
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
                     t = self.clock.now()
-                    await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                    timing = ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t)
+                    if i == len(commands) and self.refuses_lone_select_all(cmd, timing):
+                        break
+                    await self._dispatch(cmd, timing, frame)
                     last = self.timings[-1].extra
                     if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
                         break

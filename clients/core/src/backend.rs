@@ -38,6 +38,9 @@ pub enum AxAction {
     Press,
     Focus,
     Insert(String),
+    /// Replace the field's whole text (`press ctrl+a` then `type #N` in
+    /// Linux Background mode, where no key reaches the app).
+    Replace(String),
 }
 
 pub trait Accessibility {

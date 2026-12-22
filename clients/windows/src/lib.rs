@@ -23,6 +23,7 @@
 pub mod apps;
 pub mod background;
 pub mod brain;
+pub mod follow_up;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -330,8 +331,12 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         },
         control: None,
         // No launcher: Drive is refused in this build, and an `open` line
-        // opens nothing.
+        // opens nothing there.
         opener: None,
+        // Guide opens one app from the Start menu after a yes.
+        guide_apps: (a.mode == freefall_client_core::protocol::Mode::Guide)
+            .then(win::apps::for_guide)
+            .flatten(),
         // The voice is made at the first question, the microphone opens after it.
         answers: a.ask_aloud.then(|| {
             let voice = Box::new(win::speak::Voice::default());

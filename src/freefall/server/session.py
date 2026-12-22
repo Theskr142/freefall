@@ -16,6 +16,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, guide_open, instant
+from ..act.keys import MODIFIERS, normalize_key
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -25,9 +26,9 @@ from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, NO_REPLACE_HINTS, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import from_tray, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -49,6 +50,11 @@ from . import routines
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
+# The Windows tray app prints the whole line in its log.
+TRAY_NO_SPEECH = (
+    "Talk has no speech model it can use. In Settings (Freefall tray icon), set speech-to-text to "
+    "whisper:small, which runs on this computer, or to a model whose key you saved. You can still type."
+)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
@@ -364,6 +370,7 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.replaces_text = True  # False once the client refused press ctrl+a (an earlier release)
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -760,14 +767,19 @@ class Session:
                     f"No {exc.vendor_label} speech key. See Settings.",
                     "No speech key. See Settings.",
                 ),
-                f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+                f"No key for {exc.vendor_label} speech to text. Save it in Settings, or enter whisper:small as "
+                "Speech-to-text for Talk to use this computer. You can still type."
+                if self.platform == "windows"
+                else f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                 "a speech model on this Mac in Settings > Voice. You can still type.",
                 fallback=True,
             )
         except SpeechOff:
             # public #1220: a local planner sends no voice to a hosted service.
             await self.audio_error(
-                _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
+                TRAY_NO_SPEECH
+                if from_tray()
+                else _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
                 "Your model runs on this computer, so push to talk does not send your voice to a hosted "
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
@@ -781,7 +793,8 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            short = str(exc) if from_tray() else _fit(str(exc), "Speech model not ready. See Settings.")
+            await self.audio_error(short, exc.detail, fallback=True)
         except MissingModel as exc:
             self.last_error = exc.hint
             await self.emit("error", code="missing_model", message=exc.hint)
@@ -918,6 +931,9 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
+                # And a hold that ended: the planner reads this state.
+                self.state.pop("frames_held", None)
+                self.state.pop("frames_held_since", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
@@ -1130,6 +1146,12 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "linux":
+            b.hints.append(LINUX_BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "windows":
+            b.hints.append(WINDOWS_BACKGROUND_HINT)
+        if not self.replaces_text:
+            b.hints[:] = [NO_REPLACE_HINTS.get(h, h) for h in b.hints]
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1221,7 +1243,7 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
-            if intent is not None:
+            if intent is not None and not self.needs_drive(intent, mode or self.mode):
                 return self.start_instant(text, intent, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
@@ -1471,6 +1493,18 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
+    def needs_drive(self, intent, mode):
+        """The Windows app refuses every shortcut with Ctrl, Alt, Shift or Win
+        in Background, so "undo" or "next tab" run here could only fail. The
+        model can do the same through the app's own buttons and menus."""
+        return (
+            mode == "background"
+            and not self.local
+            and intent.kind == "press"
+            and any(normalize_key(k) in MODIFIERS for k in intent.keys)
+            and self.platform == "windows"
+        )
+
     def person_asks(self, text, sink):
         """The person's own words, when Guide may open an app for them on this
         client (guide_open.py); empty otherwise."""
@@ -1620,12 +1654,13 @@ class Session:
             # A speech model the brain runs itself does too, with that switch
             # off: name the model then (#1237).
             why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
-            await self.emit(
-                "live.state",
-                on=False,
-                provider=spec,
-                error=f"{why}: Live mode would stream your voice to its model",
-            )
+            error = f"{why}: Live mode would stream your voice to its model"
+            if self.platform == "windows":
+                error = (
+                    f"Live is off: Talk uses {cfg.stt}, which keeps your voice on this computer, and Live sends it "
+                    "to its model. To use Live, clear Speech-to-text for Talk in Settings."
+                )
+            await self.emit("live.state", on=False, provider=spec, error=error)
             raise ValueError("live mode is off while voice stays on this Mac")
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a

@@ -309,6 +309,11 @@ impl UiaAct {
     }
 }
 
+/// The longest text a replace may overwrite. The planner sees a field on the
+/// screen (and its first characters in the element list), so a longer text can
+/// hold lines it never saw, which its new text would drop.
+pub const REPLACE_LIMIT: usize = 2_000;
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -328,7 +333,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
             AxAction::Focus => true,
             // Press on a field plans to Focus (below): same refusal.
             AxAction::Press => matches!(role(e.control_type), "field" | "combobox" | "document"),
-            AxAction::Insert(_) => false,
+            AxAction::Insert(_) | AxAction::Replace(_) => false,
         };
         if wants_focus {
             return Err("background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode".into());
@@ -351,7 +356,16 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
             let current = current.ok_or("bad_command: could not read the current field value")?;
             UiaAct::SetValue(format!("{current}{text}"))
         }
-        AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
+        AxAction::Replace(text) if p.value => {
+            let current = current.ok_or("bad_command: could not read the current field value")?;
+            if current.chars().count() > REPLACE_LIMIT {
+                return Err(format!(
+                    "replace_too_long: the field holds more than {REPLACE_LIMIT} characters; nothing was changed"
+                ));
+            }
+            UiaAct::SetValue(text.clone())
+        }
+        AxAction::Insert(_) | AxAction::Replace(_) => return Err("bad_command: element takes no text".into()),
     })
 }
 
@@ -548,6 +562,27 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
+    }
+
+    #[test]
+    fn a_replace_never_overwrites_a_text_too_long_to_have_been_seen() {
+        let (window, _) = fixture();
+        let field = &window.children[1];
+        let replace = AxAction::Replace("new".into());
+        for old in [String::new(), "old".into(), "é".repeat(REPLACE_LIMIT)] {
+            let act = plan_act(field, &replace, Some(&old), true).unwrap();
+            assert_eq!(act, UiaAct::SetValue("new".into()));
+        }
+        for old in ["é".repeat(REPLACE_LIMIT + 1), "a line\r\n".repeat(625)] {
+            let err = plan_act(field, &replace, Some(&old), true).unwrap_err();
+            assert!(err.starts_with("replace_too_long:"), "{err}");
+        }
+        // A text that could not be read may be a long one.
+        assert!(plan_act(field, &replace, None, true).is_err());
+        // Adding keeps the old text, so it has no such limit.
+        let long = "a".repeat(5_000);
+        let add = plan_act(field, &AxAction::Insert("b".into()), Some(&long), true).unwrap();
+        assert_eq!(add, UiaAct::SetValue(format!("{long}b")));
     }
 
     #[test]

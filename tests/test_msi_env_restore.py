@@ -82,8 +82,11 @@ def test_msi_build_gives_back_the_callers_pip_settings(tmp_path, caller, outcome
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(b"fixture")
+    client.with_name("freefall-tray.exe").write_bytes(b"fixture")
     archive = tmp_path / "fixture-embed.zip"
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIP_")}
+    # A parent PowerShell 7 leaves its own module path in the environment, where
+    # Windows PowerShell finds no Get-FileHash. Without the name it sets its own.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PIP_", "PSMODULEPATH"))}
     env.update(caller, STEP_OUTCOME=outcome, FIXTURE_ZIP=str(archive), FIXTURE_SHA=_fixture_zip(archive))
 
     subprocess.run(

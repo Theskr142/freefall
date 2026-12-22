@@ -230,6 +230,7 @@ fn xvfb_end_to_end() {
             speak: false,
             drive_consent: false,
             confirm_ask: false,
+            earlier: freefall_client_core::earlier::Earlier::None,
             ask_aloud: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");

@@ -88,6 +88,24 @@ const EVERYDAY: &[&[&str]] = &[
     &["zoom", "zoom workplace"],
 ];
 
+/// The everyday apps that come with Windows, by the package they are in: their
+/// Start menu name depends on the language of Windows (Calculator is Rechner
+/// in German). The ending is Microsoft's own; Windows gives it to no one else.
+const FROM_WINDOWS: &[(&str, &str)] = &[
+    ("calculator", "microsoft.windowscalculator_8wekyb3d8bbwe"),
+    ("camera", "microsoft.windowscamera_8wekyb3d8bbwe"),
+    ("clock", "microsoft.windowsalarms_8wekyb3d8bbwe"),
+    ("maps", "microsoft.windowsmaps_8wekyb3d8bbwe"),
+    ("media player", "microsoft.zunemusic_8wekyb3d8bbwe"),
+    ("notepad", "microsoft.windowsnotepad_8wekyb3d8bbwe"),
+    ("paint", "microsoft.paint_8wekyb3d8bbwe"),
+    ("photos", "microsoft.windows.photos_8wekyb3d8bbwe"),
+    ("snipping tool", "microsoft.screensketch_8wekyb3d8bbwe"),
+    ("sound recorder", "microsoft.windowssoundrecorder_8wekyb3d8bbwe"),
+    ("sticky notes", "microsoft.microsoftstickynotes_8wekyb3d8bbwe"),
+    ("weather", "microsoft.bingweather_8wekyb3d8bbwe"),
+];
+
 /// Words that mark a command line, a script host or a system tool in a name,
 /// an id or a file name. Digits at the end of a word do not count, so
 /// `python` is also `python3`.
@@ -211,11 +229,23 @@ const FILE_ENDINGS: &[&str] = &[
 /// The one Start menu app that `asked` names, or why nothing opens. `added`
 /// holds the names the user allowed besides the everyday apps.
 pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Result<&'a StartApp, Refusal> {
-    let name = allowed_name(asked, added)?;
+    let name = app_name(asked)?;
+    let everyday = EVERYDAY.iter().any(|names| names.contains(&name.as_str()));
     let named = |wanted: &str| start_menu.iter().filter(|app| fold(&app.name) == wanted).collect();
     let mut hits: Vec<&StartApp> = named(&name);
-    if hits.is_empty() {
-        hits = other_names(&name).flat_map(named).collect();
+    if everyday || added.iter().any(|a| fold(a) == name) {
+        if hits.is_empty() {
+            hits = other_names(&name).flat_map(named).collect();
+        }
+        if hits.is_empty() {
+            hits = start_menu
+                .iter()
+                .filter(|app| comes_with_windows(app, Some(&name)))
+                .collect();
+        }
+    } else if hits.is_empty() || !hits.iter().all(|app| comes_with_windows(app, None)) {
+        // The same answer whether or not such an app is there.
+        return Err(Refusal::NotListed);
     }
     let first = *hits.first().ok_or(Refusal::NotFound)?;
     if hits.iter().any(|app| !starts_an_app(app)) {
@@ -237,9 +267,9 @@ pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Re
     Ok(first)
 }
 
-/// `asked`, folded, when Freefall may open an app of that name. Checked
-/// before the Start menu is read, so a refusal does not say what is installed.
-pub fn allowed_name(asked: &str, added: &[String]) -> Result<String, Refusal> {
+/// `asked`, folded, when it is written like the name of an app and is none of
+/// `NEVER`. This needs no Start menu; [`find`] checks the rest.
+pub fn app_name(asked: &str) -> Result<String, Refusal> {
     if asked.chars().any(|c| !in_a_name(c)) {
         return Err(Refusal::NotAName);
     }
@@ -256,10 +286,6 @@ pub fn allowed_name(asked: &str, added: &[String]) -> Result<String, Refusal> {
     }
     if NEVER_NAMES.contains(&name.as_str()) || has_never_word(&name) {
         return Err(Refusal::NeverOpened);
-    }
-    let everyday = EVERYDAY.iter().any(|names| names.contains(&name.as_str()));
-    if !everyday && !added.iter().any(|a| fold(a) == name) {
-        return Err(Refusal::NotListed);
     }
     Ok(name)
 }
@@ -283,6 +309,15 @@ fn fold(name: &str) -> String {
 fn other_names(name: &str) -> impl Iterator<Item = &'static str> {
     let names = EVERYDAY.iter().find(|names| names.contains(&name)).copied();
     names.unwrap_or_default().iter().copied().filter(move |n| *n != name)
+}
+
+/// Whether `app` is one of [`FROM_WINDOWS`]: the one an everyday name means,
+/// or any of them.
+fn comes_with_windows(app: &StartApp, name: Option<&str>) -> bool {
+    let id = fold(&app.id);
+    let package = id.split('!').next().unwrap_or_default();
+    let means = |first: &str| name.is_none_or(|n| n == first || other_names(n).any(|other| other == first));
+    app.target.is_empty() && FROM_WINDOWS.iter().any(|(first, p)| *p == package && means(first))
 }
 
 /// A Start menu entry can have any name, so what it starts counts too: a
@@ -388,6 +423,67 @@ mod tests {
         }
         // One added app does not add another.
         assert_eq!(open("Paint.NET", &["Notepad++"]), Err(Refusal::NotListed));
+    }
+
+    /// A German Windows. The other apps there keep their names.
+    fn german() -> Vec<StartApp> {
+        vec![
+            packaged("Rechner", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            packaged("Editor", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            packaged("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            packaged(
+                "Einstellungen",
+                "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            ),
+            packaged("Fotos", "Someone.Photos_abcdefghjkmnp!App"),
+            program("Uhr", r"C:\Apps\uhr.exe"),
+            StartApp {
+                target: r"C:\Apps\kamera.exe".into(),
+                ..packaged("Kamera", "Microsoft.WindowsCamera_8wekyb3d8bbwe!App")
+            },
+            program("Eingabeaufforderung", r"C:\Windows\System32\cmd.exe"),
+        ]
+    }
+
+    #[test]
+    fn apps_that_come_with_windows_open_in_its_language_and_in_english() {
+        let open = |asked: &str| find(asked, &german(), &[]).map(|app| app.name.clone());
+        for (asked, app) in [
+            ("Rechner", "Rechner"),
+            ("rechner", "Rechner"),
+            ("Calculator", "Rechner"),
+            ("calc", "Rechner"),
+            ("Editor", "Editor"),
+            ("Notepad", "Editor"),
+        ] {
+            assert_eq!(open(asked).as_deref(), Ok(app), "{asked:?}");
+        }
+        // Not there, or by another maker, or a program of that name.
+        for asked in ["Photos", "Camera", "Clock"] {
+            assert_eq!(open(asked), Err(Refusal::NotFound), "{asked:?}");
+        }
+        for asked in ["Fotos", "Uhr", "Einstellungen", "Eingabeaufforderung", "Kamera"] {
+            assert_eq!(open(asked), Err(Refusal::NotListed), "{asked:?}");
+        }
+        assert_eq!(open("Terminal"), Err(Refusal::NeverOpened));
+        // An app that goes by the English name is the one that is meant.
+        let mut both = german();
+        both.push(program("Notepad", r"C:\Apps\notepad.exe"));
+        assert_eq!(find("Notepad", &both, &[]).unwrap().name, "Notepad");
+        // One name, two apps, one of them unknown: neither opens.
+        both.push(program("Rechner", r"C:\Apps\rechner.exe"));
+        assert_eq!(find("Rechner", &both, &[]), Err(Refusal::NotListed));
+        assert_eq!(find("Rechner", &both, &["Rechner".into()]), Err(Refusal::Ambiguous));
+    }
+
+    #[test]
+    fn every_app_from_windows_is_an_everyday_one() {
+        for (name, package) in FROM_WINDOWS {
+            assert!(EVERYDAY.iter().any(|names| names[0] == *name), "{name}");
+            assert!(is_packaged_id(&format!("{package}!App")), "{package}");
+            assert!(package.ends_with("_8wekyb3d8bbwe") && fold(package) == *package);
+            assert_eq!(open(name, &[]).is_ok(), ["calculator", "notepad"].contains(name));
+        }
     }
 
     #[test]
@@ -697,7 +793,7 @@ mod tests {
     fn the_tables_are_written_the_way_they_are_compared() {
         let mut seen = std::collections::HashSet::new();
         for name in EVERYDAY.iter().copied().flatten() {
-            assert_eq!(allowed_name(name, &[]).as_deref(), Ok(*name));
+            assert_eq!(app_name(name).as_deref(), Ok(*name));
             assert!(seen.insert(*name), "{name} is there twice");
         }
         for word in NEVER

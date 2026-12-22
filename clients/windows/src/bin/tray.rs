@@ -46,8 +46,10 @@ mod app {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
+    use freefall_client_core::earlier;
     use freefall_client_core::owner::{self, Place};
     use freefall_windows::brain::{self, StartedBrain};
+    use freefall_windows::follow_up::{Conversation, FollowUps};
     use freefall_windows::runs::{Client, Runs, Start};
     use freefall_windows::starts::Brains;
     use freefall_windows::tray as t;
@@ -138,6 +140,9 @@ mod app {
         token: Option<String>,
         args: Vec<String>,
         kind: t::Kind,
+        /// What was typed; None when it is still to be spoken.
+        request: Option<String>,
+        conversation: Option<Conversation>,
     }
 
     /// A client process the tray started.
@@ -145,16 +150,21 @@ mod app {
         child: Child,
         /// Enter ends a talk or Live, yes/no answers a confirmation.
         input: Option<ChildStdin>,
+        /// Ended here, so the exit code Windows was given says nothing.
+        killed: bool,
     }
 
     impl Client for Process {
         fn kill(&mut self) {
-            let _ = self.child.kill();
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.killed = true;
+                let _ = self.child.kill();
+            }
         }
         fn ended(&mut self) -> Option<Option<i32>> {
             match self.child.try_wait() {
                 Ok(None) => None,
-                Ok(Some(status)) => Some(status.code()),
+                Ok(Some(status)) => Some(status.code().filter(|code| !self.killed || *code == 0)),
                 Err(_) => Some(None),
             }
         }
@@ -187,6 +197,8 @@ mod app {
         listening: bool,
         /// On a brain this tray did not start, which its saved Settings miss.
         reused: bool,
+        /// The last requests and answers, in memory only.
+        follow_ups: FollowUps,
     }
 
     /// The hidden tray window, for WM_CLOSE and WM_DESTROY (which may come
@@ -296,10 +308,12 @@ mod app {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    fn load(path: PathBuf) -> String {
-        std::fs::read_to_string(path)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+    fn load(path: PathBuf) -> t::Saved {
+        match std::fs::read(path) {
+            Ok(bytes) => t::Saved::read(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => t::Saved::Nothing,
+            Err(_) => t::Saved::Unreadable,
+        }
     }
 
     fn save(path: PathBuf, value: &str) -> Result<(), String> {
@@ -309,20 +323,27 @@ mod app {
         std::fs::write(&path, value).map_err(|e| e.to_string())
     }
 
-    fn load_provider() -> String {
+    fn load_provider() -> t::Saved {
         load(t::settings_path(&app_data()))
     }
 
     // ---- Credential Manager: the keys, never in a file ----
 
-    fn read_key(env: &str) -> Option<String> {
+    fn read_key(env: &str) -> t::Saved {
         let target = wide(&t::credential_target(env));
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
-            CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).ok()?;
+            if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).is_err() {
+                return t::Saved::Nothing;
+            }
             let c = &*cred;
-            let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-            let value = String::from_utf8(bytes.to_vec()).ok();
+            // An empty one has no address.
+            let value = if c.CredentialBlob.is_null() {
+                t::Saved::Nothing
+            } else {
+                let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+                t::Saved::read_key(bytes)
+            };
             CredFree(cred as *const c_void);
             value
         }
@@ -532,12 +553,15 @@ mod app {
     fn start_brain_now(wanted: &dyn Fn() -> bool) -> Result<(Option<StartedBrain>, Ready), String> {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], PORT).into();
         let place = owner::place(addr, &|a| owner::listener(a, std::time::Duration::from_secs(1)))?;
-        let provider = load_provider();
-        let stt = load(t::stt_path(&app_data()));
+        let (provider, stt) = (load_provider(), load(t::stt_path(&app_data())));
+        let keys = t::KEY_ENVS.map(|env| (env, read_key(env)));
+        // What cannot be read is left out, so the brain still starts, and is named.
+        let unreadable = t::unreadable(&provider, &stt, &keys);
+        let (provider, stt) = (provider.text(), stt.text());
         let (addr, moved) = match place {
             Place::Use(_) => {
                 // That brain keeps its own settings: say which saved ones it misses.
-                let has_key = t::KEY_ENVS.iter().any(|env| read_key(env).is_some());
+                let has_key = keys.iter().any(|(_, key)| matches!(key, t::Saved::Text(_)));
                 let notice = t::reuse_notice(&provider, &stt, has_key);
                 let mut note = String::from("Using the Freefall brain already running on this computer.");
                 if let Some(n) = &notice {
@@ -565,8 +589,10 @@ mod app {
         // (a hosted one needs its key; whisper:small and friends run here once
         // downloaded).
         cmd.args(t::brain_settings_args(&provider, &stt));
-        for env in t::KEY_ENVS {
-            if let Some(key) = read_key(env) {
+        // Its messages then name this app's Settings, not a terminal (config.py).
+        cmd.env("FREEFALL_TRAY", "1");
+        for (env, key) in keys {
+            if let t::Saved::Text(key) = key {
                 cmd.env(env, key);
             }
         }
@@ -575,6 +601,9 @@ mod app {
         let mut note = format!("Brain ready on {addr}");
         if !provider.is_empty() {
             note.push_str(&format!(" (planner {provider})"));
+        }
+        for line in unreadable {
+            note.push_str(&format!("\r\n{line}"));
         }
         for n in started.notes() {
             note.push_str(&format!("\r\nbrain: {n}"));
@@ -617,7 +646,10 @@ mod app {
         let mut child = cmd.spawn()?;
         let input = child.stdin.take().filter(|_| keep_input);
         match (child.stdout.take(), child.stderr.take()) {
-            (Some(out), Some(err)) => Ok((Process { child, input }, out, err)),
+            (Some(out), Some(err)) => {
+                let killed = false;
+                Ok((Process { child, input, killed }, out, err))
+            }
             _ => {
                 let _ = child.kill();
                 Err(io::Error::other("its output cannot be read"))
@@ -640,7 +672,10 @@ mod app {
         args: Vec<String>,
         private: String,
         kind: t::Kind,
+        request: Option<String>,
+        mode: String,
     ) {
+        let planner = load_provider().text();
         std::thread::spawn(move || {
             let mut cmd = client(&["--brain".into(), url.clone()], &token, &url);
             let mut pipes = None;
@@ -665,8 +700,11 @@ mod app {
                         STOPPED_FIRST.into()
                     } else if code == Some(0) {
                         let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
+                        let live = kind == t::Kind::Live;
                         let consent = Consent {
                             number,
+                            conversation: Conversation::of(&mode, &planner, &who, &private, live, token.is_some()),
+                            request,
                             question: t::consent_question(&who, &private, kind, token.is_none()),
                             url,
                             token,
@@ -691,12 +729,21 @@ mod app {
         });
     }
 
-    fn run_task(hwnd: isize, send: Sender<Event>, runs: Runs<Process>, c: Consent) {
+    /// `before`: what the client may tell the brain about earlier requests.
+    fn run_task(hwnd: isize, send: Sender<Event>, runs: Runs<Process>, mut c: Consent, before: Option<String>) {
         std::thread::spawn(move || {
+            if before.is_some() {
+                c.args.push("--earlier".into());
+            }
             let mut cmd = client(&c.args, &c.token, &c.url);
             let mut pipes = None;
             let started = runs.run(c.number, || {
-                let (process, out, err) = spawn(&mut cmd, true)?;
+                let (mut process, out, err) = spawn(&mut cmd, true)?;
+                if let (Some(text), Some(input)) = (&before, process.input.as_mut()) {
+                    // The pipe holds it all, so this waits for nobody. A
+                    // client that cannot read it says so itself.
+                    let _ = input.write_all(earlier::line(text).as_bytes());
+                }
                 pipes = Some((out, err));
                 Ok(process)
             });
@@ -990,7 +1037,17 @@ mod app {
                 18,
                 0,
             );
-            control(hwnd, w!("EDIT"), &load_provider(), edit, 12, 32, 520, 24, ID_PROVIDER);
+            control(
+                hwnd,
+                w!("EDIT"),
+                &load_provider().text(),
+                edit,
+                12,
+                32,
+                520,
+                24,
+                ID_PROVIDER,
+            );
             control(
                 hwnd,
                 w!("STATIC"),
@@ -1027,7 +1084,7 @@ mod app {
             control(
                 hwnd,
                 w!("EDIT"),
-                &load(t::live_path(&app_data())),
+                &load(t::live_path(&app_data())).text(),
                 edit,
                 12,
                 140,
@@ -1071,7 +1128,7 @@ mod app {
             control(
                 hwnd,
                 w!("EDIT"),
-                &load(t::stt_path(&app_data())),
+                &load(t::stt_path(&app_data())).text(),
                 edit,
                 12,
                 248,
@@ -1186,6 +1243,7 @@ mod app {
     /// The user's own Stop or Save: the end of that request needs no notice.
     fn user_stop(app: &mut App) {
         app.stopped = app.request;
+        app.follow_ups.stopped();
         stop_task(app);
     }
 
@@ -1245,7 +1303,9 @@ mod app {
         let running = app.runs.tell(|_| ()).is_some();
         if running && kind != t::Kind::Text && app.active == Some(kind) {
             if kind == t::Kind::Talk && !app.listening {
-                return append_log(app.task, "The microphone is not on yet: speak when it says Listening.");
+                let why = "The microphone is not on yet: speak when it says Listening.";
+                append_log(app.task, why);
+                return notice(app, why);
             }
             tell_client(app, "");
             if kind == t::Kind::Talk {
@@ -1273,12 +1333,16 @@ mod app {
         let sel = unsafe { SendMessageW(item(app.task, ID_MODE), CB_GETCURSEL, None, None) }.0;
         let mode = t::MODES.get(sel.max(0) as usize).map(|m| m.1).unwrap_or("dry-run");
         let speak = unsafe { SendMessageW(item(app.task, ID_SPEAK), BM_GETCHECK, None, None) }.0 == 1;
+        let live = load(t::live_path(&app_data()));
+        if kind == t::Kind::Live && live == t::Saved::Unreadable {
+            append_log(app.task, &t::unreadable_setting("Live model"));
+        }
         let request = t::Request {
             kind,
             task: task.clone(),
             mode: mode.to_string(),
             private: private.clone(),
-            live_provider: load(t::live_path(&app_data())),
+            live_provider: live.text(),
             speak,
         };
         let args = match t::client_args(&url, &request) {
@@ -1305,6 +1369,8 @@ mod app {
             args,
             private,
             kind,
+            (kind == t::Kind::Text).then_some(task),
+            mode.to_string(),
         );
     }
 
@@ -1315,7 +1381,7 @@ mod app {
         let key = text_of(item(app.settings, ID_KEY));
         if !key.trim().is_empty() {
             let Some(env) = t::key_env(&spec) else {
-                return Err("Pick a vendor first: the key is saved for the planner's vendor.".into());
+                return Err(t::KEY_FOR_WHOM.into());
             };
             write_key(env, key.trim())?;
             set_text(item(app.settings, ID_KEY), "");
@@ -1340,8 +1406,10 @@ mod app {
         unsafe {
             let _ = ShowWindow(app.settings, SW_HIDE);
         }
-        // A request made with the old settings ends here, started or not.
+        // A request made with the old settings ends here, started or not, and
+        // another model gets nothing of what was said before.
         user_stop(app);
+        app.follow_ups.forget();
         // Stop our brain, started or still starting, and start one with the new settings.
         app.again = None;
         set_status(app, "Restarting the brain...");
@@ -1377,13 +1445,16 @@ mod app {
             }
             // Only shown: confirmations are denied in this build.
             Event::Line(l) => {
+                app.follow_ups.line(&l, Instant::now());
                 append_log(app.task, &l);
                 if let Some(status) = app.active.and_then(|kind| t::listening_status(kind, &l)) {
                     app.listening = true;
                     set_status(app, status);
+                    notice(app, status);
                 }
             }
             Event::Done(number, end, s) => {
+                app.follow_ups.ended();
                 append_log(app.task, &s);
                 // The next request may already have its own buttons and status.
                 if number == app.request {
@@ -1413,13 +1484,19 @@ mod app {
     /// Stop, Quit and a Settings save still work while the question is open;
     /// each of them ends the request, and then a yes starts nothing.
     fn ask_consent(c: Consent) {
-        let Some((task, stopped)) = with_app(|a| {
+        let Some((task, stopped, before)) = with_app(|a| {
             a.no_answers = 0;
-            (a.task, a.runs.stopped(c.number))
+            let before = a.follow_ups.before(c.conversation.as_ref(), Instant::now());
+            (a.task, a.runs.stopped(c.number), before.is_some())
         }) else {
             return;
         };
-        let yes = !stopped && ask(task, &c.question, START_QUESTION);
+        let question = if before {
+            t::also_earlier(&c.question)
+        } else {
+            c.question.clone()
+        };
+        let yes = !stopped && ask(task, &question, START_QUESTION);
         with_app(|app| {
             // Looked at again after the answer: a Stop, Quit or save may have
             // come meanwhile, and then no answer starts anything.
@@ -1442,7 +1519,11 @@ mod app {
             app.active = Some(c.kind);
             app.listening = false;
             set_buttons(app);
-            run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c);
+            // Looked at again: some of it may have grown too old meanwhile.
+            let now = Instant::now();
+            let before = app.follow_ups.before(c.conversation.as_ref(), now);
+            app.follow_ups.asked(c.request.as_deref(), now);
+            run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c, before);
         });
     }
 
@@ -1520,7 +1601,10 @@ mod app {
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_BRAIN => {
-                with_app(check_brain);
+                with_app(|a| {
+                    check_brain(a);
+                    a.follow_ups.expire(Instant::now());
+                });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ICON => {
@@ -1679,6 +1763,7 @@ mod app {
                     active: None,
                     listening: false,
                     reused: false,
+                    follow_ups: FollowUps::default(),
                 })
             });
             append_log(
@@ -1906,6 +1991,7 @@ mod app {
                         active: None,
                         listening: false,
                         reused: false,
+                        follow_ups: FollowUps::default(),
                     })
                 });
                 let open = || unsafe { IsWindowVisible(task) }.as_bool();
@@ -1966,6 +2052,47 @@ mod app {
                     press(task);
                 });
                 assert!(notices().is_empty());
+            }
+
+            /// Started with the key: the user has to know when to speak.
+            #[test]
+            fn a_talk_with_the_window_closed_says_when_the_microphone_is_on() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|task| {
+                    let press = || {
+                        let key = Some(WPARAM(HOTKEY_TALK as usize));
+                        unsafe { SendMessageW(task, WM_HOTKEY, key, Some(LPARAM(0))) };
+                    };
+                    let number = with_app(|a| {
+                        a.request = a.runs.begin().unwrap();
+                        // A client that waits for a line on its input.
+                        let mut cmd = Command::new("cmd.exe");
+                        cmd.args(["/d", "/c", "set /p x= & exit 0"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .creation_flags(CREATE_NO_WINDOW);
+                        let started = a.runs.run(a.request, || spawn(&mut cmd, true).map(|(p, _, _)| p));
+                        assert!(matches!(started, Start::Started));
+                        a.active = Some(t::Kind::Talk);
+                        a.request
+                    })
+                    .unwrap();
+                    press();
+                    let early = notices();
+                    assert!(early.len() == 1 && early[0].contains("not on yet"), "{early:?}");
+                    with_app(|a| on_event(a, Event::Line("voice: listening".into())));
+                    let on = notices();
+                    assert!(on.len() == 1 && on[0].starts_with("Listening"), "{on:?}");
+                    with_app(|a| on_event(a, Event::Line("task: voice: listening".into())));
+                    assert!(notices().is_empty(), "what was said is no status");
+                    press();
+                    with_app(|a| assert_eq!(a.active, None, "the second press sends it"));
+                    let runs = with_app(|a| a.runs.clone()).unwrap();
+                    assert_eq!(runs.wait(number), Some(0), "the client got the line");
+                });
             }
 
             #[test]
@@ -2074,6 +2201,8 @@ mod app {
                             token: None,
                             args: Vec::new(),
                             kind: t::Kind::Text,
+                            request: None,
+                            conversation: None,
                         });
                         let told = notices();
                         if by_the_user {
@@ -2083,6 +2212,25 @@ mod app {
                         }
                     });
                 }
+            }
+
+            /// What the client prints reaches the next request.
+            #[test]
+            fn an_answer_in_the_log_is_kept_for_the_follow_up() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|_| {
+                    with_app(|a| {
+                        let now = Instant::now();
+                        let chat = Conversation::of("guide", "synthetic", "none", "", false, true);
+                        a.follow_ups.before(chat.as_ref(), now);
+                        a.follow_ups.asked(Some("Rename the invoice"), now);
+                        on_event(a, Event::Line("say: March or April?".into()));
+                        let told = a.follow_ups.before(chat.as_ref(), Instant::now()).unwrap();
+                        assert!(told.ends_with("Freefall answered: March or April?"));
+                    });
+                });
             }
 
             /// Passes without the notices too: this always opened the window.
@@ -2226,8 +2374,15 @@ mod app {
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert_eq!(runs.tell(|p| p.ended()), Some(None), "it waits for its input");
             assert!(runs.stop());
-            assert_eq!(runs.wait(n), Some(1), "ended by Stop, not by itself");
+            assert_eq!(runs.wait(n), None, "ended by Stop, not by itself");
             assert!(!runs.busy());
+            // One that failed by itself keeps its code, also when Stop comes late.
+            let (mut failed, _, _) = spawn(&mut cmd("exit 1"), true).unwrap();
+            while failed.ended().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            failed.kill();
+            assert_eq!(failed.ended(), Some(Some(1)));
         }
     }
 }

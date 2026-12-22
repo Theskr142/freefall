@@ -104,6 +104,8 @@ pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 pub const CAP_LIVE: &str = "live";
 /// Sent by a session that plays the Live model's voice (`voice_out` frames).
 pub const CAP_VOICE_OUT: &str = "voice.out";
+/// Guide mode may ask this client to open an app; the client asks the user.
+pub const CAP_APP_OPEN: &str = "app.open";
 /// Sent by a session that opens the microphone for the answer to a question.
 pub const CAP_VOICE_ANSWER: &str = "voice.answer";
 

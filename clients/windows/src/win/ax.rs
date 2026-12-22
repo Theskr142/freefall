@@ -352,9 +352,9 @@ impl Accessibility for WinAx {
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
         e.patterns = Self::patterns(&live);
-        // The current text, to append to (never read for a password field:
+        // Not a read-only field; the current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
-        let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
+        let current = if matches!(action, AxAction::Insert(_) | AxAction::Replace(_)) && !e.is_password {
             // SAFETY: ValuePattern on a live, non-password element of the target.
             unsafe {
                 let p = live

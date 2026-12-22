@@ -177,7 +177,7 @@ def cli_run(monkeypatch, waits, script=('type "one"\n', 'type "two"\n', 'done "t
     waits[i] seconds. The recording input backend posts nothing for real."""
     asked = []
 
-    def answer(prompt, timeout):  # terminal_confirm runs it in a worker thread
+    def answer(prompt, timeout, withdrawn):  # terminal_confirm runs it in a worker thread
         time.sleep(waits[len(asked)] if len(asked) < len(waits) else 0)
         asked.append(prompt)
         return "y"

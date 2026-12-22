@@ -25,7 +25,9 @@ use crate::ask::{self, Outcome};
 use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
+use crate::earlier::Earlier;
 use crate::fakes;
+use crate::guide_apps::GuideApps;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -66,6 +68,8 @@ pub struct Args {
     pub drive_consent: bool,
     /// Ask about each confirmation (stdout line, stdin answer) instead of denying.
     pub confirm_ask: bool,
+    /// The requests before this one, from the launcher.
+    pub earlier: Earlier,
     /// Read each question aloud and take a spoken answer too.
     pub ask_aloud: bool,
 }
@@ -98,6 +102,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
         speak: false,
         drive_consent: false,
         confirm_ask: false,
+        earlier: Earlier::None,
         ask_aloud: false,
     };
     let mut it = args.iter();
@@ -111,6 +116,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--earlier" => a.earlier = Earlier::OnInput,
             "--voice" => a.voice = Some(Voice::Mic),
             "--voice-file" => a.voice = Some(Voice::File(value()?)),
             "--live" => a.live = true,
@@ -167,6 +173,11 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    // The consent question reads the input too, so not without --yes.
+    let asks = a.text.is_some() || (a.voice.is_some() && !a.live);
+    if a.earlier != Earlier::None && (!asks || !a.yes) {
+        return Err("--earlier goes with a request and --yes".into());
     }
     Ok(a)
 }
@@ -278,6 +289,8 @@ pub struct RunHooks {
     pub control: Option<Control>,
     /// Launches apps, folders and URLs for `open` lines in Drive mode.
     pub opener: Option<crate::session::Opener>,
+    /// Finds and opens an app in Guide mode after asking the user.
+    pub guide_apps: Option<Box<dyn GuideApps>>,
     /// Reads a question aloud and opens the microphone for its answer (`--ask-aloud`).
     pub answers: Option<Answers>,
 }
@@ -295,6 +308,7 @@ impl RunHooks {
             speaker: None,
             control: None,
             opener: None,
+            guide_apps: None,
             answers: None,
         }
     }
@@ -329,6 +343,7 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let earlier = a.earlier.text()?;
     // Refuse audio that cannot work before connecting: no frame leaves for a
     // run that could never start. The microphone itself opens after consent.
     let file = match &a.voice {
@@ -337,6 +352,15 @@ pub fn run_with_output(
         None if a.live && hooks.mic.is_none() => return Err(NO_MICROPHONE.into()),
         _ => None,
     };
+    if let Some((path, samples)) = &file
+        && !a.live
+        && samples.len() as u64 >= voice::MAX_TALK.as_secs() * u64::from(voice::RATE)
+    {
+        return Err(format!(
+            "{path} is too long: a spoken task has to be shorter than {} s",
+            voice::MAX_TALK.as_secs()
+        ));
+    }
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
@@ -373,6 +397,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(apps) = hooks.guide_apps.take() {
+        c.set_guide_apps(apps);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -403,6 +430,9 @@ pub fn run_with_output(
         }
         // A brain that already closed, even behind a label, gets no frame.
         c.closed_before_capture()?;
+    }
+    if let Some(text) = &earlier {
+        c.set_memory(text)?;
     }
     // Stdin lines: the end of a push to talk or of Live, and confirmation
     // answers. Read only after consent, which may read stdin itself.
@@ -815,6 +845,10 @@ fn wait_for_task<T: Transport>(
         let hearing = answers.as_deref().is_some_and(Answers::busy);
         let wait = Duration::from_millis(if hearing { 20 } else { 100 });
         let event = c.pump(timeout.min(wait))?;
+        // An answer shows when it comes, not once the task is over.
+        for text in c.said.drain(..) {
+            output(format!("say: {text}"));
+        }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -1398,6 +1432,8 @@ mod tests {
     struct Received {
         frames: usize,
         kinds: Vec<String>,
+        /// What each `memory.set` said.
+        memory: Vec<String>,
     }
 
     /// A WebSocket brain on a free loopback port that answers
@@ -1415,6 +1451,7 @@ mod tests {
             let mut got = Received {
                 frames: 0,
                 kinds: Vec::new(),
+                memory: Vec::new(),
             };
             while let Ok(msg) = ws.read() {
                 match msg {
@@ -1422,6 +1459,9 @@ mod tests {
                     Message::Text(text) => {
                         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                         let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        if kind == ev::MEMORY_SET {
+                            got.memory.push(v["data"]["text"].as_str().unwrap().to_string());
+                        }
                         let reply = match kind.as_str() {
                             ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
                             ev::INPUT_TEXT_APPEND => {
@@ -1546,6 +1586,46 @@ mod tests {
     }
 
     #[test]
+    fn earlier_requests_reach_the_brain_after_the_yes_and_before_the_new_one() {
+        use crate::protocol::ev;
+        let earlier = "User asked: Rename the invoice\nFreefall answered: Which one, March or April?";
+        let run = |text: Option<&str>, answers: &[Option<&str>]| {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut a = parse_args(&s(&["--brain", &url, "--text", "April", "--seconds", "5"])).unwrap();
+            a.earlier = text.map_or(Earlier::None, |t| Earlier::Text(t.into()));
+            let (hooks, _) = real_hooks(&consent_file("earlier"), answers);
+            let mut out = Vec::new();
+            let end = run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l));
+            assert!(!out.join("\n").contains("invoice"), "never printed: {out:?}");
+            (end.is_ok(), brain.join().unwrap())
+        };
+        let (ran, got) = run(Some(earlier), &[Some("yes")]);
+        assert!(ran);
+        assert_eq!(got.memory, [earlier]);
+        let at = |kind: &str| got.kinds.iter().position(|k| k == kind).unwrap();
+        assert!(at(ev::MEMORY_SET) < at(ev::INPUT_TEXT_APPEND), "{:?}", got.kinds);
+        let (ran, got) = run(Some(earlier), &[Some("no")]);
+        assert!(!ran && got.memory.is_empty(), "no yes, no context");
+        let (ran, got) = run(None, &[Some("yes")]);
+        assert!(ran && !got.kinds.iter().any(|k| k == ev::MEMORY_SET));
+    }
+
+    #[test]
+    fn earlier_requests_come_with_a_request_and_a_yes() {
+        let parse = |args: &[&str]| parse_args(&s(args)).map(|a| a.earlier);
+        let request = ["--earlier", "--yes", "--text", "April"];
+        assert_eq!(parse(&request), Ok(Earlier::OnInput));
+        assert_eq!(parse(&request[1..]), Ok(Earlier::None));
+        for args in [
+            &["--earlier"][..],
+            &["--earlier", "--yes"],
+            &["--earlier", "--text", "April"],
+        ] {
+            assert!(parse(args).unwrap_err().starts_with("--earlier goes with"), "{args:?}");
+        }
+    }
+
+    #[test]
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
@@ -1604,6 +1684,43 @@ mod tests {
             );
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn an_answer_shows_while_the_task_goes_on() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let mut send = |event: &str, n: u64, data: serde_json::Value| {
+            brain.send_text(encode(event, Some("s_1"), 0.0, n, &data)).unwrap()
+        };
+        send(ev::SESSION_CREATED, 1, json!({"session": "s_1", "brain": "test"}));
+        send(
+            ev::TASK_UPDATED,
+            2,
+            json!({"task_id": 1, "state": "active", "title": "add"}),
+        );
+        send(ev::SAY, 3, json!({"text": "Press 2, plus, 2."}));
+        c.start(Duration::from_secs(1)).unwrap();
+        // The task never ends; what is out by then was not kept for its end.
+        let budget = Duration::from_secs(30);
+        let mut clock = [0, 0, 0, 0, 0, 0].into_iter().map(Duration::from_secs);
+        let mut lines = Vec::new();
+        let outcome = wait_for_task(
+            &mut c,
+            budget,
+            || clock.next().unwrap_or(budget),
+            &mut |line| lines.push(line),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        assert_eq!(lines, ["task: add", "say: Press 2, plus, 2."]);
+        assert!(c.said.is_empty(), "once");
     }
 
     #[test]

@@ -174,8 +174,53 @@ def test_no_new_program_ships_for_the_start_menu():
     assert copied == []
     assert 'foreach ($Exe in @("freefall-windows.exe", "freefall-tray.exe")) {' in SCRIPT
     assert 'Copy-Item -LiteralPath (Join-Path $Root "clients\\target\\release\\$Exe")' in SCRIPT
-    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
+    launchers = '@("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd", "bin\\freefall.cmd")'
+    assert f"foreach ($Launcher in {launchers})" in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
+
+
+def test_the_command_the_app_names_works_by_name_from_path():
+    """Talk with whisper:small not downloaded says "Run freefall speech-model
+    install whisper:small", but an installed copy had no `freefall` command:
+    freefall-brain.cmd only serves, and the launcher takes no arguments."""
+    from freefall.audio import local_speech
+
+    assert "freefall speech-model install" in Path(local_speech.__file__).read_text(encoding="utf-8")
+    shim = (PKG / "bin" / "freefall.cmd").read_text(encoding="utf-8")
+    assert shim.isascii()
+    # The bundled Python, one folder up, isolated, with every argument.
+    assert shim.splitlines()[-1] == '"%~dp0..\\brain\\python\\python.exe" -I -B -m freefall.cli %*'
+    assert 'cmd.exe /d /c "freefall speech-model install --help"' in CHECK
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs cmd.exe")
+def test_the_command_runs_speech_model_and_doctor_and_refuses_the_rest(tmp_path):
+    """Tasks start from the Start menu; this name runs only the two commands."""
+    bin_dir = tmp_path / "Free fall (x86) & co" / "bin"
+    bin_dir.mkdir(parents=True)
+    text = (PKG / "bin" / "freefall.cmd").read_text(encoding="ascii")
+    python = '"%~dp0..\\brain\\python\\python.exe"'
+    assert text.count(python) == 1
+    shim = text.replace(python, f'"{sys.executable}"').replace("-m freefall.cli", '"%~dp0args.py"')
+    (bin_dir / "freefall.cmd").write_text(shim, encoding="ascii")
+    (bin_dir / "args.py").write_text("import sys\nprint(sys.argv[1:])\nsys.exit(3)\n", encoding="ascii")
+
+    def run(*args):
+        done = subprocess.run(
+            ["cmd.exe", "/d", "/c", "call", str(bin_dir / "freefall.cmd"), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        return done.returncode, done.stdout.strip()
+
+    install = ("speech-model", "install", "whisper:small")
+    assert run(*install) == (3, str(list(install)))
+    assert run("doctor", "--help") == (3, "['doctor', '--help']")
+    for args in (("run", "--live", "--yes-live"), ("mcp",), ("update",), ("serve",), ("--help",), ("",), ()):
+        code, out = run(*args)
+        assert code == 2 and "freefall speech-model install whisper:small" in out and "[" not in out, (args, out)
 
 
 def test_freefall_brain_cmd_works_by_name_from_path():
@@ -200,7 +245,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         '"bin\\freefall-brain.cmd"',
         '[Environment]::GetEnvironmentVariable("Path", "Machine")',
         "& where.exe $Name",
-        '@("freefall-brain.cmd", "freefall-windows.exe")',
+        '@("freefall-brain.cmd", "freefall.cmd", "freefall-windows.exe")',
         'cmd.exe /d /c "freefall-brain.cmd --help"',
         "$env:Path = $OldPath",
         # Public #1131: bin\ is on the machine PATH and gone after uninstall;
@@ -427,6 +472,9 @@ def test_start_menu_skips_occupied_ports_and_releases_the_probe():
         spare.close()
         assert launcher_port([occupied]) is None
         assert launcher_port([occupied, free]) == free
+        # Windows can keep all of 8765 to 8775: any free port is next.
+        any_free = launcher_port([occupied, 0])
+        assert any_free not in (None, 0, occupied)
         with socket.socket() as brain:
             brain.bind(("127.0.0.1", free))
 

@@ -101,11 +101,11 @@ try {
   if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
   Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "bin\freefall-tray.exe", "brain\python\python.exe", "LICENSE.txt")) {
+  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall.cmd", "bin\freefall-windows.exe", "bin\freefall-tray.exe", "brain\python\python.exe", "LICENSE.txt")) {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
   }
 
-  # What a user types in a new CMD window finds both commands on PATH (public
+  # What a user types in a new CMD window finds the commands on PATH (public
   # #1105: freefall-brain.cmd was only in the install folder, not on PATH). A new
   # terminal reads PATH from the registry; this process still has the old one.
   # The installer adds bin\ to the machine PATH (System="yes"), and the
@@ -117,7 +117,7 @@ try {
   $OldPath = $env:Path
   $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
   try {
-    foreach ($Name in @("freefall-brain.cmd", "freefall-windows.exe")) {
+    foreach ($Name in @("freefall-brain.cmd", "freefall.cmd", "freefall-windows.exe")) {
       $Found = @(& where.exe $Name 2>$null)
       if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
       $Want = Join-Path $BinDir $Name
@@ -128,6 +128,12 @@ try {
     $Help = & cmd.exe /d /c "freefall-brain.cmd --help" | Out-String
     if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall-brain.cmd --help by name failed: $Help" }
     Write-Host "freefall-brain.cmd by name: returns help"
+    # The command the app names when a speech model is not downloaded yet.
+    $Help = & cmd.exe /d /c "freefall speech-model install --help" | Out-String
+    if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall speech-model by name failed: $Help" }
+    & cmd.exe /d /c "freefall run --help" | Out-Null
+    if ($LASTEXITCODE -ne 2) { throw "freefall run by name was not refused (exit $LASTEXITCODE)" }
+    Write-Host "freefall by name: runs speech-model, refuses run"
   } finally {
     $env:Path = $OldPath
     Pop-Location

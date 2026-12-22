@@ -33,6 +33,19 @@ def test_client_state_starts_and_ends_the_hold():
     asyncio.run(run())
 
 
+def test_the_planner_no_longer_hears_of_a_hold_that_ended():
+    async def run():
+        async with client("background") as (ws, s):
+            await state(ws, frames_held=HELD, frames_held_since=3.5)
+            assert any("frames_held" in h for h in s.brain(planning=True).hints)
+            await state(ws)
+            hints = s.brain(planning=True).hints
+            assert any("frontmost_app" in h for h in hints)  # the rest of the state is still there
+            assert not any("frames_held" in h or HELD in h for h in hints)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("bad", [12, "", "x" * 201, "line\nbreak"])
 def test_a_malformed_hold_is_refused(bad):
     async def run():

@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
+use freefall_client_core::backend::{Accessibility, AxAction, Backends, Capture, Frame};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -27,6 +27,9 @@ use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
 const SECRET: &str = "fixture-secret-7f3a";
 
@@ -117,7 +120,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn fixture_with(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -316,6 +324,48 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
 }
 
+/// What Windows is asked to keep on, over all programs: 1 the PC, 2 the screen.
+fn kept_on() -> u32 {
+    let mut state = 0u32;
+    // SAFETY: the out parameter is one u32, as this level gives.
+    let answer = unsafe {
+        CallNtPowerInformation(
+            SystemExecutionState,
+            None,
+            0,
+            Some((&raw mut state).cast()),
+            size_of::<u32>() as u32,
+        )
+    };
+    answer.ok().unwrap();
+    state & 3
+}
+
+#[test]
+fn the_pc_stays_awake_from_the_first_picture_to_the_end() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let before = kept_on();
+    if before != 0 {
+        eprintln!("skipped: another program keeps this PC awake ({before})");
+        return;
+    }
+    let mut b = win::backends(None, false).unwrap();
+    assert_eq!(kept_on(), 0, "nothing yet: the consent comes first");
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    b.capture.grab(1, &plan).unwrap();
+    assert_eq!(kept_on(), 1);
+    let screen = win::awake::Awake::screen();
+    assert_eq!(kept_on(), 3);
+    drop(screen);
+    drop(b);
+    assert_eq!(kept_on(), 0);
+    eprintln!("awake e2e: held and given back");
+}
+
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
@@ -333,6 +383,166 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// The backends start again on a new thread after the thread that first
+/// initialized COM has exited. Without the apartment held by `win::init`,
+/// the second capture backend crashed with an access violation.
+#[test]
+fn the_backends_start_again_after_their_first_thread_exits() {
+    if !enabled() {
+        return;
+    }
+    for round in 1..=3 {
+        std::thread::spawn(move || {
+            eprintln!("restart e2e: round {round}");
+            win::init().unwrap();
+            let b = win::backends(None, false).unwrap();
+            assert!(b.capture.display_bounds(1).is_some());
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+/// One Private-mode picture of the fixture's window.
+fn picture(b: &mut Backends, scope: &CaptureScope) -> Frame {
+    b.capture.refresh();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(scope, bounds, &b.capture.windows()).unwrap();
+    b.capture.grab(1, &plan).unwrap()
+}
+
+/// The fixture, its Private-mode scope, a capture that already runs, and the
+/// first picture. After a change that capture must show the same as a new one.
+fn watched() -> (Fixture, TargetBinding, CaptureScope, Backends, Frame) {
+    win::init().unwrap();
+    let f = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, f.pid);
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let mut running = win::backends(Some(target), true).unwrap();
+    let first = picture(&mut running, &scope);
+    (f, target, scope, running, first)
+}
+
+#[test]
+fn the_picture_after_several_changes_shows_the_last_one() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    for _ in 0..5 {
+        let tree = running
+            .ax
+            .tree(target, [120.0, 120.0, 440.0, 200.0], [440, 200])
+            .unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [440, 200]);
+        let field = table.iter().find(|e| e.role == "field").unwrap();
+        running
+            .ax
+            .act(target, field, &AxAction::Insert("word ".into()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert!(first.jpeg != fresh.jpeg, "the typed words can be seen");
+    assert!(
+        after.jpeg == fresh.jpeg,
+        "the picture after typing shows an earlier moment"
+    );
+}
+
+#[test]
+fn a_window_that_grows_and_then_stays_still_is_captured_whole() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    let hwnd = win::probe::hwnd(win::probe::windows().iter().find(|(_, w)| w.owner == target).unwrap().0);
+    // SAFETY: the fixture's own window; no activation and no move.
+    unsafe { SetWindowPos(hwnd, None, 0, 0, 700, 420, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert_eq!((after.width, after.height), (fresh.width, fresh.height));
+    assert!(
+        after.width > first.width && after.jpeg == fresh.jpeg,
+        "the grown window is cut off"
+    );
+}
+
+/// The fixture with its dialog open: the target, the dialog and its bounds.
+fn with_dialog(args: &[&str]) -> (Fixture, TargetBinding, HWND, [f64; 4]) {
+    win::init().unwrap();
+    let fx = fixture_with(args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let dialog = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == target.pid && w.class == "FreefallFixtureDialog")
+        .expect("the dialog is open");
+    (fx, target, win::probe::hwnd(dialog.hwnd), dialog.rect())
+}
+
+#[test]
+fn a_dialog_its_app_keeps_out_of_captures_is_not_drawn() {
+    if !enabled() {
+        return;
+    }
+    // WDA_MONITOR and WDA_EXCLUDEFROMCAPTURE.
+    for affinity in ["--affinity=1", "--affinity=17"] {
+        let (_fx, _, dialog, rect) = with_dialog(&["--dialog", affinity]);
+        assert_eq!(win::paint::window(dialog, rect), Ok(None), "{affinity}");
+    }
+}
+
+#[test]
+fn private_mode_shares_an_open_dialog_with_its_window() {
+    if !enabled() {
+        return;
+    }
+    let (_fx, target, dialog, [x, y, w, h]) = with_dialog(&["--dialog"]);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    // The window is 120 to 560 across, the dialog reaches 720.
+    assert!(plan.region[0] + plan.region[2] > 700.0, "{:?}", plan.region);
+    let f = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(f.owner, Some(target));
+
+    let img = win::paint::window(dialog, [x, y, w, h])
+        .unwrap()
+        .expect("it drew something");
+    assert_eq!(
+        [img.width as f64, img.height as f64],
+        [w, h],
+        "exactly its visible bounds"
+    );
+    let middle = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+    assert_eq!(
+        img.data[middle..middle + 3],
+        [0x32, 0x96, 0xC8],
+        "its own pixels, as BGR"
+    );
 }
 
 #[test]
@@ -726,6 +936,10 @@ fn an_app_opens_from_the_start_menu() {
 
     assert!(win::find_target("notepad").is_err(), "Notepad already runs");
     // The runner's account is an administrator: with `win::apps::elevated()` nothing would open.
+    let stopped = std::sync::Arc::new(freefall_windows::open_app::Start::default());
+    assert!(stopped.call_off());
+    let refused = win::apps::open("notepad", &[], false, &stopped).unwrap_err();
+    assert_eq!(refused, "open_failed: called off");
     let pid = win::apps::open("notepad", &[], false, &Default::default()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let target = loop {
@@ -759,4 +973,48 @@ fn a_packaged_app_opens_from_the_start_menu() {
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
     let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
     assert!(listed.contains("SystemSettings.exe"), "{listed}");
+}
+
+/// Guide's question on a real desktop: it opens on Cancel, a stop takes it
+/// away, and only OK is a yes.
+#[test]
+fn the_guide_question_opens_on_cancel_and_goes_away_with_a_stop() {
+    use freefall_windows::open_app::Start;
+    use freefall_windows::win::question;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DM_GETDEFID, FindWindowW, IDCANCEL, IDOK, PostMessageW, SendMessageW, WM_COMMAND,
+    };
+    use windows::core::w;
+
+    if !enabled() {
+        return;
+    }
+    let find = || unsafe { FindWindowW(w!("#32770"), w!("Freefall")) }.ok();
+    let shown = |yes: bool| -> Option<HWND> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while find().is_some() != yes {
+            assert!(Instant::now() < deadline, "box shown: {}", !yes);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        find()
+    };
+    for (press, yes) in [(Some(IDOK), true), (Some(IDCANCEL), false), (None, false)] {
+        let go = Start::default();
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| question::ask("Open Calculator from the Start menu?", &go));
+            let hwnd = shown(true).unwrap();
+            // SAFETY: messages to a box of this process.
+            unsafe {
+                let default = SendMessageW(hwnd, DM_GETDEFID, None, None).0 & 0xffff;
+                assert_eq!(default, IDCANCEL.0 as isize);
+                match press {
+                    Some(id) => PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id.0 as usize), LPARAM(0)).unwrap(),
+                    None => assert!(go.call_off()),
+                }
+            }
+            assert_eq!(answer.join().unwrap(), yes);
+            shown(false);
+        });
+    }
 }

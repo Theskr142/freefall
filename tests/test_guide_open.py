@@ -58,6 +58,10 @@ def cmd(line):
         ("Paint.NET", "open paint.net"),
         ("Rechner", "öffne den Rechner"),
         ("計算機", "計算機を開いて"),
+        ("To Do", "open to do and add milk"),
+        ("Microsoft To Do", "open to do and add milk"),
+        ("Get Help", "open Get Help"),
+        ("Snipping Tool", "open the snipping thing"),
     ],
 )
 def test_an_app_the_person_named_may_open(name, request_text):
@@ -73,6 +77,9 @@ def test_an_app_the_person_named_may_open(name, request_text):
         ("Edge", "what does this page say about knowledge"),
         ("Calculator", ""),
         ("Calculator", "?!"),
+        ("Get Help", "help me fill in this form"),
+        ("Quick Assist", "a quick question about this page"),
+        ("Snipping Tool", "which tool cuts this picture"),
     ],
 )
 def test_an_app_the_person_did_not_name_stays_closed(name, request_text):

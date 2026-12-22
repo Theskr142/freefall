@@ -17,7 +17,7 @@ use freefall_client_core::runner::{LIVE_LISTENING, TALK_LISTENING};
 pub const MODES: [(&str, &str); 3] = [
     ("Dry-run: plan and show, touch nothing", "dry-run"),
     ("Background: act in the Private app only", "background"),
-    ("Guide: point, you click", "guide"),
+    ("Guide: you click; it asks to open an app", "guide"),
 ];
 
 /// How a task is given.
@@ -48,13 +48,14 @@ pub const TASK_SECONDS: u32 = 300;
 pub const LIVE_SECONDS: u32 = 1800;
 
 /// Where a planner's key lives, for the vendors the Settings window can
-/// store a key for (as the brain's DEFAULT_KEY_ENVS, first name).
+/// store a key for (as the brain's DEFAULT_KEY_ENVS, first name), under every
+/// name the brain takes for them (`_key_vendor` in cli.py).
 pub fn key_env(provider: &str) -> Option<&'static str> {
     let vendor = provider.split(':').next()?.trim().to_ascii_lowercase();
     Some(match vendor.as_str() {
-        "openai" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "gemini" => "GEMINI_API_KEY",
+        "openai" | "openai-responses" | "openai-realtime" | "realtime" => "OPENAI_API_KEY",
+        "anthropic" | "claude" => "ANTHROPIC_API_KEY",
+        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "GEMINI_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
         "vercel" => "AI_GATEWAY_API_KEY",
@@ -63,6 +64,11 @@ pub fn key_env(provider: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// Said when a key was typed and the planner names nobody to keep it for.
+pub const KEY_FOR_WHOM: &str = "Freefall keeps a key for these planners: openai, anthropic, gemini, openrouter, \
+     deepseek, vercel, ollama and openai-compatible. Type the planner model first, for example \
+     openrouter:anthropic/claude-haiku-5.5, or leave the key empty.";
 
 /// Where a Live model's key lives (the brain's LIVE_VENDORS).
 pub fn live_key_env(spec: &str) -> Option<&'static str> {
@@ -92,6 +98,106 @@ pub const KEY_ENVS: [&str; 9] = [
 /// signed-in user, as the Mac app's Keychain item).
 pub fn credential_target(env: &str) -> String {
     format!("Freefall/{env}")
+}
+
+/// Whose key it is, in words.
+fn key_owner(env: &str) -> &'static str {
+    match env {
+        "OPENAI_API_KEY" => "OpenAI",
+        "ANTHROPIC_API_KEY" => "Anthropic",
+        "GEMINI_API_KEY" => "Gemini",
+        "OPENROUTER_API_KEY" => "OpenRouter",
+        "DEEPSEEK_API_KEY" => "DeepSeek",
+        "AI_GATEWAY_API_KEY" => "Vercel AI Gateway",
+        "OPENAI_COMPATIBLE_API_KEY" => "your own server",
+        "OLLAMA_API_KEY" => "Ollama",
+        "DASHSCOPE_API_KEY" => "Qwen",
+        _ => "one of the vendors",
+    }
+}
+
+/// A saved key or setting, read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    Nothing,
+    Text(String),
+    /// Something is there, and it is no text the tray could have saved.
+    Unreadable,
+}
+
+impl Saved {
+    /// A settings file or a key. The tray writes UTF-8. Credential Manager's
+    /// own window, cmdkey and some editors write UTF-16; only ASCII counts there,
+    /// because other bytes can pass for foreign letters. After a power cut a
+    /// file can come back as zeros. A zero in the brain's command line or
+    /// environment would stop every start, so whatever is no plain text is
+    /// unreadable.
+    pub fn read(bytes: &[u8]) -> Self {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(s) if !s.contains('\0') => s.to_string(),
+            _ if bytes.len() % 2 == 0 => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                match String::from_utf16(&units) {
+                    Ok(s) if s.trim_start_matches('\u{feff}').is_ascii() => s,
+                    _ => return Saved::Unreadable,
+                }
+            }
+            _ => return Saved::Unreadable,
+        };
+        let text = text.trim_start_matches('\u{feff}').trim();
+        if text.is_empty() {
+            Saved::Nothing
+        } else if text.chars().any(char::is_control) {
+            Saved::Unreadable
+        } else {
+            Saved::Text(text.to_string())
+        }
+    }
+
+    /// A key: plain ASCII too, as every vendor's is and as a web request takes it.
+    pub fn read_key(bytes: &[u8]) -> Self {
+        match Saved::read(bytes) {
+            Saved::Text(s) if !s.is_ascii() => Saved::Unreadable,
+            other => other,
+        }
+    }
+
+    /// The text, or nothing.
+    pub fn text(self) -> String {
+        match self {
+            Saved::Text(s) => s,
+            Saved::Nothing | Saved::Unreadable => String::new(),
+        }
+    }
+}
+
+/// The log line for a saved key that cannot be read. Never the key itself.
+pub fn unreadable_key(env: &str) -> String {
+    format!(
+        "The saved key for {} cannot be read. Enter it again in Settings.",
+        key_owner(env)
+    )
+}
+
+/// The log line for a saved setting that cannot be read.
+pub fn unreadable_setting(what: &str) -> String {
+    format!("The saved {what} cannot be read. Choose it again in Settings.")
+}
+
+/// The log lines for everything the brain would have been given.
+pub fn unreadable(provider: &Saved, stt: &Saved, keys: &[(&'static str, Saved)]) -> Vec<String> {
+    let settings = [("planner", provider), ("speech-to-text", stt)]
+        .into_iter()
+        .filter(|(_, s)| **s == Saved::Unreadable)
+        .map(|(what, _)| unreadable_setting(what));
+    let keys = keys
+        .iter()
+        .filter(|(_, s)| *s == Saved::Unreadable)
+        .map(|(env, _)| unreadable_key(env));
+    settings.chain(keys).collect()
 }
 
 /// A planner spec the brain accepts: `vendor:model`, one line, no spaces
@@ -170,6 +276,8 @@ pub fn recipients(output: &str) -> Option<String> {
 pub const UNVERIFIED_BRAIN: &str = "Freefall did not start the brain at this address: it was already running \
      and cannot prove it is Freefall's. What you share goes to whatever program answers there.";
 
+const SHARED_WITH: &str = "with the brain on this computer while it runs.";
+
 /// The question the tray asks before a run sends anything. `unverified`:
 /// the tray did not start the brain, so nothing proves who receives it.
 pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool) -> String {
@@ -189,9 +297,15 @@ pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified:
         String::new()
     };
     format!(
-        "{warning}This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
+        "{warning}This task shares {what} and the text of that app {SHARED_WITH}\n\n\
          {recipients}\n\nEsc twice stops everything. Start the task?"
     )
+}
+
+/// The same question when earlier requests go along. That comes before the
+/// services, so the person reads who gets them.
+pub fn also_earlier(question: &str) -> String {
+    question.replacen(SHARED_WITH, &format!("{SHARED_WITH} {}", crate::follow_up::NOTICE), 1)
 }
 
 /// The status once the user said yes. The client still connects and opens the
@@ -606,11 +720,83 @@ mod tests {
             Some("OPENROUTER_API_KEY")
         );
         assert_eq!(key_env("Anthropic:claude"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("claude:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("google:gemini-3-flash"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_env("openai-responses:gpt-6-luna"), Some("OPENAI_API_KEY"));
         assert_eq!(key_env("lmstudio:x"), None);
+        assert_eq!(key_env(""), None);
+        for vendor in [
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "deepseek",
+            "vercel",
+            "ollama",
+            "openai-compatible",
+        ] {
+            assert!(key_env(vendor).is_some() && KEY_FOR_WHOM.contains(vendor), "{vendor}");
+        }
         for env in KEY_ENVS {
             assert!(env.ends_with("_API_KEY"));
         }
         assert_eq!(credential_target("OPENAI_API_KEY"), "Freefall/OPENAI_API_KEY");
+    }
+
+    const KEY: &str = "made-up-key-0123456789";
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_saved_key_is_read_as_the_tray_or_credential_manager_wrote_it() {
+        let key = Saved::Text(KEY.into());
+        assert_eq!(Saved::read_key(KEY.as_bytes()), key, "the tray");
+        assert_eq!(Saved::read_key(&utf16(KEY)), key, "Credential Manager and cmdkey");
+        // Pasted with a line end, or written with a mark in front.
+        assert_eq!(Saved::read_key(format!("{KEY}\r\n").as_bytes()), key);
+        assert_eq!(Saved::read(format!("\u{feff}{KEY}").as_bytes()), key);
+        assert_eq!(Saved::read(&utf16(&format!("\u{feff}{KEY}\r\n"))), key);
+        for nothing in [&b""[..], b" \r\n"] {
+            assert_eq!(Saved::read_key(nothing), Saved::Nothing);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_left_out_and_named_without_the_key() {
+        // Zeros after a power cut, half a character, a line break inside.
+        for bytes in [&[0u8; 24][..], &[0; 7], &[0xff, 0xfe, 0x41], b"a\nb", b"a\0b"] {
+            assert_eq!(Saved::read(bytes), Saved::Unreadable, "{bytes:?}");
+            assert_eq!(Saved::read(bytes).text(), "");
+        }
+        // UTF-16 the other way round, and an older one-byte character set.
+        let turned: Vec<u8> = "ollama".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [&turned[..], b"caf\xe9 au lait"] {
+            assert_eq!(bytes.len() % 2, 0);
+            assert_eq!(Saved::read(bytes), Saved::Unreadable, "{bytes:?}");
+        }
+        // Text, and no key.
+        assert_eq!(Saved::read_key("schlüssel".as_bytes()), Saved::Unreadable);
+        assert_eq!(Saved::read_key(&utf16("\u{4e2d}\u{6587}")), Saved::Unreadable);
+
+        let read = |b: &[u8]| Saved::read_key(b);
+        let keys = [
+            ("OPENAI_API_KEY", read(KEY.as_bytes())),
+            ("GEMINI_API_KEY", read(&[0; 8])),
+            ("OLLAMA_API_KEY", read(b"")),
+        ];
+        assert_eq!(
+            unreadable(&Saved::Text("ollama:qwen3.5".into()), &Saved::Unreadable, &keys),
+            [
+                "The saved speech-to-text cannot be read. Choose it again in Settings.",
+                "The saved key for Gemini cannot be read. Enter it again in Settings.",
+            ]
+        );
+        assert!(unreadable(&Saved::Nothing, &Saved::Nothing, &[]).is_empty());
+        for env in KEY_ENVS {
+            assert_ne!(key_owner(env), key_owner(""), "{env} has a name");
+        }
     }
 
     #[test]
@@ -744,6 +930,9 @@ mod tests {
         assert!(consent_question(&r, "", Kind::Live, false).contains("your microphone until you stop Live"));
         assert!(!q.contains(UNVERIFIED_BRAIN));
         assert!(consent_question(&r, "", Kind::Text, true).starts_with(UNVERIFIED_BRAIN));
+        let more = also_earlier(&q);
+        let at = |text: &str| more.find(text).unwrap();
+        assert!(at("while it runs.") < at(crate::follow_up::NOTICE) && at(crate::follow_up::NOTICE) < at("Anthropic"));
     }
 
     #[test]

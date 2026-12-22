@@ -20,15 +20,20 @@ freefall-windows --list-apps     # local executable names for --private
   `whisper:small`, `freefall speech-model install whisper:small`) and starts
   the task, printed as `task: ...`. Only Enter sends it: 110 s without Enter,
   or a microphone that fails, starts nothing and says so. `--voice-file` sends
-  a WAV instead. A spoken "stop" stops like Esc twice.
+  a WAV shorter than 110 s instead. A spoken "stop" stops like Esc twice.
 - **Live** (`--live`): the screen and the microphone stream to the Live model
   (`--live-provider`, e.g. `gemini-live:gemini-live-1`; it needs its key),
   which talks back (`you:` and `live:` lines, its voice on the speaker with
   `--speak`) and acts through the same commands as a task, until Enter, Esc
   twice or `--seconds`. Talk over it, or say "stop", and it goes quiet.
 - **Drive** (real clicks and keys with `SendInput`) is refused in this
-  community build, with or without `--drive-consent`, and `open` lines never
-  launch anything.
+  community build, with or without `--drive-consent`.
+- **Guide** (`--mode guide`) shows you what to do, and can open an app you
+  agree to. It never clicks or types. Name the app in your request ("open
+  Calculator and show me how to add"). Freefall asks in a small box, opens the
+  app only when you choose OK, and does that once per run. The apps are the
+  same as for `--open` below. It opens nothing with `--private`, or while
+  Freefall runs as administrator.
 - **Confirmations** are all denied in this community build, and
   `--confirm ask` and `--ask-aloud` (questions read aloud and answered by
   voice) are refused.
@@ -42,7 +47,9 @@ client has no input monitor.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). Background
+running instance of that app (pid plus process creation time). The taskbar
+and the desktop are never part of an app, so `--private explorer` binds a File
+Explorer window and shares neither. Background
 mode needs `--private APP`: it only acts on the bound app, and a full-screen
 session binds none. The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
@@ -57,8 +64,8 @@ file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
 Esc twice stops everything.
 
-If another program uses port 8765, the Start menu launcher tries local ports
-8766 through 8775 for its own brain. It prints the port it chose and checks
+If port 8765 is in use or Windows keeps it, the Start menu launcher tries local
+ports 8766 through 8775 for its own brain, then any free one. It prints the port it chose and checks
 the brain's identity before sending a task.
 
 To find the executable name for an app such as Calculator, open its window
@@ -84,8 +91,10 @@ freefall-windows --open Calculator
 ```
 
 It knows everyday apps such as Calculator, Notepad, Edge, Chrome, Word and
-Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. To add an
-app, write its Start menu name on a line of its own in
+Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. On a
+Windows in another language, the apps that come with it open by their name
+there and by their English one (`Rechner` or `Calculator`). To add an app,
+write its Start menu name on a line of its own in
 `%USERPROFILE%\.freefall\open-apps.txt`. Command lines, system tools and File
 Explorer do not open, even when they are in that file. Nothing opens while
 Freefall runs as administrator, because the app would get the same rights.
@@ -132,17 +141,24 @@ minutes. It does the same when its brain is there and does not answer two
 connection checks in a row. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
-characters. Talk (or Ctrl+Alt+Space) records from the moment the status
-says Listening until it is pressed again, which sends it. Nothing else
-sends it: after 110 s it is dropped. Live runs until it is pressed again;
-Drive is not offered; each confirmation the brain asks for is denied, as in
-the headless client. Settings also hold the Live model and its key, and the
-speech-to-text for Talk. The menu's "Start when
+characters. Talk (or Ctrl+Alt+Space) records from the moment the status says
+Listening until it is pressed again, which sends it. Nothing else sends it:
+after 110 s it is dropped. Live runs until it is pressed again; Drive is not
+offered; each confirmation the brain asks for is denied, as in the headless
+client. Settings also hold the Live model and its key, and the speech-to-text
+for Talk. For a follow-up ("April" after "March or April?") the tray sends
+your last three requests and Freefall's answers along with the next one, and
+the dialog says so. They are kept in its memory only, for 30 minutes at most,
+and forgotten when you change the mode or the app, save Settings or quit, and
+when the brain names other services. Requests to work in one app stay with
+that app. Only your words and Freefall's answers are kept: no picture of the
+screen, though an answer can repeat something Freefall read for you, and
+nothing of Live. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
 sign-in only the icon appears; click it for the task window. While that
-window is closed, a notice from the icon says when a request ends or cannot
-start, never what the answer was. Uninstalling
+window is closed, a notice from the icon says when to speak, and when a
+request ends or cannot start, never what the answer was. Uninstalling
 Freefall takes it away for the user who uninstalls. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
@@ -262,6 +278,9 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
+`bin\freefall.cmd` runs two commands of the installed copy, `freefall
+speech-model install whisper:small` (before Talk uses that model) and
+`freefall doctor`, and refuses any other.
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`

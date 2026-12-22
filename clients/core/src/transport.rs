@@ -289,6 +289,18 @@ impl WsTransport {
     }
 }
 
+/// A brain that stops during a task closes nothing: Windows reports a reset,
+/// or the bytes just end. Say that, not only what the socket called it.
+fn lost(e: tungstenite::Error) -> String {
+    use tungstenite::{Error, error::ProtocolError};
+    match e {
+        Error::Io(_) | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            format!("the brain went away, so this ends here ({e})")
+        }
+        e => e.to_string(),
+    }
+}
+
 #[cfg(test)]
 impl WsTransport {
     fn socket_read_timeout(&self) -> Option<Duration> {
@@ -298,10 +310,10 @@ impl WsTransport {
 
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
-        self.ws.send(Message::text(text)).map_err(|e| e.to_string())
+        self.ws.send(Message::text(text)).map_err(lost)
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())?;
+        self.ws.send(Message::binary(bytes)).map_err(lost)?;
         let pipe = self.ws.get_mut();
         pipe.binary_end = pipe.queued;
         Ok(())
@@ -332,7 +344,7 @@ impl Transport for WsTransport {
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     Ok(Some(Incoming::Closed))
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(lost(e)),
             };
         }
     }
@@ -402,6 +414,30 @@ mod tests {
         let next = client.recv(Duration::from_secs(2)).unwrap();
         send.join().unwrap();
         assert_eq!(next, Some(Incoming::Text("b".into())));
+    }
+
+    #[test]
+    fn a_brain_that_goes_away_is_named_as_that() {
+        use std::net::TcpListener;
+        use tungstenite::protocol::Role;
+
+        for unread in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            let ws = WebSocket::from_raw_socket(Pipe::new(stream).unwrap(), Role::Client, None);
+            let mut client = WsTransport { ws, close_reason: None };
+            if unread {
+                // Closing a socket that still holds bytes resets it.
+                client.send_text("hello".into()).unwrap();
+                peer.peek(&mut [0u8; 1]).unwrap();
+            }
+            drop(peer);
+            let said = client.recv(Duration::from_secs(5)).unwrap_err();
+            assert!(said.starts_with("the brain went away, so this ends here ("), "{said}");
+        }
+        let odd = tungstenite::Error::Utf8("bad".into());
+        assert_eq!(lost(tungstenite::Error::Utf8("bad".into())), odd.to_string());
     }
 
     #[test]

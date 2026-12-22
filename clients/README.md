@@ -66,6 +66,13 @@ names this flag.
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 
+Replacing a field's text in Background mode (`press ctrl+a`, then
+`type #N "the whole new text"`) needs a Linux or Windows client that holds the
+select-all (it answers `observed.via: ax-select-all`), this release or later.
+The v0.3.0 clients refuse `press ctrl+a` there; after that refusal the brain
+stops offering the replace for the session and never sends the `type #N` after
+a select-all that did not run, since it would add to the field's text.
+
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
 Portal calls time out (10 s for a call, 120 s for a dialog answer).

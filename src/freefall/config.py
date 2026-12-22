@@ -620,6 +620,17 @@ def load_config(
     return cfg
 
 
+# The Windows tray app sets this on the brain it starts (bin/tray.rs). Its
+# Settings are one window without sections, opened from the tray icon, and it
+# keeps the keys: advice about a terminal or "Settings > Models" fits it not.
+TRAY_ENV = "FREEFALL_TRAY"
+
+
+def from_tray() -> bool:
+    """Whether the Windows tray app started this brain."""
+    return bool(os.environ.get(TRAY_ENV))
+
+
 def split_spec(spec: str) -> tuple[str, str]:
     """ "openrouter:google/gemini-2.5-flash" -> ("openrouter", "google/gemini-2.5-flash")."""
     vendor, sep, rest = spec.partition(":")

@@ -56,7 +56,7 @@ rem as a brain this client can use (another program, or a brain that fails
 rem the check or closes the session). The bundled Python looks for a port
 rem from 8765 through 8775 that the brain can bind, as the brain binds it:
 rem one in use, held exclusively on 0.0.0.0 or reserved by Windows is
-rem skipped, and the launcher stops only when none is left. The look cannot
+rem skipped, and with none of those left any free port will do. The look cannot
 rem reserve a port, so the client still proves the owner before any task.
 set "BRAIN_PORT="
 for /f "delims=" %%p in ('call "%MISSING%" -I -B -m freefall.windows_port') do set "BRAIN_PORT=%%p"
@@ -96,7 +96,9 @@ goto stop
 
 :unsupported_args
 echo freefall.cmd is the interactive Start menu launcher. It takes no arguments.
-echo The run and doctor commands require the Python CLI.
+echo The run command requires the Python CLI. For a speech model or a check, use
+echo   bin\freefall.cmd speech-model install whisper:small
+echo   bin\freefall.cmd doctor
 echo For the MSI offline demo, use two new terminals and a free port:
 echo   freefall-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted
 echo Wait for brain listening on 8799 with provider=fake:demo decider=local.

@@ -19,6 +19,9 @@ use freefall_client_core::voice::{AudioSink, AudioSource, Chunk, RATE, Sound};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 
+use super::awake::Awake;
+use super::probe;
+
 /// 100 ns units: the shared buffer Windows keeps for us.
 const BUFFER_HNS: i64 = 2_000_000; // 200 ms
 /// How often the threads move audio.
@@ -27,6 +30,8 @@ const TICK: Duration = Duration::from_millis(10);
 const START_WAIT: Duration = Duration::from_secs(5);
 /// How long after the speaker failed it is opened again.
 const REOPEN_WAIT: Duration = Duration::from_millis(500);
+
+const LOCKED: &str = "the PC was locked, so Freefall turned the microphone off. Unlock it, then start again.";
 
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -110,6 +115,9 @@ fn wait_started(
 /// samples captured since the last one. A device that fails while open gives
 /// what it still captured, then its error on every call.
 pub fn open_mic() -> Result<AudioSource, String> {
+    if probe::locked() {
+        return Err(LOCKED.into());
+    }
     let captured: Arc<Mutex<Vec<i16>>> = Arc::default();
     let failed: Arc<Mutex<Option<String>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
@@ -164,14 +172,19 @@ pub fn open_mic() -> Result<AudioSource, String> {
         START_WAIT,
         "microphone: Windows did not start the capture within 5 s",
     )?;
+    let awake = Awake::screen();
     Ok(Box::new(move || {
-        let _keep = &guard; // the capture runs as long as the source lives
-        read(&captured, &failed)
+        let _keep = (&guard, &awake); // both run as long as the source lives
+        read(&captured, &failed, probe::locked())
     }))
 }
 
-/// One read of the microphone.
-fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>) -> Result<Chunk, String> {
+/// One read of the microphone. On a locked PC it is an error, which ends the
+/// talk or Live and closes the microphone: nobody sits there to stop it.
+fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>, locked: bool) -> Result<Chunk, String> {
+    if locked {
+        return Err(LOCKED.into());
+    }
     // The error first: the thread captures nothing after it.
     let error = failed.lock().unwrap().clone();
     let samples = std::mem::take(&mut *captured.lock().unwrap());
@@ -314,13 +327,20 @@ mod tests {
                 done: false,
             })
         };
-        assert_eq!(read(&captured, &failed), part(&[1, 2]));
+        assert_eq!(read(&captured, &failed, false), part(&[1, 2]));
         // It fails with samples not read yet: they come first, then the error, and it stays.
         captured.lock().unwrap().extend([3, 4]);
         *failed.lock().unwrap() = Some("gone".into());
-        assert_eq!(read(&captured, &failed), part(&[3, 4]));
-        assert_eq!(read(&captured, &failed), Err("gone".into()));
-        assert_eq!(read(&captured, &failed), Err("gone".into()));
+        assert_eq!(read(&captured, &failed, false), part(&[3, 4]));
+        assert_eq!(read(&captured, &failed, false), Err("gone".into()));
+        assert_eq!(read(&captured, &failed, false), Err("gone".into()));
+    }
+
+    #[test]
+    fn a_locked_pc_ends_the_talk_and_hands_over_nothing_more() {
+        let (captured, failed) = (Mutex::new(vec![1, 2]), Mutex::new(None));
+        assert_eq!(read(&captured, &failed, true), Err(LOCKED.into()));
+        assert!(read(&captured, &failed, false).is_ok(), "an unlocked PC goes on");
     }
 
     #[test]

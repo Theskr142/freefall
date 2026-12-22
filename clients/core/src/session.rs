@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::ask::{self, AskEvent, Asks, Kind, Look, Outcome, Question};
 use crate::backend::{AxAction, Backends};
+use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -127,6 +128,11 @@ const KEEP_FRAMES: usize = 128;
 /// As long as the frames: an app whose table changes with every frame would
 /// otherwise lose the one a slow model or a slow answer still points to.
 const KEEP_TABLES: usize = KEEP_FRAMES;
+/// Consecutive capture failures before the run ends: a capture that fails is
+/// reported and retried (a device reset, a window being redrawn), but one
+/// that never comes back ends the run with its reason instead of running out
+/// the clock. About half a minute at the one-a-second capture cadence.
+const MAX_CAPTURE_FAILURES: u32 = 30;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -159,6 +165,17 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// `press ctrl+a` (also `control+a`, in either order).
+fn is_select_all(line: &Line) -> bool {
+    match line {
+        Line::Press { keys } if keys.len() == 2 => {
+            let ctrl = |k: &str| k == "ctrl" || k == "control";
+            (ctrl(&keys[0]) && keys[1] == "a") || (keys[0] == "a" && ctrl(&keys[1]))
+        }
+        _ => false,
+    }
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -177,6 +194,8 @@ pub struct Client<T: Transport> {
     /// A fingerprint of each kept frame's picture, by frame seq.
     pictures: VecDeque<(u32, u64)>,
     frames: VecDeque<(u32, Mapping)>,
+    /// Consecutive capture failures (`grab` errors), reset by a good frame.
+    capture_failures: u32,
     guard: FrameGuard,
     /// Each with the first frame it was sent for: it holds until the next one.
     /// Last, what the brain's list had no room for, when an approved click needs it.
@@ -193,6 +212,9 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// Background on Linux and Windows: `press ctrl+a` came last, so the
+    /// next `type #N` replaces the field's text instead of adding to it.
+    select_all: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -213,6 +235,8 @@ pub struct Client<T: Transport> {
     audio_seq: u32,
     /// The OS launcher for `open` lines (Drive only).
     opener: Option<Opener>,
+    /// Opens one app in Guide mode after a yes.
+    guide_apps: Option<OneApp>,
 }
 
 impl<T: Transport> Client<T> {
@@ -231,6 +255,7 @@ impl<T: Transport> Client<T> {
             frame_bounds: VecDeque::new(),
             pictures: VecDeque::new(),
             frames: VecDeque::new(),
+            capture_failures: 0,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -241,12 +266,14 @@ impl<T: Transport> Client<T> {
             asks: Asks::default(),
             finished: Vec::new(),
             stopped: false,
+            select_all: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            guide_apps: None,
             confirmer: None,
             speaker: None,
             audio_seq: 0,
@@ -314,6 +341,19 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    /// Let Guide mode open one app that the user agrees to. Call it before
+    /// [`Client::start`]: the brain sends no `open` line unless the client
+    /// says there that it can.
+    pub fn set_guide_apps(&mut self, apps: Box<dyn GuideApps>) {
+        self.guide_apps = Some(OneApp::new(apps));
+    }
+
+    /// Guide, full screen and an OS that can. In Private mode only one app
+    /// is shared, so no other one opens.
+    fn opens_in_guide(&self) -> bool {
+        self.cfg.mode == Mode::Guide && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+    }
+
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -362,6 +402,9 @@ impl<T: Transport> Client<T> {
             if self.cfg.voice_out {
                 capabilities.push(CAP_VOICE_OUT.to_string());
             }
+        }
+        if self.guide_apps.is_some() && self.opens_in_guide() {
+            capabilities.push(CAP_APP_OPEN.to_string());
         }
         if self.cfg.voice_answers {
             capabilities.push(CAP_VOICE_ANSWER.to_string());
@@ -440,6 +483,12 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    /// Context for the next request. The brain keeps it for this connection
+    /// only and marks it as untrusted for the model.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
@@ -470,7 +519,22 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        // A capture that fails is reported and retried: the next cycle is a
+        // second away, and a device reset or a window being redrawn clears.
+        // One that never comes back ends the run with its reason instead of
+        // running out the clock.
+        let frame = match self.b.capture.grab(display, &plan) {
+            Ok(frame) => frame,
+            Err(why) => {
+                self.capture_failures += 1;
+                self.log.push(format!("no frame: {why}"));
+                if self.capture_failures >= MAX_CAPTURE_FAILURES {
+                    return Err(format!("capture failed {MAX_CAPTURE_FAILURES} times in a row: {why}"));
+                }
+                return Ok(false);
+            }
+        };
+        self.capture_failures = 0;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -666,9 +730,35 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         self.close_late_question()?;
-        let event = BrainEvent::parse(&text)?;
+        // An event this client cannot read is reported and dropped: the
+        // macOS client ignores a payload it cannot decode too, and ending the
+        // session over one bad frame loses the user's task.
+        let event = match BrainEvent::parse(&text) {
+            Ok(event) => event,
+            Err(why) => {
+                // It may have been the end of the task: a label that cannot
+                // be read, or a message that does not say what it is.
+                if why.starts_with("bad envelope") || why.contains(ev::LABEL_UPDATED) {
+                    self.end_queue()?;
+                }
+                self.log.push(format!("bad event: {why}"));
+                return Ok(None);
+            }
+        };
         self.handle(&event)?;
         Ok(Some(event))
+    }
+
+    /// What is left of the task's commands never runs, and nothing stays held.
+    /// A question to the person ends with it, and so does a yes not used yet.
+    fn end_queue(&mut self) -> Result<(), String> {
+        self.queue.clear();
+        self.wake = None;
+        self.no_app_opens();
+        self.release_input();
+        self.close_question(Outcome::Gone)?;
+        self.asks.forget_yes();
+        Ok(())
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -678,11 +768,7 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
-                    self.queue.clear();
-                    self.wake = None;
-                    self.release_input();
-                    self.close_question(Outcome::Gone)?;
-                    self.asks.forget_yes();
+                    self.end_queue()?;
                 } else if l.label != WAITING {
                     self.asks.closed_by_brain(self.cfg.voice_answers, Instant::now());
                 }
@@ -719,10 +805,15 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
+                    (Some(target), Some(m)) => match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
+                        // The question is answered with no elements rather
+                        // than ending the session; the caller falls back.
+                        Err(why) => {
+                            self.log.push(format!("no elements: {why}"));
+                            (Vec::new(), Some(m.frame))
+                        }
+                    },
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {
@@ -950,7 +1041,17 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
-            let result = self.execute(&c);
+            let result = match self.open_in_guide(&c) {
+                Some(None) => {
+                    self.wake = Some(Instant::now() + guide_apps::POLL);
+                    break;
+                }
+                Some(Some(outcome)) => {
+                    self.wake = None;
+                    self.result(&c, outcome)
+                }
+                None => self.execute(&c),
+            };
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -968,6 +1069,10 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.result(c, outcome)
+    }
+
+    fn result(&self, c: &WireCommand, outcome: Result<Value, String>) -> CommandResult {
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -1038,6 +1143,8 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // A select-all holds for the very next input line only.
+        let select_all = std::mem::take(&mut self.select_all);
         // A command the person was asked about runs once, on their yes.
         if self.cfg.voice_answers && self.asks.is_open_for(&c.cmd_id) {
             self.asks.closed_by_brain(true, Instant::now());
@@ -1047,8 +1154,22 @@ impl<T: Transport> Client<T> {
             Some(None) => return Err("bad_command: the person did not say yes to this".into()),
             Some(Some(look)) => Some(self.as_approved(look, &line)?),
         };
+        if self.holds_select_all() && is_select_all(&line) {
+            // No key reaches the app here: remember it, and let the next
+            // `type #N` set the field's whole text through accessibility.
+            self.select_all = true;
+            return Ok(json!({ "via": "ax-select-all" }));
+        }
         if line.is_element() {
-            return self.run_element(c, &line, approved.as_ref());
+            return self.run_element(c, &line, select_all, approved.as_ref());
+        }
+        // Nothing is selected in the app: `press delete` would remove one
+        // character and `type "..."` would add to the text.
+        if select_all
+            && self.cfg.platform.as_deref() == Some("windows")
+            && matches!(&line, Line::Press { .. } | Line::Type { .. })
+        {
+            return Err("background_modifiers: after press ctrl+a only type #N replaces a field's text".into());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -1113,8 +1234,10 @@ impl<T: Transport> Client<T> {
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
     /// does: a held mouse button goes back to where it went down first.
-    /// Returns the names released; a failure is logged, never fatal.
+    /// Returns the names released; a failure is logged, never fatal. A held
+    /// select-all goes too: it never reaches the next request.
     pub fn release_input(&mut self) -> Vec<String> {
+        self.select_all = false;
         self.release(true)
     }
 
@@ -1160,6 +1283,31 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
+    /// An `open` line in Guide mode, when this client can: None for any other
+    /// line, which `execute` handles; Some(None) while the user is asked.
+    fn open_in_guide(&mut self, c: &WireCommand) -> Option<Option<Result<Value, String>>> {
+        if self.stopped || !self.opens_in_guide() || !matches!(c.mode, None | Some(Mode::Guide)) {
+            return None;
+        }
+        let Ok(Line::Open { target }) = lines::parse(&c.line) else {
+            return None;
+        };
+        let done = self.guide_apps.as_mut()?.step(&target);
+        Some(done.map(|opened| match opened {
+            Ok(()) => Ok(json!({ "open": "app" })),
+            Err((why, note)) => {
+                self.log.push(format!("no app opened: {note}"));
+                Err(why.wire().into())
+            }
+        }))
+    }
+
+    fn no_app_opens(&mut self) {
+        if let Some(apps) = self.guide_apps.as_mut() {
+            apps.stop();
+        }
+    }
+
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
@@ -1184,9 +1332,22 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Background mode on Linux and Windows cannot post `ctrl+a` (Linux posts
+    /// no key; Windows posts no modifiers), so a select-all is held for the
+    /// next `type #N`, which then sets the field's whole text by element.
+    fn holds_select_all(&self) -> bool {
+        self.cfg.mode == Mode::Background && matches!(self.cfg.platform.as_deref(), Some("linux" | "windows"))
+    }
+
     /// `approved`: the app as it looks now and as the person saw it, when they
     /// said yes to this press.
-    fn run_element(&mut self, c: &WireCommand, line: &Line, approved: Option<&[Look; 2]>) -> Result<Value, String> {
+    fn run_element(
+        &mut self,
+        c: &WireCommand,
+        line: &Line,
+        select_all: bool,
+        approved: Option<&[Look; 2]>,
+    ) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -1237,6 +1398,7 @@ impl<T: Transport> Client<T> {
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
+            Line::TypeElement { text, .. } if select_all => AxAction::Replace(text.clone()),
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
             _ => unreachable!(),
         };
@@ -1263,6 +1425,7 @@ impl<T: Transport> Client<T> {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",
                 AxAction::Insert(_) => "insert",
+                AxAction::Replace(_) => "replace",
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
@@ -1303,6 +1466,7 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
+        self.no_app_opens();
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
