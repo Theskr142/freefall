@@ -207,7 +207,8 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     assert result.status == "done" and result.summary == "opened Safari"
 
 
-def test_local_screen_check_reports_an_inconclusive_task_to_the_client(monkeypatch):
+def test_a_finished_task_the_local_checker_cannot_judge_is_done_for_the_client(monkeypatch):
+    """Without an OpenAI key the checker is "local", which cannot see: the model's word stands."""
     as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [['done "selected"']], seen)
@@ -218,9 +219,7 @@ def test_local_screen_check_reports_an_inconclusive_task_to_the_client(monkeypat
             s.cfg.decider = "local"
             await send(ws, "input.text.append", text="select the row")
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            error = await until(ws, "error", code="unverified")
-            assert "inconclusive" in error["message"]
-            await until(ws, "task.updated", state="stopped")
+            await until(ws, "task.updated", state="done")
 
     asyncio.run(run())
     assert len(seen) == 1
