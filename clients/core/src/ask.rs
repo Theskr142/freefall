@@ -298,7 +298,7 @@ impl Asks {
             id: r.confirm_id.clone(),
             seconds,
             text,
-            kind: Kind::of(r.kind.as_deref()),
+            kind: Kind::of(r.about.as_deref()),
         };
         Ok((question, cmd_id))
     }
@@ -405,7 +405,7 @@ mod tests {
             cmd_id: Some("c1".into()),
             summary: summary.into(),
             countdown_s,
-            kind: None,
+            about: None,
         }
     }
 
@@ -431,7 +431,7 @@ mod tests {
             ("x", Kind::Other),
         ] {
             let mut r = request("a", 60.0);
-            r.kind = Some(name.into());
+            r.about = Some(name.into());
             assert_eq!(Asks::question(&r).unwrap().0.kind, kind);
         }
     }
