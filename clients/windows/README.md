@@ -145,7 +145,9 @@ would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Shift+Space) records from the moment the status says
 Listening until it is pressed again, which sends it. Nothing else sends it:
 after 110 s it is dropped. When another program has that key, a notice says
-so; Talk is in the icon's menu too. Live runs until it is pressed again; Drive is not
+so; Talk is in the icon's menu too. While the tray runs, that key does not
+reach other programs: Word uses it for a space that keeps two words on one
+line, VS Code to show a function's parameters. Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for is denied, as in the headless
 client, until you turn on Background questions in Settings. Then, in Background
 mode, what you asked Freefall to send goes out by itself after a few seconds,
