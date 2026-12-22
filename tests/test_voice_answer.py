@@ -78,12 +78,29 @@ def test_only_a_clear_sentence_is_an_answer(said, answer):
         ),
         ("press #5", "no usable risk score: fake", "other"),
         ("run terminal", "starts another Freefall agent", "other"),
+        # Two kinds at once: neither word says it all.
+        ('press #5 (button "Delete card and pay")', "", "other"),
+        ('press #5 (button "Remove and order again")', "", "other"),
     ],
 )  # fmt: skip
 def test_a_bare_yes_is_only_for_a_plain_send(question, reason, kind):
     assert question_kind(question, reason) == kind
     assert (spoken_answer("Yes.", kind) == "yes") is (kind == "send")
     assert spoken_answer("No.", kind) == "no" and spoken_answer("Stop.", kind) == "stop"
+
+
+def test_what_a_line_types_decides_nothing():
+    line = 'type "del /s /q *.* & exit"'
+    assert question_kind(line, "risk 0.90 >= 0.5", box="") == "other"
+    assert question_kind('type #7 "delete it"', "", box='text field "Password"') == "password"
+    assert question_kind('type "password"', "", box='text field "Search"') == "other"
+    assert question_kind(line, "", box='text field "Delete"') == "other"
+
+
+@pytest.mark.parametrize("app", ["Bank of Example", "MyBanking", "PayPal", "Cash App", "Crypto.com"])
+def test_send_in_a_money_app_needs_a_typed_yes(app):
+    assert question_kind(SEND, "", app=app) == "other"
+    assert question_kind(SEND, "", app="Outlook") == "send"
 
 
 def test_a_serious_yes_says_what_it_does():
@@ -146,6 +163,11 @@ async def hear(*parts, kind="send", delay=0.0):
         ([0.4, (0.03, None), 2.0], None),  # a click
         ([0.4, (MAX_ANSWER_S + 1, None), 2.0], None),
         ([0.4, (20.6, None), 2.0], None),  # cut by the 20 s limit, and its last piece
+        # A soft sentence under way, heard only in bits, is not the quiet before an answer.
+        ([(0.06, None), 0.06] * 8 + [(0.5, "yes"), 2.0], None),
+        # The "no" begins just before the yes would count, and is not a piece yet then.
+        ([0.4, (0.5, "yes"), 1.46, (0.5, "no wait"), 2.0], "no"),
+        ([0.4, (0.5, "yes"), 1.46, (0.05, None), 1.0], "yes"),  # only a click
     ],
 )
 @pytest.mark.parametrize("delay", [0.0, 0.05])
@@ -201,6 +223,34 @@ def test_a_spoken_answer_closes_the_question(monkeypatch, said):
             await asyncio.sleep(0.05)
             assert not s.audio and s.ear is None and not s.ear_open and s.transcription is None
             assert s.question is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["close the door", "delete it"])
+def test_the_typed_text_is_not_read_for_the_question(monkeypatch, text):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client("background", capabilities=["voice.answer"]) as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=[f'type "{text}\\n"']))
+            q = await until(ws, "confirm.request")
+            assert s.question == (q["confirm_id"], "other")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            await asyncio.wait_for(work, 5)
+
+    asyncio.run(run())
+
+
+def test_live_keeps_its_microphone(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client("background", capabilities=["voice.answer"]) as (ws, s):
+            s.live = object()
+            await s.hear_answer("any")
+            assert not s.ear_open
+            s.live = None
 
     asyncio.run(run())
 
