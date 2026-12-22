@@ -19,6 +19,7 @@ use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -674,6 +675,27 @@ fn set_top_window(e: &mut UiaElement, top: isize) {
     }
 }
 
+/// Empty when the app does not say.
+fn runtime_id(e: &IUIAutomationElement) -> Vec<i32> {
+    // SAFETY: the array is ours to free; its data is read while it is locked.
+    unsafe {
+        let Ok(ids) = e.GetRuntimeId() else {
+            return Vec::new();
+        };
+        let mut data = std::ptr::null_mut();
+        let mut id = Vec::new();
+        if let (Ok(end), Ok(())) = (SafeArrayGetUBound(ids, 1), SafeArrayAccessData(ids, &mut data)) {
+            // An empty array may come without any data.
+            if end >= 0 {
+                id = std::slice::from_raw_parts(data as *const i32, end as usize + 1).to_vec();
+            }
+            let _ = SafeArrayUnaccessData(ids);
+        }
+        let _ = SafeArrayDestroy(ids);
+        id
+    }
+}
+
 impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
@@ -721,6 +743,13 @@ impl Accessibility for WinAx {
             let mut read = |e: &CachedElement, under_password| self.read(e, under_password);
             if let Some(mut e) = uia::read_subtree(&CachedElement(root), false, false, 0, None, &mut budget, &mut read)
             {
+                // An app may answer for its open menu with its main window.
+                let own = e.window;
+                let hwnd = if placed.iter().any(|(h, _)| *h == own) {
+                    own
+                } else {
+                    hwnd
+                };
                 // For uia::layer: a popup menu is a top-level window of its own,
                 // and a dialog of another window has that window as its owner.
                 e.top_level = true;
@@ -737,6 +766,9 @@ impl Accessibility for WinAx {
         }
         // An owned dialog can also be listed under its owner: read it once.
         uia::drop_nested_windows(&mut self.last, frame);
+        uia::list_once(&mut self.last, &|handle| {
+            self.store.get(handle).map(runtime_id).unwrap_or_default()
+        });
         // File Explorer can freeze in one window and answer in the others.
         self.cut = budget.cut || !frozen.is_empty();
         let start = probe::memo_start_time();

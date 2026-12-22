@@ -304,6 +304,61 @@ fn a_press_that_opens_a_dialog_comes_back_and_the_dialog_can_be_answered() {
     assert_eq!(out.recv_timeout(Duration::from_secs(60)).as_deref(), Ok("leaves"));
 }
 
+/// An open WPF menu is read under its window and again as a window of its own.
+/// Its entries, and the buttons of a dialog, are listed once: a press on an
+/// entry that is listed twice is refused, as nobody can say which is meant.
+#[test]
+fn an_open_menu_or_dialog_is_listed_once() {
+    if !enabled() {
+        return;
+    }
+    const WINDOW: &str = "Add-Type -AssemblyName PresentationFramework; \
+        $w = New-Object Windows.Window; $w.Width = 400; $w.Height = 200; \
+        $m = New-Object Windows.Controls.Menu; $f = New-Object Windows.Controls.MenuItem; $f.Header = 'File'; \
+        $e = New-Object Windows.Controls.MenuItem; $e.Header = 'Export'; \
+        $e.Add_Click({ [Console]::Out.WriteLine('export'); \
+            [void]$w.Dispatcher.BeginInvoke([Action]{ [Console]::Out.WriteLine([Windows.MessageBox]::Show($w, 'Export now?', 'Question')) }) }); \
+        [void]$f.Items.Add($e); [void]$m.Items.Add($f); $w.Content = $m; \
+        $w.Add_ContentRendered({ [Console]::Out.WriteLine('ready') }); [void]$w.ShowDialog()";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", WINDOW])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _window = Proc(child);
+    assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    for (name, heard) in [("File", ""), ("Export", "export"), ("OK", "OK")] {
+        let start = Instant::now();
+        let (mut same, mut seen) = (Vec::new(), 0);
+        // Twice in a row, so that a menu or dialog that is still opening is all there.
+        while seen < 2 {
+            let tree = b.ax.tree(target, screen, size).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, size);
+            let is = |e: &AxElement| e.title.as_deref() == Some(name) && e.role != "text";
+            same = table.into_iter().filter(is).collect();
+            seen = if same.is_empty() { 0 } else { seen + 1 };
+            assert!(start.elapsed() < Duration::from_secs(20), "no {name}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(same.len(), 1, "{name} is listed {} times", same.len());
+        assert_eq!(b.ax.act(target, &same[0], &AxAction::Press), Ok("ax-press"), "{name}");
+        if !heard.is_empty() {
+            assert_eq!(out.recv_timeout(Duration::from_secs(10)).as_deref(), Ok(heard));
+        }
+    }
+}
+
 #[test]
 fn private_background_session_types_and_presses_through_ui_automation() {
     if !enabled() {
