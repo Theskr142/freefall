@@ -19,6 +19,9 @@ from freefall.server.session import HEADER
 
 
 class SlowModel(FakeLiveBackend):
+    stubborn = False  # goes on after a cancel, as a call that swallows it does
+    fails = False
+
     def __init__(self, made):
         super().__init__("fixture")
         self.connecting, self.answers = asyncio.Event(), asyncio.Event()
@@ -27,7 +30,14 @@ class SlowModel(FakeLiveBackend):
 
     async def connect(self, system, tools):
         self.connecting.set()
-        await self.answers.wait()
+        try:
+            await self.answers.wait()
+        except asyncio.CancelledError:
+            if not self.stubborn:
+                raise
+            await self.answers.wait()
+        if self.fails:
+            raise ConnectionError("fixture")
         await super().connect(system, tools)
 
     async def send_audio(self, pcm, rate):
@@ -157,5 +167,67 @@ def test_a_client_that_leaves_ends_the_connection(monkeypatch, stalled):
             await ws.close()
             await asyncio.wait_for(ended.wait(), 3)
             assert made[0].closed.is_set() and len(made) == 1 and s.live is None
+
+    asyncio.run(run())
+
+
+def test_what_was_said_is_let_go_when_no_model_connects(monkeypatch):
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, made, _):
+            monkeypatch.setattr("freefall.live.fallbacks", lambda spec: [])
+            await send(ws, "live.stop")
+            await until(ws, "live.state", on=False)
+            await send(ws, "live.start", provider="fake:fixture")
+            async with asyncio.timeout(3):
+                while len(made) < 2:
+                    await asyncio.sleep(0.005)
+            await ws.send(HEADER.pack(2, 0.5, 0) + tone(0.02))
+            async with asyncio.timeout(3):
+                while not s.live_waiting_audio:
+                    await asyncio.sleep(0.005)
+            made[1].fails = True
+            made[1].answers.set()
+            await until(ws, "live.state", on=False)
+            async with asyncio.timeout(3):
+                while s.live_is_connecting():
+                    await asyncio.sleep(0.005)
+            assert s.live_waiting_audio == [] and s.live is None and len(made) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_model_that_gives_up_late_leaves_the_next_start_alone(monkeypatch, fails):
+    monkeypatch.setattr("freefall.server.session.LIVE_TOOL_STOP_WAIT_S", 0.05)
+
+    async def run():
+        async with connecting(monkeypatch) as (ws, s, made, _):
+            old, first = made[0], s.live_connecting
+            old.stubborn, old.fails = True, fails
+            await send(ws, "live.stop")
+            await until(ws, "live.state", on=False)
+            await send(ws, "live.start", provider="fake:fixture")
+            async with asyncio.timeout(3):
+                while len(made) < 2:
+                    await asyncio.sleep(0.005)
+            said = tone(0.04)
+            await ws.send(HEADER.pack(2, 0.5, 0) + said)
+            async with asyncio.timeout(3):
+                while not s.live_waiting_audio:
+                    await asyncio.sleep(0.005)
+
+            old.answers.set()  # long after it was turned off
+            await asyncio.wait([first], timeout=3)
+            assert first.done() and old.closed.is_set()
+            assert s.live is None and s.live_waiting_audio == [said]
+            assert len(made) == 2  # and no fallback for the old start
+
+            made[1].answers.set()
+            state = await until(ws, "live.state")  # the next one the client hears
+            assert state["on"] is True and s.live.backend is made[1]
+            async with asyncio.timeout(3):
+                while not made[1].heard:
+                    await asyncio.sleep(0.005)
+            assert made[1].heard == [said] and old.heard == []
 
     asyncio.run(run())

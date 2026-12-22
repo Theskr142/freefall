@@ -1523,6 +1523,9 @@ class Session:
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
         cfg, spec = self.cfg, candidates[0]
+        # live_stop takes this away and the next start replaces it. A model that
+        # is slow to give up can end after that: nothing here is its business then.
+        mine = self.live_connecting
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
@@ -1540,6 +1543,10 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
+                if self.live_connecting is not mine:
+                    with suppress(Exception):
+                        await agent.close()
+                    return
                 break
             except asyncio.CancelledError:  # turned off while connecting (live_stop)
                 if backend is not None:
@@ -1555,10 +1562,16 @@ class Session:
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
+                if self.live_connecting is not mine:
+                    return
                 if n + 1 < len(candidates):
                     continue
                 name = redact(spec)
-                await self.emit("live.state", on=False, provider=name, error=first_reason)
+                try:
+                    await self.emit("live.state", on=False, provider=name, error=first_reason)
+                finally:
+                    if self.live_connecting is mine:
+                        self.live_waiting_audio = []  # no model is left to hear it
                 raise LiveStartError(first_reason) from None
         if n:
             log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
