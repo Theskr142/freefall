@@ -92,6 +92,13 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open it Up.app", "open", dict(text="it Up.app")),
         ("open it up/Example", "open", dict(text="it up/Example")),
         ("open it up-next, please", "open", dict(text="it up-next")),
+        # The question mark belongs to "can you", not to the command.
+        ("Can you scroll down?", "scroll", dict(dy=360)),
+        ("Please can you scroll down 5 lines ?", "scroll", dict(dy=600)),
+        ("Could you please undo that?", "press", dict(keys=("cmd", "z"))),
+        ("Hey Freefall, can you zoom in, please?", "press", dict(keys=("cmd", "="))),
+        ("open example.com/a?", "open", dict(text="https://example.com/a?")),
+        ('Can you type "ready?"', "type", dict(text="ready?")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -127,6 +134,17 @@ def test_grammar_matches(text, kind, extra):
         "open this up",
         "open up a new tab",
         "open up Settings and turn on dark mode",
+        "Scroll down?",
+        "Please open Chrome?",
+        "Can you type are you there?",
+        "Can you scroll down to the prices?",
+        "Can you open Settings and turn on dark mode?",
+        "Can you open it up?",
+        "Can you open bookmarks?",
+        "Could you open the Photos folder?",
+        "Can you open up Chrome?",
+        "Can you?",
+        "Can you open?",
     ],
 )
 def test_everything_else_goes_to_the_model(text):
@@ -157,6 +175,8 @@ def test_padded_requests_match_or_fall_through_promptly():
         assert instant.match(f"open{gap}it up") is None
         assert instant.match(f"open it up{gap}.") is None
         assert instant.match(f"scroll down,{gap}please continue") is None
+        assert instant.match(f"can you scroll down{gap}?") == instant.Intent("scroll", dy=360)
+        assert instant.match("can you " * 250 + "scroll sideways?") is None
         elapsed.append(time.perf_counter() - start)
     assert min(elapsed) < 0.05, elapsed
 
