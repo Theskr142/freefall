@@ -295,6 +295,10 @@ class LiveAgent:
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
         self.tasks: set[asyncio.Task] = set()
+        # Watchers of delegated tasks, kept out of `tasks`: a stop must not
+        # cancel them, or the promised "ended" note never goes out. Closing
+        # Live cancels them, and with them the delegated job.
+        self.delegates: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
@@ -333,6 +337,8 @@ class LiveAgent:
         ]
 
     async def close(self) -> None:
+        for watcher in list(self.delegates):
+            watcher.cancel()  # and with it the delegated job
         self.closed = True
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
@@ -389,7 +395,11 @@ class LiveAgent:
         if self.last_act_t is not None and now - self.last_act_t < self.burst_s:
             burst = getattr(self.backend, "burst_fps", self.backend.max_fps)
             return min(fast, 1.0 / max(0.05, burst))
-        busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
+        busy = (
+            now - self.last_voice_t < 1.0
+            or now - self.last_tool_t < self.busy_hold_s
+            or bool(self.tasks or self.delegates)
+        )
         return fast if busy else max(fast, self.idle_gap_s)
 
     def frame_held(self, f: Frame) -> bool:
@@ -629,7 +639,25 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
-        await self._reply(ev, result)
+        reply = asyncio.ensure_future(self._reply(ev, result))
+        try:
+            await asyncio.shield(reply)
+        except asyncio.CancelledError:
+            # A stop or barge-in landed while the answer was being sent (the
+            # backend waits on its send lock or a reconnect). The call ran,
+            # so the send goes on to the end, once: a backend that answers
+            # in two sends must not repeat the first. Not when the provider
+            # cancelled the call itself or Live is closing, also if that
+            # comes while the send is still going on.
+            while not reply.done():
+                if ev.call_id in self._cancelled_calls or self.closed:
+                    reply.cancel()
+                    break
+                try:
+                    await asyncio.shield(reply)
+                except asyncio.CancelledError:
+                    pass  # look again: a withdrawal or a close stops the send
+            raise
 
     def _answer(self, ev: LiveEvent, result: dict) -> None:
         """A reply that runs nothing. In a task of its own: it may have to
@@ -830,8 +858,8 @@ class LiveAgent:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
-            self.tasks.add(watcher)
-            watcher.add_done_callback(self.tasks.discard)
+            self.delegates.add(watcher)
+            watcher.add_done_callback(self.delegates.discard)
             return {
                 "ok": True,
                 "task_id": t["task_id"],
@@ -852,6 +880,8 @@ class LiveAgent:
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
+        if self.s.stopping and self.s.current == task_id:
+            d["state"] = "stopped"  # the stop closes the task after its job ends
         note = (d.get("notes") or [""])[-1]
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
 
