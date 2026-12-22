@@ -53,7 +53,10 @@ const OTHER_WINDOW: &str = "other_window";
 
 /// The app shows a web page and no field has the keyboard (`page_misses_keys`).
 const NO_FIELD: &str = "background_focus: nothing was typed; this app shows a web page and no field in it has the \
-     keyboard. Click the field first, or use Drive mode";
+     keyboard. Click the field first";
+/// The page is another program's window, which gets no messages from Freefall.
+const WEB_PAGE: &str = "web_page: the app shows a web page there, which Background mode cannot click or \
+     scroll";
 /// How long a click in the page may take to give it the keyboard.
 const PAGE_FOCUS_WAIT: Duration = Duration::from_millis(500);
 
@@ -166,7 +169,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
     // SAFETY: a plain query; a stale handle gives null.
     let top = unsafe { GetAncestor(found, GA_ROOT) };
     if top != found && owned_by(top, target) {
-        return Err("off_target_window".into());
+        return Err(WEB_PAGE.into());
     }
     let windows = probe::windows();
     let top = winlist::window_at(&windows, target, x, y).ok_or("off_target_window")?;
@@ -195,7 +198,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
             break;
         }
         if !owned_by(child, target) {
-            return Err("off_target_window".into());
+            return Err(WEB_PAGE.into());
         }
         h = child;
     }
@@ -208,7 +211,7 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
             break;
         }
         if !owned_by(child, target) {
-            return Err("off_target_window".into());
+            return Err(WEB_PAGE.into());
         }
         inner = child;
     }

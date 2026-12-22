@@ -211,7 +211,7 @@ fn typing_behind(args: &[&str], clicks: bool) {
             said.unwrap();
             assert!(task.types(text), "the click gave the field the keyboard");
         } else {
-            assert_eq!(said.unwrap_err(), "off_target_window");
+            assert!(said.unwrap_err().starts_with("web_page: "));
             assert!(!task.types(text));
         }
     }
