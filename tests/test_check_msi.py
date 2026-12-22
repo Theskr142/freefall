@@ -58,7 +58,7 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cTray", BIN), c("cPy", PY)],
+        + [c("cBinBrain", BIN), c("cBinCli", BIN), c("cExe", BIN), c("cTray", BIN), c("cPy", PY)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
@@ -67,6 +67,7 @@ def good() -> dict:
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
             f("fTray", "cTray", "qrst.exe|freefall-tray.exe"),
             f("fPy", "cPy", "python.exe"),
+            f("fBinCli", "cBinCli", "uvwx.cmd|freefall.cmd"),
         ],
         "Shortcut": [
             {
@@ -138,6 +139,8 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
         (lambda t: t["File"].pop(5), "bin\\freefall-tray.exe"),
         (lambda t: t["File"].pop(6), "brain\\python\\python.exe"),
+        # The command line on PATH; the launcher in the top folder is not it.
+        (lambda t: t["File"].pop(7), "no bin\\freefall.cmd"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
