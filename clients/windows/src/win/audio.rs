@@ -19,6 +19,7 @@ use freefall_client_core::voice::{AudioSink, AudioSource, Chunk, RATE, Sound};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 
+use super::awake::Awake;
 use super::probe;
 
 /// 100 ns units: the shared buffer Windows keeps for us.
@@ -171,8 +172,9 @@ pub fn open_mic() -> Result<AudioSource, String> {
         START_WAIT,
         "microphone: Windows did not start the capture within 5 s",
     )?;
+    let awake = Awake::screen();
     Ok(Box::new(move || {
-        let _keep = &guard; // the capture runs as long as the source lives
+        let _keep = (&guard, &awake); // both run as long as the source lives
         read(&captured, &failed, probe::locked())
     }))
 }
