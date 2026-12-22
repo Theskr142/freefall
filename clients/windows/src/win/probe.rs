@@ -205,6 +205,24 @@ fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
         .collect()
 }
 
+/// A window of a web page an app shows (WebView2): the control that holds it,
+/// or one of the windows Chromium puts inside.
+pub fn is_page_window(h: isize) -> bool {
+    class_name(hwnd(h)).starts_with("Chrome_")
+}
+
+/// The app shows a web page in this window: Chrome_WidgetWin_0 is WebView2's
+/// window in the app itself. A browser's own windows have other names.
+pub fn shows_page(h: HWND) -> bool {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    children
+        .into_iter()
+        // SAFETY: a plain query; false for a stale handle.
+        .any(|c| class_name(c) == "Chrome_WidgetWin_0" && unsafe { IsWindowVisible(c) }.as_bool())
+}
+
 /// The app process a top-level window belongs to, and the window UI
 /// Automation starts from (a Store app's CoreWindow, else the window).
 pub fn owner_of(h: HWND) -> (u32, isize) {

@@ -61,7 +61,8 @@ pub struct WinInput {
 /// The keyboard is in a window of the app that Freefall did not act in.
 const OTHER_WINDOW: &str = "other_window";
 
-/// No text field of the app has the keyboard, and the window throws text away.
+/// No text field of the app has the keyboard, and the window throws text away,
+/// or a web page in it throws every key away.
 const NO_TEXT_FIELD: &str = "no_text_field";
 
 /// The same after a Tab inside a text: what stands before it is typed.
@@ -252,6 +253,14 @@ fn wheel_window(h: HWND, target: TargetBinding) -> HWND {
     // SAFETY: a plain query; null without a parent.
     let around = unsafe { GetAncestor(h, GA_PARENT) };
     if owned_by(around, target) { around } else { h }
+}
+
+/// Keys sent to `h` would be lost (`winlist::page_misses_keys`).
+fn misses_keys(h: HWND, clicked: isize) -> bool {
+    // SAFETY: plain queries; a stale handle gives null.
+    let root = |h| unsafe { GetAncestor(h, GA_ROOT) };
+    let clicked = if root(probe::hwnd(clicked)) == root(h) { clicked } else { 0 };
+    winlist::page_misses_keys(keyboard_of(h), clicked, &probe::is_page_window) && probe::shows_page(root(h))
 }
 
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
@@ -497,6 +506,10 @@ fn background(
     if events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
         // Before the first character, so a refusal means that nothing was typed.
         focus = Some(input.text_goes_to(target, t, &go_on)?);
+    } else if events.iter().any(|e| matches!(e, PlannedEvent::KeyDown { .. })) {
+        // A web page drops a single key too, such as Return.
+        let clicked = input.clicked;
+        input.goes_to(target, t, &go_on, &|h| !misses_keys(h, clicked))?;
     }
     for m in msgs {
         match m {
@@ -644,13 +657,25 @@ impl WinInput {
         focus_window(target, &self.used, self.clicked)
     }
 
-    /// The control the text of this line goes to. A click or press just before
-    /// may still be putting the keyboard there, so the app gets a moment.
+    /// The control the text of this line goes to.
     fn text_goes_to(&mut self, target: TargetBinding, t: &mut Typist, go_on: &GoOn) -> Result<HWND, String> {
+        self.goes_to(target, t, go_on, &takes_text)
+    }
+
+    /// The control the next keys go to, once it `takes` them. A click or press
+    /// just before may still be putting the keyboard there, so the app gets a
+    /// moment.
+    fn goes_to(
+        &mut self,
+        target: TargetBinding,
+        t: &mut Typist,
+        go_on: &GoOn,
+        takes: &dyn Fn(HWND) -> bool,
+    ) -> Result<HWND, String> {
         let start = Instant::now();
         loop {
             let h = t.ready(&mut || self.keys_go_to(target), go_on)?;
-            if takes_text(h) {
+            if takes(h) {
                 return Ok(h);
             }
             if start.elapsed() > AFTER_CLICK {
