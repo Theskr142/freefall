@@ -18,7 +18,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -126,6 +126,31 @@ impl D3d {
     }
 }
 
+fn drain_frames<T>(
+    mut next: impl FnMut() -> windows::core::Result<T>,
+    mut close: impl FnMut(T),
+) -> windows::core::Result<Option<T>> {
+    let mut newest = None;
+    loop {
+        match next() {
+            Ok(frame) => {
+                if let Some(old) = newest.replace(frame) {
+                    close(old);
+                }
+            }
+            // A successful TryGetNextFrame with a null interface means the pool
+            // is empty. windows-rs represents that as Error::empty() (S_OK).
+            Err(e) if e.code() == S_OK => return Ok(newest),
+            Err(e) => {
+                if let Some(frame) = newest {
+                    close(frame);
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
@@ -161,19 +186,25 @@ impl Stream {
                 Duration::ZERO
             };
         loop {
-            let mut newest = None;
-            while let Ok(f) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    let _ = old.Close();
-                }
-            }
+            let newest = drain_frames(
+                || self.pool.TryGetNextFrame(),
+                |frame| {
+                    let _ = frame.Close();
+                },
+            )
+            .inspect_err(|_| self.last = None)
+            .map_err(err("next frame"))?;
             if let Some(f) = newest {
+                // A failed read consumes the update. An empty poll afterwards
+                // must not present the previous pixels as current.
+                let previous = self.last.take();
                 let content = f.ContentSize().map_err(err("content size"))?;
                 if !frame::has_pixels(content.Width, content.Height) {
                     // A minimized or mid-resize window sends an empty frame:
                     // skip it (Recreate would fail with E_INVALIDARG) and keep
                     // the last frame, as for an unchanged screen.
                     let _ = f.Close();
+                    self.last = previous;
                 } else {
                     let surface = f.Surface().map_err(err("surface"))?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
@@ -487,7 +518,9 @@ impl WinCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::Foundation::{E_FAIL, RO_E_CLOSED};
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+    use windows::core::Error;
 
     #[test]
     fn a_frame_needs_the_same_monitor_and_bounds_after_capture() {
@@ -524,5 +557,30 @@ mod tests {
 
         let other = support_error(windows::core::Error::from_hresult(E_FAIL));
         assert!(other.contains("0x80004005") && !other.contains("--fake"), "{other}");
+    }
+
+    #[test]
+    fn empty_pool_keeps_only_the_newest_queued_frame() {
+        let mut frames = [1, 2].into_iter();
+        let mut closed = Vec::new();
+        let mut next = || frames.next().ok_or_else(Error::empty);
+        assert_eq!(drain_frames(&mut next, |f| closed.push(f)).unwrap(), Some(2));
+        assert_eq!(drain_frames(next, |f| closed.push(f)).unwrap(), None);
+        assert_eq!(closed, [1]);
+    }
+
+    #[test]
+    fn closed_pool_is_an_error_even_without_a_queued_frame() {
+        let result = drain_frames::<u8>(|| Err(Error::from_hresult(RO_E_CLOSED)), |_| unreachable!());
+        assert_eq!(result.unwrap_err().code(), RO_E_CLOSED);
+    }
+
+    #[test]
+    fn device_loss_discards_queued_frames() {
+        let mut frames = [Ok(1), Ok(2), Err(Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED))].into_iter();
+        let mut closed = Vec::new();
+        let result = drain_frames(|| frames.next().unwrap(), |f| closed.push(f));
+        assert_eq!(result.unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
+        assert_eq!(closed, [1, 2]);
     }
 }
