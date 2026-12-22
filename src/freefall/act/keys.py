@@ -179,6 +179,12 @@ def normalize_key(name: str) -> str | None:
     return k if k in KEY_CODES else None
 
 
+def command_key(key: str) -> str:
+    """A checked key as a command line writes it. "delete" means Backspace
+    inside Freefall, but forward Delete in a line read on Windows."""
+    return "backspace" if sys.platform == "win32" and key == "delete" else key
+
+
 def parse_combo(combo: str) -> list[str] | None:
     """ "cmd+shift+t" -> ["cmd", "shift", "t"]; None if any key is unknown."""
     text = combo.strip()

@@ -277,15 +277,35 @@ class MissingKey(ValueError):
             super().__init__(f"No key for {name}. Add it in Settings > Models, or export {env}=<your key>.")
 
 
-def wire_line(cmd) -> str:
+# Names the Windows and Linux clients read as the brain does. Every other name goes out as the brain checked it.
+SHARED_KEY_WORDS = frozenset({"ctrl", "alt", "win", "enter", "esc", "backspace"})
+
+
+def key_line(cmd) -> str:
+    """The key line a Windows or Linux client runs. The brain knows more names
+    than those clients (`press del`, `press pgdn`, `press arrowleft`), and on
+    Windows `press delete` is forward Delete here but Backspace there."""
+    keys = cmd.args["keys"] if cmd.verb == "press" else [cmd.args["key"]]
+    if keys[0] in ("mouse", "all") or keys == ["+"]:
+        return cmd.raw
+    written = cmd.raw.partition(" ")[2].replace(" ", "").lower().split("+")
+    for i, word in enumerate(written[: len(keys)]):
+        if word in SHARED_KEY_WORDS and normalize_key(word) == keys[i]:
+            keys = [*keys[:i], word, *keys[i + 1 :]]
+    return f"{cmd.verb} {'+'.join(keys)}"
+
+
+def wire_line(cmd, platform=None) -> str:
     """The line the client parses and runs. A model can write a number in
     another script's digits (`click ٤١٤ ٣٨٤`, fullwidth `１２`): the brain
     reads them, but the clients read only 0-9 and refuse the line. A pointer
     or wait line that is not ASCII goes out in its canonical form, with the
     numbers the brain parsed and the gate checked. Text lines (type, say,
-    open...) keep their text, digits included."""
+    open...) keep their text, digits included. `platform` is the client's."""
     from ..commands import format_command
 
+    if platform in ("windows", "linux") and cmd.verb in ("press", "hold", "release"):
+        return key_line(cmd)
     if cmd.raw.isascii():
         return cmd.raw
     if cmd.verb == "wait":
@@ -364,7 +384,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=wire_line(cmd),
+            line=wire_line(cmd, resolve_platform(s.platform)),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,

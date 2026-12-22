@@ -224,7 +224,9 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
     asyncio.run(run())
 
 
-def test_confirmations_off_never_asks():
+def test_confirmations_off_never_asks(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with client("background", confirmations=False) as (ws, s):
             assert s.confirmations is False and s.capture_mode == "screen"
