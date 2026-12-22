@@ -15,7 +15,9 @@ pub mod probe;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use std::sync::OnceLock;
+
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
@@ -32,7 +34,27 @@ pub fn init() -> Result<(), String> {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
     }
-    Ok(())
+    keep_com_alive()
+}
+
+/// Hold the multithreaded apartment for the life of the process, once.
+///
+/// `windows` caches WinRT activation factories in statics (the capture
+/// backend's `GraphicsCaptureSession::IsSupported()` is the first). When the
+/// last thread that initialized COM exits, Windows tears the apartment down
+/// and the cached factory is left dangling: the next thread to call `init`
+/// and build a capture backend crashed with an access violation (seen on
+/// Windows 11 running `tests/e2e_windows.rs` in one process). The usage
+/// count keeps the apartment, and what the statics point at, alive.
+fn keep_com_alive() -> Result<(), String> {
+    static HELD: OnceLock<Result<(), String>> = OnceLock::new();
+    HELD.get_or_init(|| {
+        // SAFETY: no preconditions. The cookie is never released, on purpose.
+        unsafe { CoIncrementMTAUsage() }
+            .map(|_| ())
+            .map_err(|e| format!("COM: {e}"))
+    })
+    .clone()
 }
 
 /// The app instance for `--private NAME`: the process of the topmost visible

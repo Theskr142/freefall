@@ -928,6 +928,26 @@ fn private_mode_shares_an_open_dialog_with_its_window() {
     );
 }
 
+/// The backends start again on a new thread after the thread that first
+/// initialized COM has exited. Without the apartment held by `win::init`,
+/// the second capture backend crashed with an access violation.
+#[test]
+fn the_backends_start_again_after_their_first_thread_exits() {
+    if !enabled() {
+        return;
+    }
+    for round in 1..=3 {
+        std::thread::spawn(move || {
+            eprintln!("restart e2e: round {round}");
+            win::init().unwrap();
+            let b = win::backends(None, false).unwrap();
+            assert!(b.capture.display_bounds(1).is_some());
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
