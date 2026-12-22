@@ -271,7 +271,7 @@ NOT = set(
 _NOT = re.compile(r"\w\wn['’]t\b|\bsans\b|しない\b|않음\b")
 
 
-_FIELD_WORD = re.compile(r"\s+(?:text\s+)?(?:field|box|input|bar)$", re.IGNORECASE)
+_FIELD_WORD = re.compile(r"\s+(?:text\s+)?(?:field|box|input|bar|line)$", re.IGNORECASE)
 
 
 def refuses(text: str) -> bool:
@@ -391,16 +391,22 @@ def pick_field(target: str, fields: list[dict]) -> tuple[dict | None, list[dict]
 
     fields = [c for c in fields if c.get("w", 1) > 0 and c.get("h", 1) > 0]
     bare = _FIELD_WORD.sub("", target.strip())
-    if fit := [c for c in fields if 3 in (named_in(target, c), named_in(bare, c))]:
+    if fit := [c for c in fields if named_in(target, c) == 3]:
         return one(fit)
-    said = [w for w in words(bare) if w not in STOP]
+    said, whole = ([w for w in words(t) if w not in STOP] for t in (bare, target))
     names = [set(words(" ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id")))) for c in fields]
+    # "address bar" is Address, or a name with both words in it. With both on the screen it is no guess.
+    both = [whole != said and name.issuperset(whole) for name in names]
+    if fit := [c for c, all_in in zip(fields, both) if all_in or named_in(bare, c) == 3]:
+        return one(fit)
     if said and (fit := [c for c, name in zip(fields, names) if name.issuperset(said)]):
         return one(fit)  # also "last name", which is no count here
     if any(w in ORDINALS for w in said):  # "second address"
+        if "name" in said:  # "last name" is no count: it may be called Surname
+            return None, []
         m = match_ax(target, fields)
         return (m[0] if m else None), []
-    return one([c for c in fields if match_ax(target, [c])])
+    return one([c for c in fields if match_ax(bare, [c], 0.6)])  # not half a name
 
 
 class ProviderGrounder:

@@ -120,6 +120,12 @@ def test_a_menu_or_a_caption_of_that_name_does_not(role, title):
     assert one('scroll @"view" 0 400', shown=(menu, MAIL))[1] == ["scroll 320 240 0 400"]
 
 
+@pytest.mark.parametrize("table", [False, True])
+def test_the_box_with_the_page_number_of_a_pdf_does_not(table):
+    number = dict(role="field", title="Page", x=200, y=10, w=40, h=20)
+    assert one('scroll @"the page" 0 400', shown=(number, MAIL), table=table)[1] == ["scroll 320 240 0 400"]
+
+
 def test_a_control_with_one_more_word_is_looked_for_as_before():
     down = dict(role="button", title="Page down", x=600, y=400, w=20, h=20)
     assert one('scroll @"Page down" 0 400', shown=(MAIL, down))[1] == ["scroll 610 410 0 400"]

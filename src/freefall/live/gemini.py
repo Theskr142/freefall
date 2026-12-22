@@ -182,7 +182,9 @@ class GeminiLiveBackend:
                     answering = False
                     yield LiveEvent("interrupted")
                 turn = sc.get("modelTurn")
-                if not interrupted and not answering and (turn or sc.get("outputTranscription")):
+                out = sc.get("outputTranscription")
+                # One that only says `finished` is the end of the answer before.
+                if not interrupted and not answering and (turn or isinstance(out, dict) and out.get("text")):
                     answering = True
                     for ev in said():
                         yield ev
@@ -195,7 +197,6 @@ class GeminiLiveBackend:
                             yield LiveEvent("audio_out", audio=base64.b64decode(inline["data"]))
                         if part.get("text") and not interrupted:
                             yield LiveEvent("transcript_out", text=part["text"])
-                out = sc.get("outputTranscription")
                 if isinstance(out, dict) and out.get("text") and not interrupted:
                     yield LiveEvent("transcript_out", text=out["text"])
                 # The whole answer is here at generationComplete. turnComplete

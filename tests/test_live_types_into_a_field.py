@@ -15,6 +15,7 @@ from test_live import jpeg
 from freefall.config import Config
 from freefall.elements import parse_table
 from freefall.live.agent import LiveAgent, typed_into
+from freefall.live.resolve import pick_field
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -334,3 +335,28 @@ def test_live_is_told_where_it_matters(mode, platform, told):
         return got[0]
 
     assert ('type @"the field" "text"' in asyncio.run(go())) == told
+
+
+@pytest.mark.parametrize("role", ["field", "AXTextField"])
+@pytest.mark.parametrize(
+    "said, names, wanted",
+    [
+        ("last name", ["First name", "Surname"], None),
+        ("first name", ["Last name", "Forename"], None),
+        ("last name", ["First name", "Last name"], "Last name"),
+        ("email address", ["Street address", "Phone"], None),
+        ("address bar", ["Address and search bar", "Search"], "Address and search bar"),
+        ("address bar", ["Address", "Phone"], "Address"),
+        ("subject line", ["To", "Subject"], "Subject"),
+        ("address line 2", ["Address line 1", "Address line 2"], "Address line 2"),
+    ],
+)
+def test_a_name_that_fits_only_by_half_is_no_field(role, said, names, wanted):
+    found, several = pick_field(said, [control(role, name, 40 * n) for n, name in enumerate(names)])
+    assert (found and found["title"], several) == (wanted, [])
+
+
+@pytest.mark.parametrize("role", ["field", "AXTextField"])
+def test_an_address_bar_beside_an_address_is_asked_about(role):
+    both = [control(role, name, 40 * n) for n, name in enumerate(["Address", "Address and search bar"])]
+    assert pick_field("address bar", both) == (None, both)
