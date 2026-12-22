@@ -48,6 +48,12 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Which control of the bound target has the keyboard, as an id that only
+    /// says whether it is still the same one. None when none has it (another
+    /// app is in front) or the backend cannot tell.
+    fn focused(&mut self, _target: TargetBinding) -> Option<Vec<i32>> {
+        None
+    }
 }
 
 pub trait Input {

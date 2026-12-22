@@ -128,6 +128,10 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// The control that had the keyboard just before each frame, and how many
+    /// lines had acted by then.
+    focus: VecDeque<(u32, u64, Option<Vec<i32>>)>,
+    acted: u64,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -165,6 +169,8 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            focus: VecDeque::new(),
+            acted: 0,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -311,6 +317,7 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        let focused = self.binding().and_then(|t| self.b.ax.focused(t));
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -335,6 +342,10 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
+        self.focus.push_back((seq, self.acted, focused));
+        if self.focus.len() > KEEP_FRAMES {
+            self.focus.pop_front();
+        }
         self.frames.push_back((
             seq,
             Mapping {
@@ -388,6 +399,25 @@ impl<T: Transport> Client<T> {
                 unchanged: None,
             },
         )
+    }
+
+    /// A plain type or press goes to whatever has the keyboard when it runs.
+    /// True when the person or the app has moved it since picture `seq`.
+    fn keyboard_moved(&mut self, line: &Line, seq: u32) -> bool {
+        if self.cfg.mode == Mode::DryRun || !matches!(line, Line::Type { .. } | Line::Press { .. }) {
+            return false;
+        }
+        let Some(target) = self.binding() else { return false };
+        let Some((_, acted, Some(planned))) = self.focus.iter().find(|(s, ..)| *s == seq) else {
+            return false;
+        };
+        if *acted != self.acted {
+            return false;
+        }
+        // Read twice: an app that gives the same control a new id at every
+        // read cannot be compared, and typing in it stays as it was.
+        let now = self.b.ax.focused(target);
+        now.as_ref().is_some_and(|now| now != planned) && self.b.ax.focused(target) == now
     }
 
     /// Receive and handle at most one message, and carry on after a `wait`
@@ -501,6 +531,14 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        let nothing_done = match &outcome {
+            Ok(o) => o["via"] == "noop" || o["via"] == "dry-run",
+            // Refused before anything was posted: older pictures still count.
+            Err(e) => e == "stale_target",
+        };
+        if !nothing_done {
+            self.acted += 1;
+        }
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -551,6 +589,9 @@ impl<T: Transport> Client<T> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
+        if self.keyboard_moved(&line, seq) {
+            return Err("stale_target".into());
+        }
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();

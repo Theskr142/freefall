@@ -230,6 +230,32 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
+    fn focused(&mut self, target: TargetBinding) -> Option<Vec<i32>> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::System::Ole::SafeArrayDestroy;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        // SAFETY: plain queries; the arrays are copied and freed here.
+        unsafe {
+            // The question goes to the app in front, so it is only asked when
+            // that is the target: no other app is read, or waited for.
+            if probe::owner_of(GetForegroundWindow()).0 != target.pid {
+                return None;
+            }
+            let e = self.uia.GetFocusedElement().ok()?;
+            if e.CurrentProcessId().ok()? as u32 != target.pid {
+                return None;
+            }
+            let ids = e.GetRuntimeId().ok()?;
+            let mut native = std::ptr::null_mut();
+            let read = self.uia.IntSafeArrayToNativeArray(ids, &mut native);
+            let _ = SafeArrayDestroy(ids);
+            let n = read.ok()? as usize;
+            let id = (!native.is_null()).then(|| std::slice::from_raw_parts(native, n).to_vec());
+            CoTaskMemFree(Some(native as *const _));
+            id.filter(|id| !id.is_empty())
+        }
+    }
+
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)

@@ -80,9 +80,17 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// An empty id stands for an app that gives a new one at every read.
+    pub focused: Rc<RefCell<Option<Vec<i32>>>>,
+    pub focus_reads: i32,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn focused(&mut self, _: TargetBinding) -> Option<Vec<i32>> {
+        self.focus_reads += 1;
+        let id = self.focused.borrow().clone()?;
+        Some(if id.is_empty() { vec![self.focus_reads] } else { id })
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         Ok(self.tree.borrow().clone())
@@ -180,6 +188,7 @@ pub struct FakeHandles {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub focused: Rc<RefCell<Option<Vec<i32>>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -208,6 +217,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        focused: ax.focused.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
