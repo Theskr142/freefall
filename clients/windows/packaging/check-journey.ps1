@@ -237,7 +237,7 @@ public static class FreefallJourneyLimited {
   function Read-Box([IntPtr] $Box) {
     $Part = $Zero
     $Parts = while (($Part = [FreefallJourney.Win]::FindWindowExW($Box, $Part, "Static", [NullString]::Value)) -ne $Zero) { Read-Text $Part }
-    ($Parts -join " ") -replace '\s+', ' '
+    (($Parts -join " ") -replace '\s+', ' ').Trim()  # the icon is an empty part
   }
   function Get-Clients {
     @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $TrayPid AND Name = 'freefall-windows.exe'" | ForEach-Object ProcessId)
