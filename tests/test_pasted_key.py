@@ -11,8 +11,13 @@ import httpx
 import pytest
 
 from freefall.config import Config
+from freefall.decide.base import Question
+from freefall.decide.gemini_decisions import GeminiDecider
+from freefall.decide.jev import JevDecider
+from freefall.decide.openai_decisions import OpenAIDecisions
 from freefall.providers import get_provider
 from freefall.providers.base import Message, ProviderError
+from freefall.providers.openai_responses import OpenAIResponses
 from freefall.redact import redact
 
 KEY = "sk-proj-" + "Ab1" * 14
@@ -72,6 +77,35 @@ def test_nothing_but_quotes_or_spaces_is_no_key(monkeypatch, empty):
     assert cfg.api_key("gemini") is None and cfg.api_key_source("gemini") is None
     monkeypatch.setenv("GOOGLE_API_KEY", KEY)  # the next name it may have
     assert cfg.api_key("gemini") == KEY and cfg.api_key_source("gemini") == "GOOGLE_API_KEY"
+
+
+@pytest.mark.parametrize("empty", ["  ", '""'])
+@pytest.mark.parametrize("name", ["OPENAI_API_KEY", "GEMINI_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY"])
+def test_an_adapter_without_a_key_sends_nothing(monkeypatch, name, empty):
+    # The adapters read the variable again when Config gave them no key.
+    monkeypatch.setenv(name, empty)
+
+    async def nothing(self, request):
+        raise AssertionError(f"sent {request.headers}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", nothing)
+
+    async def ask():
+        question = [Question("ok", "predicate", "Is it?")]
+        if name == "OPENAI_API_KEY":
+            await OpenAIDecisions().decide(question)
+        elif name == "GEMINI_API_KEY":
+            await GeminiDecider().decide(question)
+        else:
+            await JevDecider(openrouter=name == "OPENROUTER_API_KEY").decide(question)
+
+    async def plan():
+        async for _ in OpenAIResponses().stream([Message("user", "hi")]):
+            pass
+
+    for call in (ask, plan) if name == "OPENAI_API_KEY" else (ask,):
+        with pytest.raises(RuntimeError, match=f"(?i)no .*key.*{name}"):
+            asyncio.run(call())
 
 
 @pytest.mark.parametrize("key", [KEY, "gateway=user:pa'ss\"word+/==", "local", "a b"])
