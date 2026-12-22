@@ -18,8 +18,8 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PWSTR};
@@ -216,6 +216,31 @@ pub fn shows_page(h: HWND) -> bool {
         .any(|c| class_name(c) == "Chrome_WidgetWin_0" && unsafe { IsWindowVisible(c) }.as_bool())
 }
 
+/// [`winlist::opener`] of a top-level window.
+fn opener(h: HWND, pid: u32) -> u32 {
+    let mut chain = Vec::new();
+    let mut at = h;
+    // SAFETY: plain queries; a stale handle has no owner.
+    while let Ok(next) = unsafe { GetWindow(at, GW_OWNER) }
+        && !next.is_invalid()
+        && chain.len() < 16
+    {
+        chain.push(pid_of(next));
+        at = next;
+    }
+    winlist::opener(pid, &chain, &image_path)
+}
+
+/// The window, or the control in it, is `pid`'s own or in a window that
+/// another process of the same program opened for it.
+pub fn belongs_to(h: HWND, pid: u32) -> bool {
+    let own = pid_of(h);
+    // SAFETY: a plain query; a stale handle gives null.
+    let top = unsafe { GetAncestor(h, GA_ROOT) };
+    let opener = if pid_of(top) == own { opener(top, own) } else { 0 };
+    pid != 0 && pid == if opener != 0 { opener } else { own }
+}
+
 /// The app process a top-level window belongs to, and the window UI
 /// Automation starts from (a Store app's CoreWindow, else the window).
 pub fn owner_of(h: HWND) -> (u32, isize) {
@@ -227,6 +252,7 @@ pub fn owner_of(h: HWND) -> (u32, isize) {
         hosted: hosted(h, &class),
         frame_host: frame_host(pid, &class),
         class,
+        opener: opener(h, pid),
         ..Default::default()
     };
     winlist::owner(&raw)
@@ -264,6 +290,7 @@ fn raw_window(h: HWND) -> RawWindow {
             hosted: hosted(h, &class),
             frame_host: frame_host(pid, &class),
             class,
+            opener: opener(h, pid),
             visible: IsWindowVisible(h).as_bool(),
             cloaked,
             iconic: IsIconic(h).as_bool(),
@@ -385,7 +412,7 @@ mod tests {
     fn an_ordinary_window_is_its_own_owner() {
         for w in raw_windows()
             .into_iter()
-            .filter(|w| w.class != winlist::FRAME_HOST_CLASS)
+            .filter(|w| w.class != winlist::FRAME_HOST_CLASS && w.opener == 0)
             .take(20)
         {
             assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));

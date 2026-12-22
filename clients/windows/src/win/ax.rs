@@ -771,16 +771,21 @@ impl Accessibility for WinAx {
         for hwnd in read {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
-            let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
+            let (pid, from) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid {
                 continue; // changed owner between the list and the read
+            }
+            // Another process of the same program, for a dialog it opened.
+            let helper = probe::pid_of(probe::hwnd(from));
+            if helper == 0 {
+                continue; // closed
             }
             // One answer a thread: its other windows are frozen with it.
             if frozen.contains(&thread(hwnd)) {
                 continue;
             }
             // SAFETY: a window of the target, checked just above.
-            let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
+            let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(from), &self.cache) } {
                 Ok(r) => r,
                 Err(e) if timed_out(&e) => {
                     frozen.push(thread(hwnd));
@@ -798,6 +803,7 @@ impl Accessibility for WinAx {
                 } else {
                     hwnd
                 };
+                uia::adopt(&mut e, helper, target.pid);
                 // For uia::layer: a popup menu is a top-level window of its own,
                 // and a dialog of another window has that window as its owner.
                 e.top_level = true;
