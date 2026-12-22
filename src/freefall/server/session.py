@@ -2039,9 +2039,10 @@ class Session:
             from ..capture.displays import pick_display
             from ..capture.gate import ChangeGate
 
+            display = pick_display(self.cfg.display)
             self.capture = Capturer(
                 make_backend("auto", self.cfg.exclude_bundle_ids),
-                pick_display(self.cfg.display),
+                display,
                 self.clock,
                 self.ring,
                 fps=self.cfg.fps,

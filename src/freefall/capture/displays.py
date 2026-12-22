@@ -70,12 +70,22 @@ def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None
     return None
 
 
+def validate_display_index(index: int, count: int) -> None:
+    """An unavailable monitor must never redirect capture to another screen."""
+    if not count:
+        raise RuntimeError("no active display: the screen is asleep or locked, wake it and retry")
+    if not 0 <= index <= count:
+        raise ValueError(
+            f"--display {index} is unavailable. Use --display 0 for the cursor "
+            "or a display number listed by freefall doctor."
+        )
+
+
 def pick_display(index: int = 0) -> DisplayGeometry:
     """index 0 = display under the cursor; 1..N = sorted list (main first)."""
     displays = list_displays()
-    if not displays:
-        raise RuntimeError("no active display: the screen is asleep or locked, wake it and retry")
+    validate_display_index(index, len(displays))
     if index > 0:
-        return displays[min(index, len(displays)) - 1]
+        return displays[index - 1]
     x, y = cursor_position()
     return display_at(x, y, displays) or displays[0]
