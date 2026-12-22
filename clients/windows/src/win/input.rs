@@ -1024,6 +1024,7 @@ mod tests {
             assert_eq!(try_lines(&mut t, h, &["b"]), Err(NOT_RESPONDING.into()));
         }
         drop(held);
+        assert_eq!(arrived(h, 2), "a\n"); // the app is back
         try_lines(&mut t, h, &["b"]).unwrap();
         assert_eq!(arrived(h, 3), "a\nb");
     }
