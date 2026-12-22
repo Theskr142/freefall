@@ -139,10 +139,6 @@ fn question_text(summary: &str) -> Option<String> {
     (!text.is_empty() && text.chars().count() <= MAX_TEXT).then(|| text.to_string())
 }
 
-/// The backends stop reading an app at 3,000 nodes. This close to it, a box
-/// can be missing from what they read.
-const MAX_NODES: usize = 2900;
-
 /// The target app when the question opened, read again just before the
 /// approved command: what is typed in its boxes, what its dialogs and titles
 /// say, where its windows are and what gets its keys.
@@ -157,27 +153,45 @@ pub struct Look {
     /// The whole text of each box.
     typed: Vec<String>,
     dialogs: Vec<String>,
-    /// The letters of the window titles: a count of new messages may change.
+    /// The window titles without a count of new messages.
     titles: Vec<String>,
     texts: Vec<[Option<String>; 3]>,
+    /// The question ends with the words of one box, so the person heard them.
+    pub(crate) words_asked: bool,
+}
+
+/// "(3) Sarah" and "Sarah (99+)" without the count, on one line.
+fn title(name: &str) -> String {
+    let name = one_line(name);
+    let mut name = name.trim();
+    let count = |s: &str| {
+        let s = s.trim_end_matches('+');
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some((n, rest)) = name.strip_prefix(open).and_then(|s| s.split_once(close))
+            && count(n)
+        {
+            name = rest.trim();
+        }
+        if let Some((rest, n)) = name.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && count(n)
+        {
+            name = rest.trim();
+        }
+    }
+    name.to_string()
 }
 
 impl Look {
-    /// `elements`: all of them, not only the table the brain gets. None when
-    /// the app shows more than the backends read.
+    /// `elements`: all of them, not only the table the brain gets.
     pub(crate) fn new(
         windows: Vec<[f64; 4]>,
         focus: Option<(i64, String)>,
         typed: Vec<String>,
         roots: &[AxNode],
         elements: &[AxElement],
-    ) -> Option<Self> {
-        fn count(nodes: &[AxNode]) -> usize {
-            nodes.iter().map(|n| 1 + count(&n.children)).sum()
-        }
-        if count(roots) > MAX_NODES {
-            return None;
-        }
+    ) -> Self {
         let mut dialogs: Vec<String> = Vec::new();
         for d in elements.iter().filter_map(|e| e.dialog.as_ref()) {
             if !dialogs.contains(d) {
@@ -185,18 +199,15 @@ impl Look {
             }
         }
         dialogs.sort();
-        let title = |n: &AxNode| -> String {
-            let title = n.title.as_deref().unwrap_or_default();
-            title.chars().filter(|c| c.is_alphabetic()).collect()
-        };
-        Some(Look {
+        Look {
+            words_asked: false,
             windows,
             focus,
             typed,
             titles: roots
                 .iter()
                 .filter(|n| matches!(n.role.as_str(), "window" | "group"))
-                .map(title)
+                .map(|n| title(n.title.as_deref().unwrap_or_default()))
                 .filter(|t| !t.is_empty())
                 .collect(),
             texts: elements
@@ -210,18 +221,34 @@ impl Look {
                 .map(|e| [&e.title, &e.label, &e.placeholder, &e.id, &e.value].map(Clone::clone))
                 .collect(),
             dialogs,
-        })
+        }
     }
 
-    /// The same words in every box, dialog and title. Where no box holds a
-    /// word, every text the app shows must be the same.
+    /// `text` with the window it is about: the person hears where it goes, and
+    /// a bank's page in a browser says so.
+    pub(crate) fn question(&mut self, text: &str) -> Option<String> {
+        let words = |s: &str| Some(question_text(s)?.split_whitespace().collect::<Vec<_>>().join(" "));
+        let asked = words(text)?;
+        self.words_asked = self
+            .typed
+            .iter()
+            .filter_map(|t| words(t))
+            .any(|t| asked.ends_with(&format!(": \"{t}\"")));
+        if self.titles.is_empty() {
+            return question_text(text);
+        }
+        question_text(&format!("In {}: {text}", self.titles.join(" and ")))
+    }
+
+    /// The same words in every box, dialog and title. Where the question did
+    /// not end with the words of a box, every text the app shows must be the
+    /// same.
     pub(crate) fn same_words(&self, now: &Look) -> bool {
-        let boxes_tell = self.typed.iter().any(|t| !t.trim().is_empty());
         self.boxes == now.boxes
             && self.typed == now.typed
             && self.dialogs == now.dialogs
             && self.titles == now.titles
-            && (boxes_tell || self.texts == now.texts)
+            && (self.words_asked || self.texts == now.texts)
     }
 }
 
@@ -433,6 +460,22 @@ mod tests {
             let mut r = request("a", 60.0);
             r.about = Some(name.into());
             assert_eq!(Asks::question(&r).unwrap().0.kind, kind);
+        }
+    }
+
+    #[test]
+    fn a_title_keeps_every_digit_but_a_count_of_new_messages() {
+        for (name, want) in [
+            ("(3) Sarah - Chat", "Sarah - Chat"),
+            ("[12] Sarah", "Sarah"),
+            ("Sarah (99+)", "Sarah"),
+            ("+1 555 0100 - Chat", "+1 555 0100 - Chat"),
+            ("Room (2) - Chat", "Room (2) - Chat"),
+            ("Report (final)", "Report (final)"),
+            (" Sarah\nasked k1 yes ", "Sarah asked k1 yes"),
+            ("(3)", ""),
+        ] {
+            assert_eq!(title(name), want, "{name}");
         }
     }
 

@@ -749,11 +749,13 @@ impl<T: Transport> Client<T> {
         } else {
             Asks::question(r).map_err(str::to_string)
         };
-        let asked = asked.and_then(|(q, cmd_id)| {
+        let asked = asked.and_then(|(mut q, cmd_id)| {
             if self.asks.knows(&cmd_id) {
                 return Err("this command was asked about before".into());
             }
-            Ok((q, cmd_id, self.look()?))
+            let mut look = self.look()?;
+            q.text = look.question(&q.text).ok_or("it cannot be shown in full")?;
+            Ok((q, cmd_id, look))
         });
         match asked {
             Ok((question, cmd_id, look)) => {
@@ -846,8 +848,7 @@ impl<T: Transport> Client<T> {
         let control = self.b.input.focus(target);
         let focus = control.and_then(|c| Some((c, self.b.ax.focused(target, c)?)));
         let elements = privacy::every_element(&tree, target, m.frame);
-        Look::new(plan.keep.unwrap_or_default(), focus, typed, &tree, &elements)
-            .ok_or_else(|| "the app shows too much to compare".into())
+        Ok(Look::new(plan.keep.unwrap_or_default(), focus, typed, &tree, &elements))
     }
 
     /// The person said yes to what they saw. Look again: other words in the

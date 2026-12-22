@@ -136,10 +136,13 @@ impl Chat {
     }
 
     fn ask_for(&mut self, cmd: &str, countdown_s: f64) {
+        self.ask_that(cmd, ASKS, countdown_s);
+    }
+
+    fn ask_that(&mut self, cmd: &str, summary: &str, countdown_s: f64) {
         self.say(
             ev::CONFIRM_REQUEST,
-            json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": "press #1 (button \"Send\")",
-                   "countdown_s": countdown_s}),
+            json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": summary, "countdown_s": countdown_s}),
         );
     }
 
@@ -200,6 +203,8 @@ impl Chat {
     }
 }
 
+/// The words in the box, so the other texts may change.
+const ASKS: &str = "press #1 (button \"Send\") to Sarah: \"I am running late\"";
 const NOT_YES: &str = "bad_command: the person did not say yes to this";
 
 #[test]
@@ -209,7 +214,7 @@ fn a_yes_after_forty_screens_sends_the_one_command_once() {
         s.ask("c1");
         let q = s.c.question().cloned().unwrap();
         assert_eq!((q.id.as_str(), q.seconds, q.kind), ("kc1", 55, Kind::Other));
-        assert_eq!(s.lines(), ["ask kc1 55 press #1 (button \"Send\")"]);
+        assert_eq!(s.lines(), [format!("ask kc1 55 {ASKS}")]);
         // The session goes on: screens go out and nothing is answered yet.
         for i in 0..40 {
             // A changing app gets a new table with every screen.
@@ -528,8 +533,7 @@ fn a_busy_window_hides_no_box_and_no_row_from_the_second_look() {
     }
     // More than can be read: nobody can say what is missing.
     let mut s = start(Mode::Background);
-    let many = (0..3000).map(|_| node("group", "", [0, 0, 1, 1])).collect();
-    *s.h.tree.borrow_mut() = many;
+    *s.h.cut.borrow_mut() = true;
     s.ask("c1");
     assert_eq!(s.c.question(), None);
     assert_eq!(s.replies(), [("kc1".to_string(), false)]);
@@ -550,15 +554,21 @@ fn whom_it_goes_to_is_read_from_the_title_and_without_words_in_a_box_from_all_te
     for (typed, title, heading, want) in [
         (late, "(3) Sarah - Chat", "Sarah", "ok"),
         (late, "(2) Dana - Chat", "Sarah", "stale_target"),
-        // The words in the box already tell which chat it is.
+        // The person heard the words in the box, and they are still there.
         (late, "(2) Sarah - Chat", "typing", "ok"),
+        // The words of another box, such as a search, tell nothing.
+        (Some("Sarah"), "(2) Sarah - Chat", "Dana", "stale_target"),
         (None, "(2) Sarah - Chat", "Sarah", "ok"),
         (None, "(2) Sarah - Chat", "Dana", "stale_target"),
         (Some(" "), "(2) Sarah - Chat", "Dana", "stale_target"),
     ] {
         let mut s = start(Mode::Background);
         *s.h.tree.borrow_mut() = app("(2) Sarah - Chat", "Sarah", typed);
-        s.ask("c1");
+        s.ask_that("c1", "press #1 (button \"Send\") to Sarah: \"I am late\"", 60.0);
+        assert_eq!(
+            s.c.question().unwrap().text,
+            "In Sarah - Chat: press #1 (button \"Send\") to Sarah: \"I am late\""
+        );
         s.c.answer("kc1", true).unwrap();
         *s.h.tree.borrow_mut() = app(title, heading, typed);
         assert_eq!(s.run("c1", "press #1"), want, "{typed:?} {title} {heading}");

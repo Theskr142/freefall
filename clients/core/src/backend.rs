@@ -47,7 +47,7 @@ pub trait Accessibility {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
     /// The whole text of every box the last `tree` found, in its order: the
     /// table cuts a long text and names no document's. Never a password's.
-    /// None: not known.
+    /// None: not known, or that `tree` left something out.
     fn typed(&mut self) -> Option<Vec<String>> {
         None
     }

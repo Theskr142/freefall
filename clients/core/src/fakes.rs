@@ -84,6 +84,8 @@ pub struct FakeAccessibility {
     pub focused: Rc<RefCell<Option<String>>>,
     /// Text the tree has no room for, after the boxes' values.
     pub more_text: Rc<RefCell<String>>,
+    /// The app shows more than can be read.
+    pub cut: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -95,6 +97,9 @@ impl Accessibility for FakeAccessibility {
                 }
                 walk(&n.children, out);
             }
+        }
+        if *self.cut.borrow() {
+            return None;
         }
         let mut out = Vec::new();
         walk(&self.tree.borrow(), &mut out);
@@ -213,6 +218,7 @@ pub struct FakeHandles {
     pub focus: Rc<RefCell<Option<i64>>>,
     pub focused: Rc<RefCell<Option<String>>>,
     pub more_text: Rc<RefCell<String>>,
+    pub cut: Rc<RefCell<bool>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -244,6 +250,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         focus: input.focus.clone(),
         focused: ax.focused.clone(),
         more_text: ax.more_text.clone(),
+        cut: ax.cut.clone(),
         alive: probe.alive.clone(),
     };
     (
