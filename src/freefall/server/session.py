@@ -1387,8 +1387,10 @@ class Session:
                 hint = ""
                 if result.status == "timeout" or timed_out(result.error or ""):
                     hint = slow_local_hint(self.cfg, self.platform)
-                # Not when the user stopped it: they know where it was.
-                steps = self.steps_since(started) if result.status != "stopped" else []
+                # Not when the user stopped it: they know where it was. A task
+                # that stops by itself, after a refused step, gives a reason.
+                by_user = result.status == "stopped" and result.summary in (None, "", "stopped")
+                steps = [] if by_user else self.steps_since(started)
                 message = with_steps(message, hint, steps)
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
