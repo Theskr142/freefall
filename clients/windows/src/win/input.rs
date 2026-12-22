@@ -7,7 +7,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Input, NOT_RESPONDING};
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -50,6 +50,12 @@ pub struct WinInput {
 
 /// The keyboard is in a window of the app that Freefall did not act in.
 const OTHER_WINDOW: &str = "other_window";
+
+/// The app shows a web page and no field has the keyboard (`page_misses_keys`).
+const NO_FIELD: &str = "background_focus: nothing was typed; this app shows a web page and no field in it has the \
+     keyboard. Click the field first, or use Drive mode";
+/// How long a click in the page may take to give it the keyboard.
+const PAGE_FOCUS_WAIT: Duration = Duration::from_millis(500);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
@@ -214,6 +220,14 @@ fn ask_once(h: HWND, asked: &mut bool) -> Result<(), String> {
     } else {
         answered(h)
     }
+}
+
+/// Keys sent to `h` would be lost (`winlist::page_misses_keys`).
+fn misses_keys(h: HWND, clicked: isize) -> bool {
+    // SAFETY: plain queries; a stale handle gives null.
+    let root = |h| unsafe { GetAncestor(h, GA_ROOT) };
+    let clicked = if root(probe::hwnd(clicked)) == root(h) { clicked } else { 0 };
+    winlist::page_misses_keys(keyboard_of(h), clicked, &probe::is_page_window) && probe::shows_page(root(h))
 }
 
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
@@ -402,7 +416,17 @@ impl WinInput {
             self.works_in(main);
         }
         self.before_action(target);
-        focus_window(target, &self.used, self.clicked)
+        let until = Instant::now() + PAGE_FOCUS_WAIT;
+        loop {
+            let h = focus_window(target, &self.used, self.clicked)?;
+            if !misses_keys(h, self.clicked) {
+                return Ok(h);
+            }
+            if self.clicked == 0 || Instant::now() >= until {
+                return Err(NO_FIELD.into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn works_in(&mut self, main: isize) {
