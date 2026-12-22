@@ -1136,8 +1136,14 @@ fn only_the_open_button_is_called_open() {
                     t.ends_with(": list") && (dialog.is_empty() || t != "Size: list")
                 };
                 let list = table.iter().rfind(pressable).unwrap();
-                b.ax.act(target, list, &AxAction::Press).unwrap();
-                break;
+                match b.ax.act(target, list, &AxAction::Press) {
+                    // The dialog was still being laid out: look again.
+                    Err(e) if e == "stale_target" => {}
+                    done => {
+                        done.unwrap();
+                        break;
+                    }
+                }
             }
             assert!(Instant::now() < end, "{dialog}: {table:#?}");
             std::thread::sleep(Duration::from_millis(500));
