@@ -4,8 +4,9 @@
 # of a task, lose the brain during a task, run one more, then Quit.
 #
 # It runs without administrator rights, as people do (Freefall opens no app
-# with them): the tray and --open are started by a scheduled task with the
-# user's normal rights. No simulated input outside this check's own console.
+# with them). The hosted machine has only a full administrator, so the script
+# below gets a copy of its token without those rights, as Windows makes one at
+# sign-in elsewhere. No simulated input outside this check's own console.
 
 $JourneyLimited = @'
 param([string] $Bin, [string] $Dir)
@@ -81,6 +82,79 @@ function Invoke-Journey([string] $InstallDir) {
 [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] public static extern IntPtr Read(IntPtr hwnd, uint msg, IntPtr wp, System.Text.StringBuilder lp, uint flags, uint timeout, out IntPtr result);
 [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] public static extern IntPtr Send(IntPtr hwnd, uint msg, IntPtr wp, string lp, uint flags, uint timeout, out IntPtr result);
 "@
+  Add-Type -IgnoreWarnings -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FreefallJourneyLimited {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUPINFO {
+    public int cb; public string reserved, desktop, title;
+    public int x, y, width, height, columns, rows, fill, flags; public short show, reserved2;
+    public IntPtr reserved3, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+  [StructLayout(LayoutKind.Sequential)] struct LABEL { public IntPtr sid; public uint attributes; }
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SaferCreateLevel(uint scope, uint level, uint flags, out IntPtr handle, IntPtr reserved);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SaferComputeTokenFromLevel(IntPtr level, IntPtr token, out IntPtr limited, uint flags, IntPtr reserved);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint disable, IntPtr sids, uint delete, IntPtr privileges, uint restrict, IntPtr more, out IntPtr limited);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int size, out int needed);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int kind, IntPtr data, int size);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSidW(string text, out IntPtr sid);
+  [DllImport("advapi32.dll")] static extern int GetLengthSid(IntPtr sid);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr token, string app, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO start, out PROCESS_INFORMATION info);
+  static void Must(bool ok) { if (!ok) throw new Win32Exception(); }
+  static byte[] Read(IntPtr token, int kind, Action<IntPtr, int> use) {
+    int size;
+    GetTokenInformation(token, kind, IntPtr.Zero, 0, out size);
+    IntPtr data = Marshal.AllocHGlobal(size);
+    try {
+      Must(GetTokenInformation(token, kind, data, size, out size));
+      if (use != null) use(data, size);
+      byte[] copy = new byte[size];
+      Marshal.Copy(data, copy, 0, size);
+      return copy;
+    } finally { Marshal.FreeHGlobal(data); }
+  }
+  static bool Elevated(IntPtr token) { return BitConverter.ToInt32(Read(token, 20, null), 0) != 0; }
+  static void Medium(IntPtr token) {
+    LABEL label = new LABEL();
+    Must(ConvertStringSidToSidW("S-1-16-8192", out label.sid));
+    label.attributes = 0x20;
+    int size = Marshal.SizeOf(label);
+    IntPtr data = Marshal.AllocHGlobal(size);
+    Marshal.StructureToPtr(label, data, false);
+    Must(SetTokenInformation(token, 25, data, size + GetLengthSid(label.sid)));
+  }
+  public static string Start(string line, uint flags, out int pid) {
+    IntPtr own, level, safer, lua;
+    Must(OpenProcessToken(GetCurrentProcess(), 0xF01FF, out own));
+    Must(SaferCreateLevel(2, 0x20000, 1, out level, IntPtr.Zero));
+    Must(SaferComputeTokenFromLevel(level, own, out safer, 0, IntPtr.Zero));
+    Must(CreateRestrictedToken(own, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out lua));
+    // What it makes belongs to the user, who can open it: owner and default access.
+    foreach (int kind in new int[] { 4, 6 }) {
+      int which = kind;
+      Read(safer, kind, delegate(IntPtr data, int size) { Must(SetTokenInformation(lua, which, data, size)); });
+    }
+    Medium(safer);
+    Medium(lua);
+    string said = "administrator: this check " + Elevated(own) + ", its limited copy " + Elevated(lua) + ", the other kind " + Elevated(safer);
+    IntPtr token = !Elevated(lua) || Elevated(safer) ? lua : safer;
+    STARTUPINFO start = new STARTUPINFO();
+    start.cb = Marshal.SizeOf(start);
+    PROCESS_INFORMATION info;
+    Must(CreateProcessAsUserW(token, null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, null, ref start, out info));
+    CloseHandle(info.thread);
+    CloseHandle(info.process);
+    pid = info.pid;
+    return said;
+  }
+}
+"@
   $Zero = [IntPtr]::Zero
   $Command = 0x0111
 
@@ -155,7 +229,8 @@ function Invoke-Journey([string] $InstallDir) {
   }
 
   $Dir = [IO.Directory]::CreateTempSubdirectory("freefall-journey-").FullName
-  $Task = "Freefall journey check"
+  $LimitedPid = 0
+  $NotOpened = $null
   $TrayPid = 0
   $Window = $Zero
   $Log = $null
@@ -165,23 +240,25 @@ function Invoke-Journey([string] $InstallDir) {
     $Script = Join-Path $Dir "limited.ps1"
     [IO.File]::WriteAllText($Script, $JourneyLimited)
     [IO.File]::WriteAllText((Join-Path $Dir "reply.txt"), "done `"nothing`"")
-    $Action = New-ScheduledTaskAction -Execute (Get-Process -Id $PID).Path `
-      -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Bin `"$Bin`" -Dir `"$Dir`""
-    $Who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    $null = Register-ScheduledTask -TaskName $Task -Action $Action -Principal $Who -Force
-    Start-ScheduledTask -TaskName $Task
+    $Line = "`"$((Get-Process -Id $PID).Path)`" -NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Bin `"$Bin`" -Dir `"$Dir`""
+    Write-Host "journey: $([FreefallJourneyLimited]::Start($Line, 0x10, [ref]$LimitedPid))"  # its own console
 
     # 1. --open, answered in its console.
     $null = Wait-For "started tray" {
       if (Test-Path -LiteralPath (Join-Path $Dir "failed.txt")) { throw "journey: $(Get-Content -Raw (Join-Path $Dir 'failed.txt'))" }
+      if (-not (Get-Process -Id $LimitedPid -ErrorAction SilentlyContinue)) { throw "journey: the limited script ended early" }
       Test-Path -LiteralPath (Join-Path $Dir "tray.txt")
     } 90
     $Code = [int](Get-Content -LiteralPath (Join-Path $Dir "open-code.txt"))
     $Said = "$(Get-Content -Raw -LiteralPath (Join-Path $Dir 'open-err.txt'))$(Get-Content -Raw -LiteralPath (Join-Path $Dir 'open-out.txt'))".Trim()
     Write-Host "journey: --open Calculator ended with $Code and said: $Said"
-    if ($Code -ne 0) { throw "journey: --open failed" }
-    $null = Wait-For "Calculator after --open" { Get-Calculator }
-    Close-Calculator
+    if ($Code -eq 0) {
+      $null = Wait-For "Calculator after --open" { Get-Calculator }
+      Close-Calculator
+    } else {
+      # The rest still tells something; the check fails at the end.
+      $NotOpened = "journey: --open failed"
+    }
 
     # 2. The tray gets Ready.
     $TrayPid = [int](Get-Content -LiteralPath (Join-Path $Dir "tray.txt"))
@@ -193,28 +270,30 @@ function Invoke-Journey([string] $InstallDir) {
     Wait-Ready 90
     Write-Host "journey: Ready after $([Math]::Round($Timer.Elapsed.TotalSeconds, 1)) s"
 
-    # 3. Guide asks, and opens the app after OK.
-    $Guide = "open `"Calculator`"`n---`nsay `"Press 2, plus, 2.`"`ndone `"Showed how to add.`""
-    Start-Task "open Calculator and show me how to add" 2 $Guide
-    $Box = Wait-For "Guide's question" { $Of = Get-Clients; if ($Of) { Find-Box $Of } }
-    $Question = Read-Box $Box
-    Write-Host "journey: Guide asked: $Question"
-    if (-not $Question.StartsWith("Open Calculator from the Start menu?")) { throw "journey: another question" }
-    if (Get-Calculator) { throw "journey: Calculator opened before the answer" }
-    if (-not [FreefallJourney.Win]::PostMessageW($Box, $Command, [IntPtr]1, $Zero)) { throw "journey: could not press OK" }
-    $null = Wait-For "Calculator after OK" { Get-Calculator }
-    $null = Wait-For "end of the Guide task" { (Get-News).Contains("Done.") }
-    if (-not (Get-News).Contains("Press 2, plus, 2.")) { throw "journey: Guide did not go on after the app opened" }
-    Wait-Ready
-    Close-Calculator
+    if (-not $NotOpened) {
+      # 3. Guide asks, and opens the app after OK.
+      $Guide = "open `"Calculator`"`n---`nsay `"Press 2, plus, 2.`"`ndone `"Showed how to add.`""
+      Start-Task "open Calculator and show me how to add" 2 $Guide
+      $Box = Wait-For "Guide's question" { $Of = Get-Clients; if ($Of) { Find-Box $Of } }
+      $Question = Read-Box $Box
+      Write-Host "journey: Guide asked: $Question"
+      if (-not $Question.StartsWith("Open Calculator from the Start menu?")) { throw "journey: another question" }
+      if (Get-Calculator) { throw "journey: Calculator opened before the answer" }
+      if (-not [FreefallJourney.Win]::PostMessageW($Box, $Command, [IntPtr]1, $Zero)) { throw "journey: could not press OK" }
+      $null = Wait-For "Calculator after OK" { Get-Calculator }
+      $null = Wait-For "end of the Guide task" { (Get-News).Contains("Done.") }
+      if (-not (Get-News).Contains("Press 2, plus, 2.")) { throw "journey: Guide did not go on after the app opened" }
+      Wait-Ready
+      Close-Calculator
 
-    # 4. Stop while Guide asks: the question goes away and nothing opens.
-    Start-Task "open Calculator" 2 $Guide
-    $null = Wait-For "Guide's second question" { $Of = Get-Clients; if ($Of) { Find-Box $Of } }
-    Press 105
-    Assert-NoClient "after Stop during Guide's question"
-    Wait-Ready
-    if (Get-Calculator) { throw "journey: Calculator opened after Stop" }
+      # 4. Stop while Guide asks: the question goes away and nothing opens.
+      Start-Task "open Calculator" 2 $Guide
+      $null = Wait-For "Guide's second question" { $Of = Get-Clients; if ($Of) { Find-Box $Of } }
+      Press 105
+      Assert-NoClient "after Stop during Guide's question"
+      Wait-Ready
+      if (Get-Calculator) { throw "journey: Calculator opened after Stop" }
+    }
 
     # 5. Stop in the middle of a task.
     $Long = "say `"Working on it.`"`nwait 10000`nwait 10000`nwait 10000`ndone `"finished`""
@@ -251,6 +330,7 @@ function Invoke-Journey([string] $InstallDir) {
     $null = Wait-For "end of everything after Quit" {
       -not (Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase) })
     }
+    if ($NotOpened) { throw $NotOpened }
     Write-Host "journey: PASS"
   } finally {
     if ($null -eq $Log -and $Window -ne $Zero) {
@@ -258,7 +338,7 @@ function Invoke-Journey([string] $InstallDir) {
       Write-Host "journey: status '$(Get-Status)'"
     }
     if ($Log) { Write-Host "--- what the task window said ---`n$Log`n---" }
-    Unregister-ScheduledTask -TaskName $Task -Confirm:$false -ErrorAction SilentlyContinue
+    if ($LimitedPid) { Stop-Process -Id $LimitedPid -Force -ErrorAction SilentlyContinue }
     Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force -ErrorAction SilentlyContinue
     Get-Calculator | Stop-Process -Force -ErrorAction SilentlyContinue
