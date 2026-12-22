@@ -84,7 +84,8 @@ class AnthropicProvider:
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                name = ev.get("error", {}).get("type", "unknown")
+                raise ProviderError(f"Anthropic error: {name}", code=name, in_stream=True)
             elif kind == "message_stop":
                 self.timing.mark_done()
                 return

@@ -148,19 +148,33 @@ _ANTHROPIC_OVERLOADED = "Anthropic error: overloaded_error"
 def _overloaded(e: BaseException) -> bool:
     # Anthropic can also say it is overloaded inside a stream that began with
     # HTTP 200: an SSE error event of type overloaded_error, which the adapter
-    # raises with no status. Only that exact error: not a rate_limit_error or
-    # api_error event, not an HTTP error whose body names it (its status
-    # decides), and not another provider's 4xx event whose message quotes it
-    # (a relay can pass an Anthropic body through).
+    # raises with no status. Only that exact error: not an HTTP error whose
+    # body names it (its status decides), and not another provider's 4xx event
+    # whose message quotes it (a relay can pass an Anthropic body through).
     return isinstance(e, ProviderError) and _status(e) is None and str(e) == _ANTHROPIC_OVERLOADED
 
 
+# What OpenAI and Anthropic call a failure of their own, or a limit of requests
+# a minute, in an error event inside a stream.
+STREAM_CODES = {
+    "server_error": 500,
+    "server_is_overloaded": 503,
+    "rate_limit_exceeded": 429,
+    "slow_down": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "rate_limit_error": 429,
+}
+
+
 def stream_status(code: object) -> int | None:
-    """The status for an error event inside a stream that began with HTTP 200
-    (Gemini, Chat Completions servers such as OpenRouter): its numeric code,
-    only when that is a busy server's, a 5xx in BLIP_STATUS or 529. A 4xx, a
-    missing or a non-numeric code gives None, so the event stays unretried."""
-    return code if type(code) is int and code >= 500 and code in BLIP_STATUS else None
+    """The status for an error event inside a stream that began with HTTP 200:
+    its numeric code (Gemini, Chat Completions servers such as OpenRouter) when
+    that is in BLIP_STATUS, a busy server or a limit of requests, or its name
+    in STREAM_CODES. Any other code, name or none gives None: not retried."""
+    if isinstance(code, str):
+        return STREAM_CODES.get(code)
+    return code if type(code) is int and code in BLIP_STATUS else None
 
 
 def blip_delay(exc: BaseException) -> float | None:

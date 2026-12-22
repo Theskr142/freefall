@@ -160,6 +160,16 @@ BUSY_CASES = {
     "anthropic-http-503-control": (Anthropic, http(503), 2.0),  # unchanged
     "gemini-in-stream-503": (Gemini, stream(Gemini.error(503)), 1.0),
     "chat-in-stream-503": (Chat, stream(Chat.error(503)), 1.0),
+    # A limit of requests a minute, or the service's own failure, said inside the stream.
+    "anthropic-in-band-rate-limit": (Anthropic, stream(Anthropic.error("rate_limit_error")), 1.0),
+    "anthropic-in-band-api-error": (Anthropic, stream(Anthropic.error("api_error")), 1.0),
+    "gemini-in-stream-429": (Gemini, stream(Gemini.error(429, "RESOURCE_EXHAUSTED")), 1.0),
+    "chat-in-stream-429-naming-overloaded": (
+        Chat,
+        stream({"error": {"code": 429, "message": "Provider returned error: overloaded_error"}}),
+        1.0,
+    ),
+    "chat-in-stream-429-quoting-http-529": (Chat, stream(quoting(429, "HTTP 529")), 1.0),
 }
 
 
@@ -175,21 +185,17 @@ def test_a_busy_server_before_any_line_is_planned_once_more(monkeypatch, case):
 
 NOT_BUSY_CASES = {
     "anthropic-http-400": (Anthropic, http(400)),
-    "anthropic-in-band-rate-limit": (Anthropic, stream(Anthropic.error("rate_limit_error"))),
-    "anthropic-in-band-api-error": (Anthropic, stream(Anthropic.error("api_error"))),
     "gemini-in-stream-400": (Gemini, stream(Gemini.error(400, "INVALID_ARGUMENT"))),
-    "gemini-in-stream-429": (Gemini, stream(Gemini.error(429, "RESOURCE_EXHAUSTED"))),
     "gemini-in-stream-no-code": (Gemini, stream({"error": {"status": "UNAVAILABLE"}})),
     "chat-in-stream-400": (Chat, stream(Chat.error(400, "invalid_request_error"))),
     # A relay passing an Anthropic body through in a 4xx event: its code decides.
-    "chat-in-stream-429-naming-overloaded": (
+    "chat-in-stream-400-naming-overloaded": (
         Chat,
-        stream({"error": {"code": 429, "message": "Provider returned error: overloaded_error"}}),
+        stream({"error": {"code": 400, "message": "Provider returned error: overloaded_error"}}),
     ),
     # The event's code decides, not an "HTTP NNN" its message quotes.
     "chat-in-stream-400-quoting-http-529": (Chat, stream(quoting(400, "HTTP 529"))),
     "gemini-in-stream-400-quoting-http-529": (Gemini, stream(quoting(400, "HTTP 529", status="INVALID_ARGUMENT"))),
-    "chat-in-stream-429-quoting-http-529": (Chat, stream(quoting(429, "HTTP 529"))),
     "chat-in-stream-400-quoting-http-503": (Chat, stream(quoting(400, "HTTP 503"))),  # retried on main
     # With no code, or a null one, nothing in the event names a status: never its text.
     "chat-in-stream-no-code-quoting-http-529": (Chat, stream(quoting_without_code("HTTP 529"))),
@@ -313,6 +319,20 @@ def test_a_responses_event_quoting_a_status_is_not_taken_for_a_busy_server(monke
     assert blip_delay(error) is None and next_step(error) is None
 
 
+@pytest.mark.parametrize(
+    "event, wait",
+    [
+        ({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "synthetic"}}}, 1.0),
+        ({"type": "response.failed", "response": {"error": {"code": "rate_limit_exceeded"}}}, 1.0),
+        ({"type": "error", "code": "server_error", "message": "synthetic"}, 1.0),  # the code is on the event itself
+        ({"type": "response.failed", "response": {"error": {"code": "insufficient_quota"}}}, None),
+        ({"type": "error", "code": "invalid_prompt", "message": "server_error"}, None),
+    ],
+)
+def test_the_name_of_a_responses_error_decides(monkeypatch, event, wait):
+    assert blip_delay(responses_error(monkeypatch, event)) == wait
+
+
 def test_classification():
     from freefall.providers.base import stream_status  # new here
 
@@ -334,7 +354,7 @@ def test_classification():
         assert blip_delay(ProviderError(text)) is None and next_step(ProviderError(text)) is None
     # An in-stream event's code decides; text it quotes does not.
     quoted = "openai-compatible error: Invalid choice. Earlier HTTP 529 from previous provider."
-    for code in (400, 429, "503", None):
+    for code in (400, "503", None):
         assert blip_delay(ProviderError(quoted, code=code, in_stream=True)) is None
         assert next_step(ProviderError(quoted, code=code, in_stream=True)) is None
     assert blip_delay(ProviderError("Gemini error: UNAVAILABLE", code=503, in_stream=True)) == 1.0
@@ -346,7 +366,8 @@ def test_classification():
             codex_error("Codex turn failed", {"message": f"Earlier {status_text} from gateway"}, None)
         )
         assert blip_delay(quoted) is None and next_step(quoted) is None
-    # In a stream: only a busy server's code becomes a status.
-    assert [stream_status(c) for c in (500, 502, 503, 504, 529)] == [500, 502, 503, 504, 529]
-    for code in (400, 401, 403, 404, 429, 501, None, "503", 503.0, True):
+    # In a stream: only the code or name of a busy server or of a limit becomes a status.
+    assert [stream_status(c) for c in (429, 500, 502, 503, 504, 529)] == [429, 500, 502, 503, 504, 529]
+    assert [stream_status(c) for c in ("server_error", "rate_limit_exceeded", "api_error")] == [500, 429, 500]
+    for code in (400, 401, 402, 403, 404, 501, None, "503", 503.0, True, "insufficient_quota", "invalid_prompt"):
         assert stream_status(code) is None
