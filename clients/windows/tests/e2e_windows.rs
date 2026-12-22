@@ -1898,6 +1898,121 @@ fn the_element_table_says_what_is_switched_on() {
     assert_eq!(shown("Plain"), None);
 }
 
+/// Edge, Chrome and Firefox open the file dialog of a page from a second
+/// process of their own, for the page's window. It is in the picture and the
+/// list, and takes clicks and text, like a dialog of the app's own process.
+/// One that another program opened for that window stays out of all of them.
+#[test]
+fn a_file_dialog_from_a_helper_process_is_the_apps() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    win::init().unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_freefall-fixture"));
+    let dir = std::env::temp_dir().join(format!("freefall-file-dialog-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("holiday.txt");
+    std::fs::write(&file, "beach").unwrap();
+    let copy = dir.join("another-program.exe");
+    std::fs::copy(&exe, &copy).unwrap();
+
+    // The last one is opened for a window of another run of the same program,
+    // as a browser's other profile can be.
+    for (program, for_us, ours) in [(&exe, true, true), (&copy, true, false), (&exe, false, false)] {
+        let fx = fixture();
+        std::thread::sleep(Duration::from_millis(500));
+        let target = win::find_target("freefall-fixture").unwrap();
+        assert_eq!(target.pid, fx.pid);
+        let mut b = win::backends(Some(target), true).unwrap();
+        let of_target = || win::probe::windows().into_iter().filter(|(_, w)| w.owner == target);
+        let main = of_target().next().expect("its window").0;
+        let other = (!for_us).then(fixture);
+        let opened_for = other.as_ref().map_or(main, |o| {
+            let mut all = win::probe::raw_windows().into_iter();
+            all.find(|w| w.pid == o.pid && w.on_screen()).expect("its window").hwnd
+        });
+
+        let mut child = Command::new(program)
+            .arg(format!("--open-for={opened_for}"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = lines(&mut child);
+        let helper = Proc(child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let dialog = loop {
+            let mut all = win::probe::raw_windows().into_iter();
+            if let Some(w) = all.find(|w| w.pid == helper.0.id() && w.class == "#32770" && w.on_screen()) {
+                break w;
+            }
+            assert!(Instant::now() < deadline, "{program:?} opened no dialog");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        std::thread::sleep(Duration::from_secs(3)); // its list of files fills
+        assert_eq!(of_target().any(|(h, _)| h == dialog.hwnd), ours, "{program:?}");
+
+        let scope = CaptureScope::Private {
+            display: 1,
+            binding: target,
+            name: "freefall-fixture".into(),
+        };
+        let bounds = b.capture.display_bounds(1).unwrap();
+        let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+        let [x, y, w, h] = dialog.rect();
+        let [px, py, pw, ph] = plan.region;
+        let covered = px <= x && py <= y && px + pw >= x + w && py + ph >= y + h;
+        assert_eq!(covered, ours, "{program:?}: {:?} in {:?}", dialog.rect(), plan.region);
+        let frame = b.capture.grab(1, &plan).unwrap();
+        assert_eq!(frame.owner, Some(target));
+
+        let size = [plan.region[2] as u32, plan.region[3] as u32];
+        let tree = b.ax.tree(target, plan.region, size).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, size);
+        let field = table
+            .iter()
+            .find(|e| e.role == "field" && e.title.as_deref() == Some("File name:"));
+        assert_eq!(field.is_some(), ours, "{program:?}: {table:?}");
+        if !for_us {
+            continue; // our own window is not covered, so typing goes there
+        }
+
+        let path = vec![PlannedEvent::Unicode {
+            text: file.display().to_string(),
+        }];
+        let Some(field) = field else {
+            let typed = b.input.post(&path, Mode::Background, Some(target));
+            assert_eq!(typed, Err("off_target_window".into()));
+            continue;
+        };
+        let at = |start: f64, middle: i64| start + middle as f64;
+        let click = [
+            PlannedEvent::MouseMove {
+                x: at(plan.region[0], field.x + field.w / 2),
+                y: at(plan.region[1], field.y + field.h / 2),
+            },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        b.input.post(&click, Mode::Background, Some(target)).unwrap();
+        b.input.post(&path, Mode::Background, Some(target)).unwrap();
+        // Its list has "Open" buttons too, the one that closes it is the last.
+        let mut open = table.iter().filter(|e| e.role == "button");
+        let open = open.rfind(|e| e.title.as_deref() == Some("Open")).expect("Open");
+        b.ax.act(target, open, &AxAction::Press).unwrap();
+        let said = out.recv_timeout(Duration::from_secs(15)).unwrap();
+        let chosen = said.strip_prefix("chose ").expect("a chosen file");
+        // The dialog answers with the long form of a short name (RUNNER~1).
+        assert_eq!(
+            std::fs::canonicalize(chosen).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+        assert!(of_target().all(|(h, _)| h != dialog.hwnd), "it ends with the dialog");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);
 /// this drives the real input backend directly on the runner's desktop.
 #[test]
