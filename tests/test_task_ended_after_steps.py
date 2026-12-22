@@ -12,12 +12,13 @@ import pytest
 from freefall.brain import RunResult
 from freefall.config import Config
 from freefall.server.session import Session
+from freefall.types import Frame
 
 SAID = "Some steps already ran, so check the app before you ask again."
 CLICK = ("click", "click 340 330")
 
 
-def finish(end, ran=(), mode="background", before=()):
+def finish(end, ran=(), mode="background", before=(), unanswered=()):
     """What the user reads and what the next request hears when a task ends with `end`."""
 
     async def run():
@@ -29,6 +30,7 @@ def finish(end, ran=(), mode="background", before=()):
 
         async def fake_run(_):
             s.acted.extend((s.clock.now(), *line) for line in ran)
+            s.unanswered.extend((s.clock.now(), *line) for line in unanswered)
             if end == "time limit":
                 await asyncio.sleep(30)
             return end
@@ -60,6 +62,15 @@ def test_the_user_and_the_next_request_hear_that_steps_ran(name):
     said, history, notes = finish(end, [CLICK])
     assert said == [f"{message}. {SAID}"] and notes == said
     assert len(history) == 1 and history[0].startswith("these steps ran before it ended: click 340 330. not finished (")
+
+
+@pytest.mark.parametrize("name", ENDS)
+def test_a_step_without_an_answer_may_have_run(name):
+    end, message = ENDS[name]
+    said, history, _ = finish(end, unanswered=[CLICK])
+    assert said == [f"{message}. A step may already have run, so check the app before you ask again."]
+    assert history[0].startswith("these steps ran before it ended: click 340 330 (may have run). not finished (")
+    assert finish(end, [("press", "press return")], unanswered=[CLICK])[0] == [f"{message}. {SAID}"]
 
 
 @pytest.mark.parametrize("name", ENDS)
@@ -103,3 +114,40 @@ def test_a_finished_task_does_not_say_it():
 def test_a_long_reason_keeps_the_sentence():
     said, _, _ = finish(RunResult("error", error="x" * 900), [CLICK])
     assert len(said[0]) == 300 and said[0].endswith(SAID)
+
+
+@pytest.mark.parametrize(
+    "reply,steps",
+    [
+        ({"ok": True}, ["click 30 20"]),
+        ({"ok": False, "error": "refused"}, []),
+        (None, ["click 30 20 (may have run)"]),
+        ("cut off", ["click 30 20 (may have run)"]),
+    ],
+)
+def test_the_apps_answer_decides_what_counts(reply, steps):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=object())
+        s.emit = AsyncMock()
+        s.ring.push(Frame(b"\xff\xd8jpeg", 64, 40, s.clock.now()))
+        sent = asyncio.Event()
+
+        async def request(*args, **kwargs):
+            sent.set()
+            if reply == "cut off":  # the task's time limit ends the wait
+                await asyncio.sleep(30)
+            return reply
+
+        s.request = request
+        try:
+            act = asyncio.create_task(s.call("act", lines=["click 30 20"]))
+            await sent.wait()
+            if reply == "cut off":
+                act.cancel()
+            await asyncio.gather(act, return_exceptions=True)
+            s.mode = "background"  # sent in Dry-run above, which asks nothing but reports no steps
+            return s.steps_since(0)
+        finally:
+            await s.close()
+
+    assert asyncio.run(run()) == steps

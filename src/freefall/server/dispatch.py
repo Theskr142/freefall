@@ -369,7 +369,11 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb == "open":
             self.guide_opens += 1
             wait_s = guide_open.ACK_TIMEOUT_S
+        if cmd.verb in MUTATING:
+            s.unanswered.append((s.clock.now(), cmd.verb, cmd.raw))
         reply = await s.request(s.cmd_id, "computer.commands", wait_s, cmds=[item])
+        if cmd.verb in MUTATING and reply is not None:
+            s.unanswered.pop()  # it ran, or the app refused it
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
