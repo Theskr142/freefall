@@ -178,6 +178,37 @@ impl Look {
     }
 }
 
+/// What is on the row at `y`: this far above and below it, in frame pixels.
+const ROW: i64 = 24;
+/// A larger element is a page or a list, not the thing at a point.
+const MAX_THING: i64 = 200;
+
+/// Whether the row at a point reads as it did when the model saw it, with
+/// everything in its place: a bin icon looks the same in every row of a list.
+/// None: the app names nothing at the point, so only the picture can tell.
+pub(crate) fn same_row(then: &[AxElement], now: &[AxElement], [x, y]: [i64; 2]) -> Option<bool> {
+    let at = |e: &&AxElement| {
+        e.h <= MAX_THING && e.x <= x && x < e.x + e.w && e.y <= y && y < e.y + e.h && e.role != "document"
+    };
+    then.iter().find(at)?;
+    let row = |table: &[AxElement]| -> Vec<AxElement> {
+        let on_it = |e: &&AxElement| e.y - ROW <= y && y <= e.y + e.h + ROW;
+        table.iter().filter(on_it).cloned().collect()
+    };
+    let same = |(a, b): (&AxElement, &AxElement)| {
+        let words = |e: &AxElement| {
+            let names = [&e.title, &e.label, &e.placeholder, &e.id, &e.value, &e.dialog].map(Clone::clone);
+            (e.role.clone(), names, e.enabled)
+        };
+        words(a) == words(b)
+            && [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h]
+                .iter()
+                .all(|d| d.abs() <= 1)
+    };
+    let (then, now) = (row(then), row(now));
+    Some(then.len() == now.len() && then.iter().zip(&now).all(same))
+}
+
 struct Open {
     question: Question,
     cmd_id: String,

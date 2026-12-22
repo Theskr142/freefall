@@ -69,6 +69,14 @@ pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 /// Opens an app, a folder or a URL by name (the OS shell); returns how.
 pub type Opener = Box<dyn FnMut(&str) -> Result<String, String>>;
 
+/// The same number for the same picture: a frame of an unchanged screen has the same bytes.
+fn picture(jpeg: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    jpeg.hash(&mut h);
+    h.finish()
+}
+
 /// The brain's label while it waits for the answer to a question.
 const WAITING: &str = "Waiting for you";
 
@@ -162,9 +170,12 @@ pub struct Client<T: Transport> {
     /// mode the target's windows in it, by frame seq: pushed and dropped
     /// together with `frames`.
     frame_bounds: VecDeque<(u32, [f64; 4], Vec<[f64; 4]>)>,
+    /// A fingerprint of each kept frame's picture, by frame seq.
+    pictures: VecDeque<(u32, u64)>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
+    /// Each with the first frame it was sent for: it holds until the next one.
+    tables: VecDeque<(String, u32, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
@@ -213,6 +224,7 @@ impl<T: Transport> Client<T> {
             background_actions: 0,
             seq: 0,
             frame_bounds: VecDeque::new(),
+            pictures: VecDeque::new(),
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -476,6 +488,10 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
             self.frame_bounds.pop_front();
         }
+        self.pictures.push_back((seq, picture(&frame.jpeg)));
+        while self.pictures.len() > KEEP_FRAMES {
+            self.pictures.pop_front();
+        }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
@@ -486,7 +502,7 @@ impl<T: Transport> Client<T> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+            && let Some((table, ..)) = self.tables.back()
         {
             let table = table.clone();
             return self.send(
@@ -503,7 +519,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back((table.clone(), seq, elements.clone()));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
@@ -821,7 +837,7 @@ impl<T: Transport> Client<T> {
     /// The person said yes to what they saw. Look again: other words in the
     /// app's boxes or dialogs, or another control for a key, and nothing is
     /// sent. `stale_target` makes the brain plan, and ask, again. A click by
-    /// position and a numbered press check their place on their own too.
+    /// position (`same_place`) and a numbered press check the row they are on too.
     fn as_approved(&mut self, then: Look, line: &Line) -> Result<[Look; 2], String> {
         let now = self.look().map_err(|_| "stale_target")?;
         let place = line.is_element() || line.point().is_some();
@@ -829,6 +845,41 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         Ok([then, now])
+    }
+
+    /// A click by position the person said yes to: what is at the point must be
+    /// what the model saw there. The row it is on is read again, and where the
+    /// app names nothing at the point, its whole picture must be the same.
+    fn same_place(&mut self, seq: u32, m: Mapping, line: &Line) -> Result<(), String> {
+        const STALE: &str = "stale_target";
+        let target = self.binding().ok_or("no_target_app")?;
+        let mut points: Vec<[i64; 2]> = line.point().into_iter().map(|(x, y)| [x, y]).collect();
+        if let Line::Drag { x2, y2, .. } = *line {
+            points.push([x2, y2]);
+        }
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let then = self.tables.iter().rev().find(|(_, first, _)| *first <= seq);
+        let (.., then) = then.ok_or(STALE)?;
+        let rows: Vec<Option<bool>> = points.iter().map(|p| ask::same_row(then, &now, *p)).collect();
+        if rows.contains(&Some(false)) {
+            return Err(STALE.into());
+        }
+        if rows.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        let display = self.cfg.scope.display();
+        let bounds = self.b.capture.display_bounds(display).ok_or(STALE)?;
+        let windows = self.b.capture.windows();
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds, &windows).map_err(|_| STALE)?;
+        if plan.region != m.region {
+            return Err(STALE.into());
+        }
+        // Compared here and thrown away.
+        let frame = self.b.capture.grab(display, &plan)?;
+        let same = self.guard.allow(frame.owner, self.b.probe.as_ref())
+            && self.pictures.iter().any(|p| *p == (seq, picture(&frame.jpeg)));
+        if same { Ok(()) } else { Err(STALE.into()) }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -974,6 +1025,9 @@ impl<T: Transport> Client<T> {
         }
         if line.point().is_some() {
             self.frame_in_place(seq, &events)?;
+            if approved.is_some() {
+                self.same_place(seq, mapping, &line)?;
+            }
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => {
@@ -1092,12 +1146,12 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let (.., table) = self.tables.iter().find(|(t, ..)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (fresh, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -1116,12 +1170,14 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let current = fresh.iter().find(|e| same(e)).cloned().ok_or("stale_target")?;
         if let Some([then, now]) = approved {
             // A look-alike in another window, or the same button under other words.
             let at = m.to_global(current.x + current.w / 2, current.y + current.h / 2)?;
             let at = [at.0, at.1];
-            if current.dialog != el.dialog
+            let row = [current.x + current.w / 2, current.y + current.h / 2];
+            if ask::same_row(table, &fresh, row) == Some(false)
+                || current.dialog != el.dialog
                 || privacy::window_at(&then.windows, at) != privacy::window_at(&now.windows, at)
             {
                 return Err("stale_target".into());

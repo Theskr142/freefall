@@ -24,8 +24,8 @@ const APP: TargetBinding = TargetBinding {
 const T: Duration = Duration::from_millis(200);
 const WINDOW: [f64; 4] = [100.0, 100.0, 800.0, 500.0];
 
-/// The fake display, with app windows a test can move.
-struct Windows(fakes::FakeCapture, Rc<RefCell<Vec<[f64; 4]>>>);
+/// The fake display, with app windows a test can move and a picture it can change.
+struct Windows(fakes::FakeCapture, Rc<RefCell<Vec<[f64; 4]>>>, Rc<RefCell<u8>>);
 
 impl Capture for Windows {
     fn displays(&self) -> Vec<DisplayInfo> {
@@ -43,7 +43,9 @@ impl Capture for Windows {
         self.1.borrow().iter().map(window).collect()
     }
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        self.0.grab(display, plan)
+        let mut frame = self.0.grab(display, plan)?;
+        frame.jpeg.push(*self.2.borrow());
+        Ok(frame)
     }
 }
 
@@ -53,6 +55,7 @@ struct Chat {
     brain: MemTransport,
     h: FakeHandles,
     windows: Rc<RefCell<Vec<[f64; 4]>>>,
+    picture: Rc<RefCell<u8>>,
     esc: Rc<RefCell<Vec<UserEvent>>>,
 }
 
@@ -82,11 +85,12 @@ fn start(mode: Mode) -> Chat {
     let (end, mut brain) = mem_pair();
     let (mut backends, h) = fakes::backends(Some(APP));
     let windows = Rc::new(RefCell::new(vec![WINDOW]));
+    let picture = Rc::new(RefCell::new(0));
     let capture = fakes::FakeCapture {
         owner: Some(APP),
         ..Default::default()
     };
-    backends.capture = Box::new(Windows(capture, windows.clone()));
+    backends.capture = Box::new(Windows(capture, windows.clone(), picture.clone()));
     *h.tree.borrow_mut() = chat();
     *h.focus.borrow_mut() = Some(7);
     let mut cfg = ClientConfig::new("freefall-windows/0.1");
@@ -112,6 +116,7 @@ fn start(mode: Mode) -> Chat {
         brain,
         h,
         windows,
+        picture,
         esc,
     };
     chat.sent();
@@ -452,6 +457,93 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
     s.windows.borrow_mut().clear();
     assert_eq!(s.run("c1", "press #1"), "stale_target");
     assert_eq!(s.done(), 0);
+}
+
+#[test]
+fn a_click_by_position_needs_its_row_or_the_picture_as_the_model_saw_them() {
+    // A bin icon without a name in every row of a list.
+    let list = |names: [&str; 3]| -> Vec<AxNode> {
+        (0..3)
+            .flat_map(|i| {
+                let y = 100 + 100 * i as i64;
+                let icon = AxNode {
+                    title: None,
+                    ..node("button", "", [900, y, 30, 30])
+                };
+                [node("text", names[i], [100, y, 400, 30]), icon]
+            })
+            .collect()
+    };
+    let bin = "click 915 215";
+    type Case<'a> = (&'a str, [&'a str; 3], &'a str, bool, &'a str);
+    let cases: [Case; 7] = [
+        ("nothing changed", ["a", "b", "c"], bin, false, "ok"),
+        ("only the picture: the row is read", ["a", "b", "c"], bin, true, "ok"),
+        ("another row", ["a", "b", "d"], bin, false, "ok"),
+        ("this row", ["a", "c", "d"], bin, false, "stale_target"),
+        // Nothing has a name or a place there: the whole picture counts.
+        ("no element", ["a", "b", "c"], "click 700 700", false, "ok"),
+        (
+            "no element, new picture",
+            ["a", "b", "c"],
+            "click 700 700",
+            true,
+            "stale_target",
+        ),
+        (
+            "a drag into the changed row",
+            ["a", "c", "d"],
+            "drag 915 115 915 215",
+            false,
+            "stale_target",
+        ),
+    ];
+    for (what, names, line, new_picture, want) in cases {
+        let mut s = start(Mode::Background);
+        *s.h.tree.borrow_mut() = list(["a", "b", "c"]);
+        assert!(s.c.capture_once().unwrap());
+        // It changes while the model thinks, so the person already sees it.
+        *s.h.tree.borrow_mut() = list(names);
+        *s.picture.borrow_mut() = u8::from(new_picture);
+        assert!(s.c.capture_once().unwrap());
+        s.ask("c1");
+        s.c.answer("kc1", true).unwrap();
+        s.sent();
+        s.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c1", "line": line, "frame_seq": 2, "mode": "background"}]}),
+        );
+        let sent = s.sent();
+        assert_eq!(
+            sent[0].1["results"][0]["error"].as_str().unwrap_or("ok"),
+            want,
+            "{what}"
+        );
+        assert_eq!(s.done() > 0, want == "ok", "{what}");
+    }
+}
+
+#[test]
+fn a_numbered_press_needs_its_row_as_the_model_saw_it() {
+    for (name, want) in [("Report 1", "ok"), ("Report 2", "stale_target")] {
+        let mut s = start(Mode::Background);
+        // On the row of Send, which is `#1` in both tables.
+        let row = |name: &str| node("text", name, [100, 305, 300, 20]);
+        s.h.tree.borrow_mut().push(row("Report 1"));
+        assert!(s.c.capture_once().unwrap());
+        *s.h.tree.borrow_mut().last_mut().unwrap() = row(name);
+        s.ask("c1");
+        s.c.answer("kc1", true).unwrap();
+        s.sent();
+        s.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c1", "line": "press #1", "frame_seq": 2, "mode": "background",
+                             "element": {"table": "t2", "n": 1}}]}),
+        );
+        let sent = s.sent();
+        assert_eq!(sent[0].1["results"][0]["error"].as_str().unwrap_or("ok"), want);
+        assert_eq!(s.done(), usize::from(want == "ok"));
+    }
 }
 
 #[test]

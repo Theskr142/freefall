@@ -145,7 +145,8 @@ pub fn plan_capture(
     })
 }
 
-/// The topmost of `windows` (topmost first, as the OS lists them) at a point.
+/// The first of `windows` at a point: the topmost one where the OS lists
+/// windows topmost first, as Windows does. X11 lists them the other way round.
 pub(crate) fn window_at(windows: &[[f64; 4]], [x, y]: [f64; 2]) -> Option<&[f64; 4]> {
     windows
         .iter()
