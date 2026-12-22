@@ -316,7 +316,7 @@ fn live_ends_when_the_shared_app_has_closed() {
     let args = ["--live", "--voice-file", file, "--private", "app", "--seconds", "20"];
     for (crashed, told) in [
         (false, "The app you shared has closed."),
-        (true, "The app you shared crashed, so the request is not finished."),
+        (true, "The app you shared crashed, so the request may not be finished."),
     ] {
         let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
         handles.crashed.set(crashed);
