@@ -82,6 +82,43 @@ def test_a_click_where_another_window_is_in_front_is_told_to_the_model():
     asyncio.run(run())
 
 
+def test_no_new_picture_after_a_refused_click_ends_the_task():
+    """The screen the model knows may be older than the half of the click that went out."""
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
+            asked = []
+            work = asyncio.create_task(planner(s, asked=asked).run("press the button"))
+            await refuse_first(ws, "click 10 10", "off_target_window")
+            result = await asyncio.wait_for(work, 8)
+            assert result.status == "stopped" and result.summary == "no fresh frame"
+            assert len(asked) == 1
+
+    asyncio.run(run())
+
+
+def test_a_click_that_ran_after_a_refusal_is_a_plain_repeat_again():
+    """Refused, then taken, then written once more on a still screen: that last one is skipped, no refusal."""
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
+            b = planner(s)
+            b.provider.scripts = ["click 10 10\n", "click 10 10\n", 'click 10 10\ndone "ok"\n']
+            b.cfg.max_turns = 3
+            work = asyncio.create_task(b.run("press the button"))
+            await refuse_first(ws, "click 10 10", "off_target_window")
+            await asyncio.sleep(0.1)
+            await picture(ws, 18)
+            await answer(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await picture(ws, 19)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "ok"'
+            await answer(ws, last)
+            assert (await asyncio.wait_for(work, 12)).summary != "command failed or denied"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("line", ['type "hello"', "press down"])
 def test_keys_refused_for_another_window_did_not_run(line):
     """The app looks once, before the first key."""
