@@ -330,8 +330,11 @@ def too_long(exc: BaseException) -> bool:
     """The model server refused the request because it does not fit in the
     model's context. Ollama gives a model 4,096 tokens on a PC with less than
     24 GB of graphics memory, and one app's picture and controls can need
-    more. Any other bad request is not this."""
-    return any(isinstance(e, ProviderError) and _status(e) == 400 and _NO_ROOM.search(str(e)) for e in _chain(exc))
+    more. Any other bad request is not this. LM Studio says it in an error
+    event of a stream that began with HTTP 200, so there is no status."""
+    return any(
+        isinstance(e, ProviderError) and _status(e) in (400, None) and _NO_ROOM.search(str(e)) for e in _chain(exc)
+    )
 
 
 # How servers refuse a picture for a model that reads text only: OpenRouter,
