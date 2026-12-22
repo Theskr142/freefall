@@ -15,6 +15,7 @@ import time
 import pytest
 
 from freefall.brain import loop
+from freefall.elements import ElementStore, parse_table
 from freefall.types import Frame
 from test_brain import DISPLAY, FakeDecider, make
 
@@ -97,6 +98,27 @@ def test_a_change_the_planner_saw_does_not_drop_its_press():
     asyncio.run(brain.run("next, then finish"))
     assert [p[0] for p in pressed] == ["click 300 200", "click 500 400"]
     assert not any("did not run" in told(provider, i) for i in range(1, len(provider.calls)))
+
+
+@pytest.mark.parametrize("line", ["wait 50\n", 'say "one moment"\nwait 50\n', "inspect 200 150 200 100\n"])
+def test_a_turn_that_only_waits_does_not_forget_the_press(line):
+    brain, provider, pressed = app([PRESS, line, PRESS, 'done "sent"\n'], answers=0.6, app_response_timeout_s=0.2)
+    asyncio.run(brain.run("send the reply"))
+    assert len(pressed) == 1 and "did not run: the screen changed" in told(provider, 3)
+
+
+def test_an_answer_seen_while_waiting_holds_nothing_back():
+    script = [PRESS, "wait 300\n", "click 500 400\n", 'done "ok"\n']
+    brain, _, pressed = app(script, answers=0.35, app_response_timeout_s=0.3)
+    asyncio.run(brain.run("next, then finish"))
+    assert len(pressed) == 2 and pressed[1][1] - pressed[0][1] < 1.0  # held back it would be 1.2 s
+
+
+def test_a_press_long_after_a_quiet_one_is_not_dropped():
+    # The first press is over. What changes now, like a clock, is no answer to it.
+    brain, _, pressed = app([PRESS, "wait 500\n", PRESS, 'done "ok"\n'], answers=1.0, think=0.25)
+    asyncio.run(brain.run("press it again later"))
+    assert len(pressed) == 2
 
 
 def test_typing_after_a_quiet_click_does_not_wait_and_its_return_runs(monkeypatch):
@@ -204,6 +226,123 @@ def test_a_stop_ends_the_wait(monkeypatch, how):
     result, took = asyncio.run(run())
     assert took < 5.0 and len(pressed) == 1  # the wait alone would take 40 s
     assert result.status == ("stopped" if how == "stop" else "done")
+
+
+@pytest.mark.parametrize(
+    ("line", "pages", "runs"), [(PRESS, 0, 2), (PRESS, 1, 3), (PRESS, 3, 5), ('type "hi"\n', 9, 2)]
+)
+def test_next_counts_as_working_when_its_page_shows_a_turn_later(line, pages, runs):
+    """A wizard's Next, with each page showing only while the planner waits. After the last page the button does
+    nothing, and it is pressed twice more and not a third time, as before. A text is typed twice at most, although
+    each copy changes the screen."""
+    brain, _, _ = app([line, "wait 10\n"] * 9, app_response_timeout_s=0.01, max_turns=18)
+    execute, shown, ran = brain.executor.execute, [], []
+
+    async def later(cmd, frame):
+        res = await execute(cmd, frame)
+        ran.extend([1] * (cmd.verb != "wait"))
+        if cmd.verb == "wait" and len(shown) < pages:
+            shown.append(b"\xff\xd8page%d" % len(shown))
+            brain.ring.push(Frame(shown[-1], 1280, 831, brain.clock.now(), display=DISPLAY))
+        return res
+
+    brain.executor.execute = later
+    result = asyncio.run(brain.run("finish the setup"))
+    assert (result.status, len(ran)) == ("stuck", runs)
+
+
+@pytest.mark.parametrize(("turn", "presses"), [(3, 3), (99, 2)])
+def test_a_page_that_shows_while_the_third_next_is_written_counts(turn, presses):
+    """The second press was judged a moment before its page came. The third was written for the page before it and does
+    not run, the fourth does. When no page comes, there is no third press."""
+    brain, provider, pressed = app([PRESS] * 4 + ['done "ok"\n'], app_response_timeout_s=0.01)
+    stream = provider.stream
+
+    async def writes(*a, **kw):
+        if len(provider.calls) + 1 == turn:
+            brain.ring.push(Frame(b"\xff\xd8page", 1280, 831, brain.clock.now(), display=DISPLAY))
+        async for chunk in stream(*a, **kw):
+            yield chunk
+
+    provider.stream = writes
+    result = asyncio.run(brain.run("finish the setup"))
+    assert (len(pressed), result.status) == (presses, "done" if turn == 3 else "stuck")
+
+
+def form(script, answers, chat=False, readable=True):
+    """An app with a field and a button Add. Typed text shows at once, the entry `answers` seconds after the press.
+    A `chat` empties its field then, and its long list of controls does not reach the new entry."""
+    brain, provider, pressed = app(script)
+    brain.elements, state = ElementStore(), dict(value="", entries=[])
+
+    def show():
+        rows = [("field", "Entry", state["value"] if readable else None), ("button", "Add", None)]
+        rows += [("text", entry, None) for entry in state["entries"] if not chat]
+        brain.ring.push(Frame(repr((rows, state)).encode(), 1280, 831, brain.clock.now(), display=DISPLAY))
+        table = [
+            dict(n=n, role=r, title=t, value=v, x=100 * n, y=180, w=90, h=40) for n, (r, t, v) in enumerate(rows, 1)
+        ]
+        seq = brain.ring.newest().seq
+        brain.elements.put(parse_table(dict(table=f"t{seq}", frame_seq=seq, frame=[1280, 831], elements=table)))
+
+    def add():
+        state["entries"].append(state["value"])
+        state["value"] = "" if chat else state["value"]
+        show()
+
+    execute = brain.executor.execute
+
+    async def live(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "type":
+            state["value"] = cmd.args["text"]
+            asyncio.get_running_loop().call_later(0.02, show)
+        elif cmd.verb in ("click", "press"):
+            asyncio.get_running_loop().call_later(answers, add)
+        return res
+
+    brain.executor.execute = live
+    show()
+    return brain, provider, state
+
+
+SAME = "the listed controls are the same as before, apart from your text"
+
+
+@pytest.mark.parametrize("line", ["click 240 200\n", "press return\n"])
+def test_typed_text_is_not_the_answer_to_the_press_after_it(line):
+    brain, provider, state = form(['type "milk"\n' + line, line, 'done "added"\n'], answers=0.3)
+    result = asyncio.run(brain.run("put milk on the list"))
+    assert result.status == "done" and state["entries"] == ["milk"]
+    assert SAME in told(provider, 1) and "did not run: the screen changed" in told(provider, 2)
+
+
+def test_nor_after_a_turn_that_only_waits():
+    script = ['type "milk"\nclick 240 200\n', "wait 50\n", "click 240 200\n", "wait 500\n"]
+    brain, _, state = form([*script, 'done "added"\n'], answers=0.3)
+    asyncio.run(brain.run("put milk on the list"))
+    assert state["entries"] == ["milk"]
+
+
+def test_an_entry_that_shows_at_once_holds_nothing_back(monkeypatch):
+    monkeypatch.setattr(loop, "SLOW_APP_S", 60.0)
+    brain, provider, state = form(['type "milk"\nclick 240 200\n', 'click 240 200\ndone "added"\n'], answers=0.0)
+    start = time.monotonic()
+    asyncio.run(brain.run("put milk on the list twice"))
+    assert state["entries"] == ["milk", "milk"] and time.monotonic() - start < 2.0
+    assert SAME not in told(provider, 1)
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_chat_that_took_the_message_holds_nothing_back(monkeypatch, readable):
+    """Unless the client cannot read the field: then an app that is only slow looks the same."""
+    monkeypatch.setattr(loop, "SLOW_APP_S", 60.0 if readable else 0.5)
+    script = ['type "on my way"\nclick 240 200\n', "click 40 200\n", 'done "sent"\n']
+    brain, provider, state = form(script, answers=0.0, chat=True, readable=readable)
+    start = time.monotonic()
+    asyncio.run(brain.run("tell them I am on my way"))
+    assert state["entries"][0] == "on my way" and time.monotonic() - start < 3.0
+    assert (SAME in told(provider, 1)) != readable
 
 
 def test_done_after_a_quiet_press_is_not_called_a_failure():
