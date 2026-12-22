@@ -32,7 +32,8 @@ def heard_speech(pcm: bytes, rate: int) -> bool:
 
 
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
-_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+# A digit between ( ) or * * is something that was said: "(212) 555-0100", "5 * 3 * 2".
+_TAGS = re.compile(r"\[[^\]]*\]|\([^()\d]*\)|\*[^*\d]*\*|[♪♫]+")
 
 
 def clean_transcript(text: str) -> str:
