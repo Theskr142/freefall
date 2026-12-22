@@ -580,6 +580,12 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         }
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
+            // The field can change again between the fresh UIA tree and this final read.
+            if let Some(before) = &e.value
+                && *before != clip_value(current)
+            {
+                return Err("stale_target".into());
+            }
             UiaAct::SetValue(format!("{current}{}", crlf(text)))
         }
         AxAction::Replace(text) if p.value => {
@@ -1091,6 +1097,27 @@ mod tests {
         assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
         assert_eq!(found(&[b]), None, "only the other window is left");
         assert_eq!(found(&[window]), None, "a read without a window handle");
+    }
+
+    #[test]
+    fn insert_rechecks_the_visible_value_before_appending() {
+        let (mut window, _) = fixture();
+        let field = &mut window.children[1];
+        let insert = AxAction::Insert("0".into());
+        field.value = Some("1".into());
+        assert_eq!(plan_act(field, &insert, Some("10"), true).unwrap_err(), "stale_target");
+        assert_eq!(
+            plan_act(field, &insert, Some("1"), true),
+            Ok(UiaAct::SetValue("10".into()))
+        );
+
+        // The table clips by character. Append to the full text, including the unseen suffix.
+        let long = "é".repeat(MAX_VALUE_CHARS + 1);
+        field.value = Some(clip_value(&long));
+        assert_eq!(
+            plan_act(field, &insert, Some(&long), false),
+            Ok(UiaAct::SetValue(format!("{long}0")))
+        );
     }
 
     #[test]
