@@ -328,11 +328,11 @@ def too_long(exc: BaseException) -> bool:
 
 
 # How servers refuse a picture for a model that reads text only: OpenRouter,
-# OpenAI, DeepSeek, Ollama, llama.cpp, vLLM.
+# OpenAI, DeepSeek, Ollama, llama.cpp, vLLM, LM Studio.
 _NO_PICTURES = re.compile(
     r"(?:support|missing data required for) image input|image input is not supported|"
     r"image_url\W{1,3}is (?:not|only) supported|unknown variant \W?image_url|"
-    r"at most 0 image|not a multimodal model",
+    r"at most 0 image|not a multimodal model|not support images(?=[.,;\"]|$)|image inputs are not supported",
     re.I,
 )
 

@@ -34,6 +34,9 @@ REFUSALS = {
     ),
     "vLLM": (400, "At most 0 image(s) may be provided in one request."),
     "vLLM, older": (400, "some-org/some-model is not a multimodal model"),
+    # The words in LM Studio's own window (lmstudio-bug-tracker #362); its API was not seen.
+    "LM Studio": (400, "Model does not support images. Please use a model that does."),
+    "another gateway": (400, "Image inputs are not supported by this model"),
 }
 
 
@@ -79,6 +82,8 @@ def test_another_missing_model_still_says_where_the_name_is_set():
         "At most 10 image(s) may be provided in one request.",
         "Unsupported image format",
         "Could not process image",
+        "This endpoint does not support images larger than 20 MB",
+        "This model does not support images in GIF format",
     ],
 )
 def test_a_model_that_takes_images_is_not_called_blind(message):
