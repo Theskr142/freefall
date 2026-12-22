@@ -309,12 +309,16 @@ fn private_background_session_types_and_presses_through_ui_automation() {
 
 /// A text set through UI Automation shows up in a drop-down and in a box with
 /// several lines, but their program is not told and goes on with the old one.
+/// Return after the text goes to the same box.
 #[test]
 fn a_program_hears_of_the_text_typed_by_number() {
     if !enabled() {
         return;
     }
+    use freefall_client_core::plan::PlannedEvent;
     const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return') } }; \
         $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text.Replace([string][char]13, '')) }; \
         foreach ($n in 'Drop','Lines','Line','Short','Full','Number') { \
             $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
@@ -322,7 +326,7 @@ fn a_program_hears_of_the_text_typed_by_number() {
                 else { New-Object Windows.Forms.TextBox }; \
             if ($n -eq 'Lines') { $c.Multiline = $true; $c.Height = 50 }; \
             if ($n -in 'Short','Full') { $c.MaxLength = 4 }; if ($n -eq 'Full') { $c.Text = 'shopping' }; \
-            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
         $f.Height = 400; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
     win::init().unwrap();
     let mut child = Command::new("powershell")
@@ -366,8 +370,83 @@ fn a_program_hears_of_the_text_typed_by_number() {
         if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
             wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
         }
+        let key = || "return".to_string();
+        let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+        let posted = b.input.post(&press, Mode::Background, Some(target));
+        let heard = out.recv_timeout(Duration::from_secs(5)).ok();
+        if heard != Some(format!("{name}: Return")) {
+            wrong.push(format!("Return after {name}: posted {posted:?}, heard {heard:?}"));
+        }
+    }
+    // A dialog opens after the list was read and switches the form off: nothing
+    // is typed, and the task looks again.
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let line = table.iter().find(|e| e.title.as_deref() == Some("Line")).unwrap();
+    let windows = win::probe::windows();
+    let form = windows.iter().find(|(_, w)| w.owner == target).unwrap().0;
+    // SAFETY: the test's own form.
+    let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::probe::hwnd(form), false) };
+    let said = b.ax.act(target, line, &AxAction::Insert("x".into()));
+    let heard = out.recv_timeout(Duration::from_secs(1)).ok();
+    if said != Err("stale_target".into()) || heard.is_some() {
+        wrong.push(format!("switched off: said {said:?}, heard {heard:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same in a search, with another app in front. "Chat" had the keyboard.
+/// Tab goes on from the box that got the text.
+#[test]
+fn return_reaches_the_search_box_behind_another_app() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return ' + $this.Text) } }; \
+        foreach ($n in 'Chat','Search','City') { $c = New-Object Windows.Forms.TextBox; $c.AccessibleName = $n; \
+            $c.Top = $y; $y += 60; $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
+        $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+    let _in_front = fixture();
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let search = |e: &&AxElement| e.role == "field" && e.title.as_deref() == Some("Search");
+    let search = table.iter().find(search).unwrap_or_else(|| panic!("{table:?}"));
+    let typed = b.ax.act(target, search, &AxAction::Insert("invoice".into()));
+    assert_eq!(typed, Ok("ax-value"));
+    let key = || "return".to_string();
+    let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+    b.input.post(&press, Mode::Background, Some(target)).unwrap();
+    let heard = out.recv_timeout(Duration::from_secs(5));
+    assert_eq!(heard.as_deref(), Ok("Search: Return invoice"));
+    let tab = || "tab".to_string();
+    let next = [PlannedEvent::KeyDown { key: tab() }, PlannedEvent::KeyUp { key: tab() }];
+    let berlin = [PlannedEvent::Unicode { text: "Berlin".into() }];
+    for keys in [&next[..], &berlin, &press] {
+        b.input.post(keys, Mode::Background, Some(target)).unwrap();
+    }
+    let heard = out.recv_timeout(Duration::from_secs(5));
+    assert_eq!(heard.as_deref(), Ok("City: Return Berlin"));
 }
 
 /// "Save this as ..." went over the old file: the dialog showed the new name

@@ -30,8 +30,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SMTO_NORMAL, SendMessageTimeoutW,
-    WM_GETTEXT, WM_GETTEXTLENGTH,
+    EnumChildWindows, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE, GetAncestor, GetForegroundWindow,
+    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SMTO_NORMAL,
+    SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::{BOOL, BSTR};
 
@@ -133,6 +134,48 @@ unsafe fn edit_box(e: &IUIAutomationElement, target: TargetBinding) -> Option<HW
                     })
             })
     }
+}
+
+/// The keyboard is in this box.
+fn has_keyboard(h: HWND) -> bool {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries into our own struct; a stale handle fails.
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) }.is_ok() && gui.hwndFocus == h
+}
+
+/// The window of this box is in front, or one that belongs to it.
+fn in_front(h: HWND) -> bool {
+    // SAFETY: plain queries; a stale handle gives null.
+    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == GetAncestor(h, GA_ROOTOWNER) }
+}
+
+/// Gives a box the keyboard, as UI Automation does before it sets a text: the
+/// next key, often Return, is meant for this box. While a dialog is open its
+/// app switches the window behind it off, and a box there gets nothing: a new
+/// picture shows the dialog.
+unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), String> {
+    // SAFETY: plain queries; a stale handle is off.
+    if !unsafe { IsWindowEnabled(GetAncestor(field, GA_ROOT)) }.as_bool() {
+        return Err("stale_target".into());
+    }
+    if has_keyboard(field) {
+        return Ok(());
+    }
+    // SAFETY: a live element of the target.
+    let _ = unsafe { live.SetFocus() };
+    for _ in 0..10 {
+        if has_keyboard(field) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if in_front(field) {
+        return Err("stale_target".into());
+    }
+    Ok(())
 }
 
 /// Puts a text into a classic edit box the way typing does. A text set through
@@ -382,6 +425,7 @@ impl Accessibility for WinAx {
             if let UiaAct::SetValue(text) = &act
                 && let Some(field) = edit_box(&live, target).filter(|h| probe::pid_of(*h) == target.pid)
             {
+                give_keyboard(&live, field)?;
                 return replace_text(field, text).map(|()| act.via());
             }
             match &act {
