@@ -36,7 +36,10 @@ Clocks, all on the client, measured from the end of speech (the last voiced
 The end of speech is found with an energy endpoint (audio/vad.py, the
 hands-free path) run over the same chunks the client sends. `--endpoint
 release:MS` instead releases the talk keys MS after the end of speech, the
-push-to-talk path.
+push-to-talk path. A detector that cuts off speech or never fires within
+the five-second tail fails the run (cut_off or no_end) before transcription.
+The table uses every observed event time, including events before a failure.
+The success column counts completed tasks that also passed the fixture check.
 
 Every random choice (simulated latency jitter, background noise) comes from
 `--seed`, so two runs of the same command and brain print the same table up to
@@ -320,6 +323,15 @@ def mix_noise(pcm: bytes, rng: random.Random) -> bytes:
     return array.array("h", (max(-32768, min(32767, x + y)) for x, y in zip(a, n, strict=True))).tobytes()
 
 
+def release_samples(spec: str) -> int:
+    """How much audio to capture after the last voiced sample in push-to-talk mode."""
+    kind, _, value = spec.partition(":")
+    ms = float(value)
+    if kind != "release" or ms < 0:
+        raise ValueError(spec)
+    return round(ms * RATE / 1000)
+
+
 def make_endpointer(spec: str):
     """A callable fed each sent chunk; True once the utterance has ended."""
     if spec.startswith("release:"):
@@ -432,7 +444,9 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
 
     fx = BenchFixture()
     fx.busy = args.busy_screen
-    t0 = time.monotonic()
+    # Use a high-resolution monotonic clock even on older Windows Pythons.
+    clock = time.perf_counter
+    t0 = clock()
     seq = 0
     marks: dict[str, float] = {}
     said: list[str] = []
@@ -442,14 +456,12 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
     done = asyncio.Event()
 
     def mark(key: str) -> None:
-        marks.setdefault(key, time.monotonic())
+        marks.setdefault(key, clock())
 
     async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20) as ws:
 
         async def event(kind, **data):
-            await ws.send(
-                json.dumps(dict(type=kind, id=uuid.uuid4().hex, session="", ts=time.monotonic() - t0, data=data))
-            )
+            await ws.send(json.dumps(dict(type=kind, id=uuid.uuid4().hex, session="", ts=clock() - t0, data=data)))
 
         last_table: list = [None, None]
 
@@ -465,7 +477,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         async def frame(changed):
             nonlocal seq
             seq += 1
-            await ws.send(HEADER.pack(1, time.monotonic() - t0, seq) + fx.render())
+            await ws.send(HEADER.pack(1, clock() - t0, seq) + fx.render())
             await event("media.frame.meta", seq=seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed)
             spawn(send_table(seq))
 
@@ -502,26 +514,35 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         async def speak():
             """Stream the request in real time, then end it like the client would."""
             await asyncio.sleep(0.3)
-            step = int(RATE * CHUNK_S) * 2
+            step = int(RATE * CHUNK_S)
             endpoint = make_endpointer(args.endpoint)
-            release_s = speech_end_s + float(args.endpoint.split(":", 1)[1]) / 1000 if endpoint is None else None
-            start = time.monotonic()
+            voiced = round(speech_end_s * RATE)
+            samples = len(pcm) // 2
+            limit = samples + 5 * RATE if endpoint is not None else voiced + release_samples(args.endpoint)
+            tail = noise(step, rng)
+            start = clock()
             marks["speech_end"] = start + speech_end_s
-            i = 0
-            tail = noise(step // 2, rng)
-            while True:
-                at = start + i * CHUNK_S
-                await asyncio.sleep(max(0.0, at - time.monotonic()))
-                chunk = pcm[i * step : (i + 1) * step] or tail
-                await ws.send(HEADER.pack(2, time.monotonic() - t0, i + 1) + chunk)
-                i += 1
-                sent_s = i * CHUNK_S
-                if endpoint is not None and endpoint(chunk) and sent_s >= speech_end_s:
+            sent = packet = 0
+            ended = False
+            while sent < limit:
+                stop = min(sent + step, limit)
+                chunk = pcm[sent * 2 : min(stop, samples) * 2] or tail[: (stop - sent) * 2]
+                sent += len(chunk) // 2
+                # A mic can send a packet only after capturing its last sample.
+                # Absolute deadlines keep short packets and scheduler jitter from accumulating.
+                at = start + sent / RATE
+                while (remaining := at - clock()) > 0:
+                    await asyncio.sleep(remaining)
+                packet += 1
+                await ws.send(HEADER.pack(2, clock() - t0, packet) + chunk)
+                if endpoint is not None and endpoint(chunk):
+                    ended = True
                     break
-                if release_s is not None and sent_s >= release_s:
-                    break
-                if sent_s > len(pcm) / 2 / RATE + 5:
-                    break  # the endpoint never fired: end it anyway (counted below)
+            if endpoint is not None and (not ended or sent < voiced):
+                # The scripted recognizer would supply the complete request even for a fragment.
+                final["state"] = "cut_off" if ended else "no_end"
+                await ws.close()
+                return
             mark("endpoint")
             await event("input.audio.end")
 
@@ -578,7 +599,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
                                 result = dict(cmd_id=c["cmd_id"], ok=False, error="open_not_found")
                                 changed = False
                             else:
-                                result = dict(cmd_id=c["cmd_id"], ok=True, at=time.monotonic() - t0)
+                                result = dict(cmd_id=c["cmd_id"], ok=True, at=clock() - t0)
                                 changed = fx.apply(c["line"])
                             await event("computer.command.results", results=[result])
                             if verb in ACTS and result["ok"]:
@@ -820,8 +841,11 @@ def main() -> int:
         help="end of speech only: replay every fixture (plus a fan and a cough) through the energy endpoint",
     )
     args = ap.parse_args()
-    if not args.endpoint == "vad" and not args.endpoint.startswith("release:"):
-        ap.error("--endpoint is vad or release:MS")
+    if args.endpoint != "vad":
+        try:
+            release_samples(args.endpoint)
+        except (ValueError, OverflowError):
+            ap.error("--endpoint is vad or release:MS with a finite non-negative delay")
     import freefall
 
     print(f"brain from {Path(freefall.__file__).parent}")
