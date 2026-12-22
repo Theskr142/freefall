@@ -3,7 +3,6 @@
 Background the picture shows one window and no clock. No model, no real input."""
 
 import asyncio
-import locale
 from datetime import datetime
 
 import pytest
@@ -44,21 +43,18 @@ def test_the_date_follows_the_task(monkeypatch, now, line, guide):
     assert lines[0].endswith("fill in today's date") and lines[1] == line
 
 
+class GermanDate(datetime):
+    """A date on a PC whose locale is German (strftime and format() both ask here)."""
+
+    def strftime(self, fmt):
+        return super().strftime(fmt.replace("%A", "Dienstag").replace("%a", "Di"))
+
+
 def test_the_day_is_in_english_whatever_the_language_of_the_pc(monkeypatch):
-    before = locale.setlocale(locale.LC_TIME)
-    for name in ("de_DE.UTF-8", "de-DE", "German_Germany.1252"):
-        try:
-            locale.setlocale(locale.LC_TIME, name)
-            break
-        except locale.Error:
-            continue
-    else:
-        pytest.skip("no German locale on this machine")
-    try:
-        monkeypatch.setattr(prompt, "local_now", lambda: datetime(2026, 12, 22, 1, 39), raising=False)
-        assert "Now: Tuesday 2026-12-22 01:39," in context()
-    finally:
-        locale.setlocale(locale.LC_TIME, before)
+    now = GermanDate(2026, 12, 22, 1, 39)
+    assert f"{now:%A}" == "Dienstag"
+    monkeypatch.setattr(prompt, "local_now", lambda: now, raising=False)
+    assert "Now: Tuesday 2026-12-22 01:39," in context()
 
 
 def test_every_turn_gets_the_time_of_that_turn(monkeypatch):
