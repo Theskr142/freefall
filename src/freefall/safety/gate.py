@@ -1463,7 +1463,7 @@ TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", 
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
-# Pressed by number, these open, select or tick themselves and nothing else.
+# Pressed by number, one with a name opens, selects or ticks what it names.
 PLAIN_ROLES = {"AXRow", "AXCell", "AXCheckBox", "row", "cell", "checkbox"}
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
@@ -2229,13 +2229,18 @@ class SafetyGate:
 
     @staticmethod
     def names_itself(cmd: Command, targets: Sequence[dict]) -> bool:
-        """Every control the line lands on is a text input or, by its number,
-        a row, a cell or a check box: its name and the typed text say what the
-        line does. A button "OK" does what the task says, and a click by
-        position on a row can hit an icon in it, so there the task counts."""
-        els = SafetyGate._elements(cmd, targets)
-        roles = TEXT_INPUT_ROLES | (PLAIN_ROLES if cmd.verb.startswith("el_") else set())
-        return bool(els) and not is_focus_key(cmd) and all(str(el.get("role") or "") in roles for el in els)
+        """A numbered line on a text input, or on a row, a cell or a check box
+        with a name: that and the typed text say what the line does. A button
+        "OK" does what the task says. By position the task always counts: a
+        whole web page is a document too, an icon can sit inside a row or a
+        field, and a file name in File Explorer is a field."""
+        els = SafetyGate._elements(cmd, targets) if cmd.verb.startswith("el_") else []
+
+        def plain(el: dict) -> bool:
+            role = str(el.get("role") or "")
+            return role in TEXT_INPUT_ROLES or role in PLAIN_ROLES and bool(element_name(el))
+
+        return bool(els) and not is_focus_key(cmd) and all(map(plain, els))
 
     @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:

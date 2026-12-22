@@ -20,7 +20,12 @@ MAIL = el(3, "row", "Invoice March")
 REMEMBER = el(4, "checkbox", "Remember me")
 SEND = el(5, "button", "Send")
 OK = el(6, "button", "OK")
-ELEMENTS = [NOTE, SEARCH, MAIL, REMEMBER, SEND, OK]
+UNNAMED = el(7, "row", "")
+# What lies under a point where the table has no control: the whole web page.
+PAGE = el(8, "document", "Inbox")
+# File Explorer: a file name is a field inside its row.
+BIN = el(9, "field", "Recycle Bin")
+ELEMENTS = [NOTE, SEARCH, MAIL, REMEMBER, SEND, OK, UNNAMED, PAGE, BIN]
 
 
 def action(monkeypatch, request, line, *under):
@@ -34,7 +39,7 @@ def action(monkeypatch, request, line, *under):
     "request_, line, under",
     [
         ("Add buy milk to this note", 'type #1 "milk"', []),
-        ("Add buy milk to this note", "click 5 5", [NOTE]),
+        ("Add buy milk to this note", "press #1", []),
         ("Find the payment email", 'type #2 "invoice"', []),
         ("Open the email about my password", "press #3", []),
         ("Tick remember me on the sign in page", "press #4", []),
@@ -52,6 +57,13 @@ def test_a_step_that_names_what_it_does_runs(monkeypatch, request_, line, under)
         ("Pay the rent", "click 5 5", [OK]),
         ("Pay the rent", "click 5 5", []),  # nothing is known there
         ("Delete the first email", "click 5 5", [MAIL]),  # maybe an icon in the row
+        ("Delete the first email", "press #7", []),  # nobody knows what it is
+        ("Delete the first email", "click 5 5", [PAGE]),
+        ("Send Bob the report", "double 5 5", [PAGE]),
+        ("Send Bob the report", "drag 5 5 50 50", [PAGE, PAGE]),
+        ("Send Bob the report", "hold mouse", [PAGE]),
+        ("Send Bob the report", 'type "hi there"', [PAGE]),
+        ("Delete the old report", "drag 5 5 50 50", [MAIL, BIN]),
         ("Send Bob the report", "click 5 5", [NOTE, SEND]),
         ("Send Bob the report", "press return", [NOTE]),
         ("Add a line", 'type #1 "pay now"', []),  # the text itself has the word
