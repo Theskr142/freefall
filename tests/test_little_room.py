@@ -51,6 +51,11 @@ OLLAMA = (
 )
 # And in llama.cpp's words, when it is the picture that does not fit.
 LLAMA = "request ({} tokens) exceeds the available context size ({} tokens), try increasing it"
+# LM Studio, which answers HTTP 200 and says it in the stream.
+LM_STUDIO = (
+    "Trying to keep the first 5514 tokens when context overflows. However, the model is loaded with context length of "
+    "only 4096 tokens, which is not enough. Try to load the model with a larger context length"
+)
 
 
 class Ollama:
@@ -162,6 +167,30 @@ def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(mon
     assert all(listed == 40 and max(size) == 1280 for _, listed, size in ollama.asked[1:])
 
 
+@pytest.mark.parametrize("error", [LM_STUDIO, {"message": LM_STUDIO}])
+def test_a_refusal_in_the_stream_counts_too(monkeypatch, error):
+    model = Ollama(monkeypatch, replies=["press #7\n", 'done "ok"\n'])
+    answer = model.answer
+
+    def lm_studio(request):
+        response = answer(request)
+        if response.status_code == 200:
+            return response
+        return httpx.Response(200, text=f"event: error\ndata: {json.dumps({'error': error})}\n\n")
+
+    c = httpx.AsyncClient(transport=httpx.MockTransport(lm_studio))
+    monkeypatch.setattr(_http, "client", lambda base_url="": c)
+
+    async def run():
+        async with windows_app("qwen3-vl:4b-instruct", 150, name=LONG) as (ws, _):
+            return await ask(ws)
+
+    ran, read = asyncio.run(run())
+    assert read is None, read
+    assert [c["line"] for c in ran][:1] == ["press #7"]
+    assert [outcome for outcome, *_ in model.asked][:2] == ["refused", "taken"]
+
+
 def test_a_click_still_lands_where_the_model_points(monkeypatch):
     Ollama(monkeypatch, replies=["click 500 500\n", 'done "ok"\n'])
 
@@ -253,7 +282,7 @@ def test_the_next_task_starts_with_the_whole_window():
         ("This model's maximum context length is 4096 tokens. However, your prompt contains 6012 tokens", 400, True),
         ("The decoder prompt (length 6012) is longer than the maximum model length of 4096.", 400, True),
         ("The number of tokens to keep from the initial prompt is greater than the context length.", 400, True),
-        ("However, the model is loaded with context length of only 4096 tokens, which is not enough.", 400, True),
+        (LM_STUDIO, 400, True),
         ("context length must be a positive number", 400, False),
         ("image exceeds the maximum size", 400, False),
         ("max_tokens is too large: 99999", 400, False),
