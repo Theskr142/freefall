@@ -400,6 +400,16 @@ def test_computer_use_does_not_ask_half_a_question(mock, monkeypatch, reason, fe
     assert feedback in told[1] and ("zqx" in told[1]) is quoted
 
 
+@pytest.mark.parametrize("reason", [None, "MAX_TOKENS"])
+@pytest.mark.parametrize("text", ["\nWhich zqx o", "Ready.\nWhich zqx o"])
+def test_computer_use_does_not_ask_half_a_question_after_a_line_break(mock, monkeypatch, text, reason):
+    """The whole text came in one piece, with a line break before the part that was cut."""
+    click = computer_use(CLICK, reason="STOP")
+    result, backend, told = computer_use_run(mock, monkeypatch, computer_use({"text": text}, reason=reason), click)
+    assert result.status == "max_turns" and len(told) == 2
+    assert _clicks(backend) == 1  # the next turn went on with the task
+
+
 def test_computer_use_runs_the_actions_that_arrived_before_a_cut(mock, monkeypatch):
     """A function call arrives whole, so it is never half an action."""
     result, backend, told = computer_use_run(
