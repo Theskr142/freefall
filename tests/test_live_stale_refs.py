@@ -50,7 +50,7 @@ class FakeSession:
     def live_turn(self):
         yield True
 
-    async def live_act(self, lines: list[str]) -> list[str]:
+    async def live_act(self, lines: list[str], named=()) -> list[str]:
         self.acts.append(list(lines))
         return [f"{line} (ok)" for line in lines]
 

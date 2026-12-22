@@ -213,7 +213,7 @@ async def click(line, finder, more=()):
         if kind == "ax.query":
             return {"query_id": key, "app": "Notes", "elements": [*rows(), *more], "frame": [1280, 830]}
 
-    async def live_act(lines):
+    async def live_act(lines, named=()):
         sent.extend(lines)
         return [f"{line} (ok)" for line in lines]
 
@@ -241,3 +241,64 @@ def test_the_click_reaches_the_button_and_no_picture_is_sent():
     finder = Pictures()
     answer, sent = asyncio.run(click('click @"Reload button"', finder))
     assert answer["ok"] and sent == ["click 70 52"] and finder.asked == []
+
+
+def picked(said, *names, role="AXButton"):
+    """The name Live picks among these controls, listed from top to bottom."""
+    shown = [dict(role=role, title=name, x=10, y=40 * i, w=80, h=24) for i, name in enumerate(names)]
+    hit = match_ax(said, shown)
+    return hit and hit[0]["title"]
+
+
+@pytest.mark.parametrize("role", ["AXButton", "button", "AXMenuItem", "menuitem"])
+@pytest.mark.parametrize(
+    "said, shown, want",
+    [
+        ("Save", ["Don't Save", "Cancel", "Save All"], "Save All"),
+        ("Save", ["Don’t Save", "Cancel"], None),
+        ("accept", ["Continue without accepting", "Accept all"], "Accept all"),
+        ("Allow", ["Don't Allow", "Allow Once"], "Allow Once"),
+        ("replace", ["Do not replace", "Replace file"], "Replace file"),
+        ("send", ["Undo send", "Send now"], "Send now"),
+        ("notifications", ["No notifications", "Not now"], None),
+        ("Speichern", ["Nicht speichern", "Abbrechen"], None),
+        ("Enregistrer", ["Ne pas enregistrer", "Enregistrer tout"], "Enregistrer tout"),
+        ("Guardar", ["No guardar", "Guardar todo"], "Guardar todo"),
+        ("Salvar", ["Não salvar", "Cancelar"], None),
+        ("保存", ["保存しない", "キャンセル"], None),
+        # The other way round, and what has to go on working.
+        ("don't save", ["Save the file", "Discard"], None),
+        ("don't save", ["Save", "Don't Save", "Cancel"], "Don't Save"),
+        ("continue without accepting", ["Accept all", "Continue without accepting"], "Continue without accepting"),
+        ("undo", ["Redo", "Undo typing"], "Undo typing"),
+        ("no", ["Yes", "No"], "No"),
+        ("Save", ["Don't Save", "Cancel", "Save"], "Save"),
+        ("Save", ["Save All", "Cancel"], "Save All"),
+        ("invoice", ["Invoice No. 5"], "Invoice No. 5"),
+        # "No," in front answers a question, and the rest says what it does.
+        ("keep it", ["Yes, delete it", "No, keep it"], "No, keep it"),
+        ("keep subscription", ["Yes, cancel subscription", "No, keep subscription"], "No, keep subscription"),
+        ("no thanks", ["Yes please", "No, thanks"], "No, thanks"),
+        ("delete", ["No, don't delete", "Cancel"], None),
+        # The closest name says the opposite: then no half match either.
+        ("keep subscription", ["Cancel subscription", "Don't cancel, keep subscription"], None),
+        ("delete the photo", ["Delete", "Don't delete the photo"], None),
+        ("discard changes", ["Save changes", "Don't save changes"], None),
+        ("Francisco", ["San Diego", "San Francisco"], "San Francisco"),
+        ("Enregistrer", ["Fermer sans enregistrer", "Annuler"], None),
+        ("저장", ["저장하지 않음", "취소"], None),
+        # A filler word can be the whole name.
+        ("Open", ["Cancel", "Open"], "Open"),
+        ("the Open button", ["Cancel", "Open"], "Open"),
+        ("Open", ["Open", "Open"], None),
+        ("Open", ["Open recent", "Cancel"], None),
+    ],
+)
+def test_a_button_that_says_the_opposite_is_no_match(role, said, shown, want):
+    assert picked(said, *shown, role=role) == want
+
+
+@pytest.mark.parametrize("role", ["AXLink", "link", "AXRow", "row"])
+def test_a_title_may_have_such_a_word(role):
+    assert picked("country for old men", "No Country for Old Men", "Old maps", role=role) == "No Country for Old Men"
+    assert picked("accept", "Continue without accepting", "Accept all", role=role) == "Accept all"

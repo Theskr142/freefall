@@ -27,14 +27,15 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import NAME_KEYS, POINTER, VERB_ALIASES, Command, Rejected, element_name, parse_line
 from ..decide.base import Question
+from ..elements import ElementTable, _clean_text
 from ..platforms import resolve_platform
 from ..providers.base import ProviderError
 from ..redact import MARK, error_text, redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import STOP, TEXT_INPUTS, Found, Resolver, SeveralFields
 
 
 def live_prompt(platform: str | None = None) -> str:
@@ -50,9 +51,10 @@ Act with tools as soon as the request is clear, even mid-sentence; harmless step
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 400
     type "text"        press enter         press {mod}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  The two numbers of scroll are how far, in pixels to the right and down: 0 400 is about half a page down, 0 -400 up. scroll @"page" 0 400 scrolls in the middle of the window.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -66,6 +68,26 @@ Tools:
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 LIVE_PROMPT = live_prompt()
+
+# Windows and Linux in Background mode: one app, and not the user's keyboard.
+ONE_APP = """
+
+Here you see and act on one app only, in the background; the user may be working in another window. Instead of the above:
+- To write into a field: type @"the field" "text", without a click. The text is added to what is in it.
+- No shortcut with ctrl, alt or win works, so you cannot replace the text that is in a field: say so.
+- What opens in another app does not show."""
+
+# The Windows and Linux apps show words and draw nothing.
+WORDS_ONLY = """- Nothing can be drawn or pointed at on this computer. The user reads your replies as text, and your voice may be off. To show where something is, name it exactly as it is written on the screen and say where it is ("Export, at the top right").
+"""
+# How much of a text is shown: the Mac has a small bubble, the others print
+# whole lines.
+SPOKEN_CHARS, SAY_CHARS, WORDS_CHARS = 400, 300, 4000
+
+
+def without_drawing(prompt: str) -> str:
+    return prompt[: prompt.index("- draw(lines)")] + WORDS_ONLY + prompt[prompt.index("- task(op, text)") :]
+
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -136,6 +158,10 @@ TOOLS = [
     ),
 ]
 
+# How long after an action `check` waits for a screen that has not moved yet.
+SLOW_APP_S = 6.0
+# A client sends a picture every second, also when nothing moves.
+PICTURE_GAP_S = 2.5
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
@@ -143,6 +169,10 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+# What a scroll may name instead of a control: "the page", "this window".
+AREA_WORDS = STOP | {"app", "area", "center", "centre", "content", "contents", "document", "main", "middle", "view"}
+# A menu or a caption called View or Page is not what a scroll means by it.
+NO_AREA = {"AXStaticText", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "text", "menuitem"}
 _DRAW_TARGET_ID = re.compile(r"t\d+(?![\w-])")
 
 
@@ -194,6 +224,29 @@ def _draw_ref(line: str) -> re.Match[str] | None:
     if not coords or (len(coords) == 2 and verb in {"line", "arrow"}):
         return token
     return None
+
+
+# How Live names what the planner writes as `type #N "text"`.
+INTO_FIELD = 'type @"the field" "text"'
+# The select-all counts only for a line sent with it.
+SELECT_AGAIN = {
+    "note": f"To send that line again, send press ctrl+a right before it again. {INTO_FIELD} alone adds text."
+}
+_SELECT_ALL = re.compile(r"press\s+(?:ctrl|control)\s*\+\s*a$", re.IGNORECASE)
+
+
+def typed_into(line: str) -> tuple[str | None, str | None, str] | None:
+    """`type @"the field" "text"` and `type @t1 "text"` as (description, ref,
+    quoted text), None for any other line. `type @t1 hello` is text."""
+    m = _VERB.match(line)
+    if not m or VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) != "type":
+        return None
+    rest = line[m.end() :].lstrip()
+    ref = REF.match(rest)
+    text = rest[ref.end() :].strip() if ref else ""
+    if ref is None or text[:1] not in ('"', "'"):
+        return None
+    return ref.group(1) or ref.group(2), ref.group(3), text
 
 
 @dataclass
@@ -392,8 +445,26 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
-# Only the last 400 characters reach the client. The trace needs just the last 200.
-TRANSCRIPT_CHARS = 400
+def named_target(found: Found) -> dict:
+    """What a found target is called, as an element for the safety check. One
+    found on the picture has only the words it was looked for with."""
+    return found.element if found.element is not None else {"role": found.role, "title": found.label}
+
+
+def field_number(found: Found, table: ElementTable | None) -> int | None:
+    """The number of the text field that was found, in this list: the same
+    name and place, or the field under a point found on the picture."""
+    for n, el in table.elements.items() if table else ():
+        if el["role"] not in TEXT_INPUTS:
+            continue
+        if (c := found.element) is None:
+            if el["x"] <= found.x < el["x"] + el["w"] and el["y"] <= found.y < el["y"] + el["h"]:
+                return n
+        elif all(el[k] == c.get(k) for k in ("role", "x", "y", "w", "h")) and element_name(el) == element_name(
+            {k: _clean_text(c.get(k)) for k in NAME_KEYS}
+        ):
+            return n
+    return None
 
 
 class LiveAgent:
@@ -428,6 +499,8 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        shows_words = getattr(session, "platform", None) in ("windows", "linux")
+        self.words_only = shows_words and "draw" not in getattr(session, "capabilities", ())
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -441,6 +514,7 @@ class LiveAgent:
         self.delegates: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
+        self.line_targets: list[dict] = []  # what the line just resolved points at (`_resolve_line`)
         # Answers to finished calls by id (the newest 64): a call the
         # server delivers again, after a reconnect, gets its answer again
         # and never runs a second time.
@@ -469,7 +543,12 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(live_prompt(getattr(self.s, "platform", None)), TOOLS)
+        platform = resolve_platform(getattr(self.s, "platform", None))
+        one_app = getattr(self.s, "mode", "") == "background" and platform in ("windows", "linux")
+        prompt, tools = live_prompt(platform), TOOLS
+        if self.words_only:
+            prompt, tools = without_drawing(prompt), [t for t in TOOLS if t.name != "draw"]
+        await self.backend.connect(prompt + (ONE_APP if one_app else ""), tools)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -658,9 +737,18 @@ class LiveAgent:
             if ev.kind != "error":
                 why = ""
 
+    def _kept(self, text: str) -> str:
+        """As much of a growing text as can still be shown."""
+        return text[:WORDS_CHARS] if self.words_only else text[-SPOKEN_CHARS:]
+
     def _clear_reply(self) -> None:
         self.agent_text = ""
         self._reply_has_text = False
+
+    def _shown(self, text: str, final: bool) -> str:
+        """The end of what was said so far. All of it once it is final, where
+        it is printed as a line."""
+        return text[:WORDS_CHARS] if final and self.words_only else text[-SPOKEN_CHARS:]
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
@@ -701,19 +789,20 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (ev.text if ev.final else self.user_text + ev.text)[-TRANSCRIPT_CHARS:]
-            self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text, final=ev.final)
+            text = self._kept(ev.text if ev.final else self.user_text + ev.text)
+            self.user_text = "" if ev.final else text  # a final one is whole: the next words are new
+            self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
+            await s.emit("live.transcript", role="user", text=self._shown(text, ev.final), final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
-            self.agent_text = (self.agent_text + ev.text)[-TRANSCRIPT_CHARS:]
+            self.agent_text = self._kept(self.agent_text + ev.text)
             # The last non-space character can scroll out of the window before turn_complete.
             if not self._reply_has_text and ev.text and not ev.text.isspace():
                 self._reply_has_text = True
-            await s.emit("live.transcript", role="agent", text=self.agent_text, final=False)
+            await s.emit("live.transcript", role="agent", text=self._shown(self.agent_text, False), final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
@@ -734,10 +823,12 @@ class LiveAgent:
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
-        elif ev.kind == "turn_complete":
+        elif ev.kind == "turn_complete" or ev.kind == "answer_complete" and self.words_only and not self.speak:
+            # Without the voice there is nothing left to wait for, or to talk
+            # over, once the answer is whole.
             if self._reply_has_text:
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)
+                await s.emit("live.transcript", role="agent", text=self._shown(self.agent_text, True), final=True)
             self._clear_reply()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
@@ -994,6 +1085,7 @@ class LiveAgent:
             str(c.get("role") or ""),
             identity.element_id or None,
             _candidate_name(c) or None,
+            element=c,
         )
         self.refs[key] = fresh
         refreshed_identity = _RefIdentity(identity.element_id, fresh.role, fresh.element_name or "")
@@ -1021,11 +1113,52 @@ class LiveAgent:
             "via": f.via,
         }
 
+    async def _scroll_area(self, line: str) -> tuple[str | None, str | None] | None:
+        """`scroll @"the page" 0 400` as (line, error) like _resolve_line. It
+        goes to a control that is called just that, else to the middle of the
+        front window when the client says where its windows are, else of the
+        picture, as a typed "scroll down" does. The place is good for this one
+        line, a later click by numbers there is refused as before. None when
+        the line names something else."""
+        ref, frame = REF.search(line), self.s.ring.newest()
+        name = " ".join((ref.group(1) or ref.group(2) or "").casefold().split()) if ref else ""
+        said = set(re.findall(r"\w+", name))
+        if frame is None or not said or not said <= AREA_WORDS:
+            return None
+        x, y = frame.width // 2, frame.height // 2
+        store = getattr(self.s, "elements", None)
+        if store is not None and store.latest is not None:
+            controls = list(store.latest.elements.values())
+        else:
+            query = getattr(self.resolver, "ax_query", None)
+            controls = await query() if query is not None else None
+        if controls is not None and getattr(self.s, "ax_frame", None) == [frame.width, frame.height]:
+            for wx, wy, w, h in self.s.ax_windows:  # the front one first
+                if w * 6 >= frame.width and h * 6 >= frame.height:  # not a small panel
+                    x, y = wx + w // 2, wy + h // 2
+                    break
+        for c in controls or ():
+            called = " ".join(str(c.get("title") or c.get("label") or "").casefold().split())
+            if called in (name, name.removeprefix("the ")) and c.get("role") not in NO_AREA:
+                x, y = int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)
+                break
+        placed = f"{line[: ref.start()]}{x} {y}{line[ref.end() :]}"
+        p = parse_line(placed, width=frame.width, height=frame.height)
+        if isinstance(p, Command):
+            return placed, None
+        return None, f"bad line {line!r}: {getattr(p, 'reason', 'not a scroll')}"
+
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @tN with coordinates. Returns (line, error).
+        `line_targets` keeps what the line points at: the coordinates alone
+        do not say that it is a Send button."""
+        found: list[Found] = []
+        self.line_targets = []
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        if verb == "scroll" and (area := await self._scroll_area(line)) is not None:
+            return area
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -1039,7 +1172,8 @@ class LiveAgent:
                     version = self._screen_version()
                     f = await self.resolver.find(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
+                        hint = '; scroll @"page" scrolls in the middle of the window' if verb == "scroll" else ""
+                        return None, f"could not find {desc!r} on screen{hint}"
                     self._ref(f, self._ref_identity(f), version, desc)
                 else:
                     key = m.group(3)
@@ -1047,6 +1181,7 @@ class LiveAgent:
                     if err:
                         return None, err
                 parts.append(f"{f.x} {f.y}")
+                found.append(f)
                 pos = m.end()
             parts.append(resolved[pos:])
             resolved = "".join(parts)
@@ -1063,12 +1198,47 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
-                near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-                )
+                near = [
+                    f
+                    for f in self.refs.values()
+                    if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX
+                ]
                 if not near:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                if not any((f.x, f.y) == (x, y) for f in found):
+                    found += near  # written as numbers: whatever was found there
+        self.line_targets = [named_target(f) for f in found]
         return resolved, None
+
+    async def _resolve_type(self, desc: str | None, ref: str | None, text: str) -> tuple:
+        """A named field by its number in the client's list of controls, as
+        (line, error, list). So it takes text without a click and without the
+        keyboard, also in an app that ignores both in the background."""
+        if ref:
+            f, err = await self._refresh_ref(ref)
+            if err:
+                return None, err, None
+        else:
+            try:
+                f = await self.resolver.find(desc, fields=True)
+            except SeveralFields as exc:
+                return None, f'{desc!r} fits several text fields: {exc}. Say the whole name, or "second ..."', None
+        table = self.s.elements.latest
+        if f is None:
+            fields = [el for el in table.elements.values() if el["role"] in TEXT_INPUTS] if table else []
+            names = ", ".join(repr(element_name(el)[:40]) for el in fields[:8])
+            return None, f"no text field {desc!r}; the text fields here: {names or 'none in the list'}", None
+        try:
+            async with asyncio.timeout(2.5):  # the list comes right after a picture
+                while (n := field_number(f, table)) is None:
+                    table = await self.s.elements.next_table(table)
+        except TimeoutError:
+            return None, f"{desc or ref} is not in the app's list of text fields; click it, then type", None
+        line = f"type #{n} {text}"
+        p = parse_line(line, elements=table)
+        if not isinstance(p, Command):
+            return None, f"bad line: {getattr(p, 'reason', line)}", None
+        return line, None, table
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
@@ -1097,20 +1267,42 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 ran = RAN[asyncio.current_task()] = {"done": done}
-                for line in batch:
-                    resolved, err = await self._resolve_line(line.strip())
+                select: list[str] = []  # a select-all that waits for the field whose text the next line replaces
+                for line, after in zip(batch, (*batch[1:], "")):
+                    line, table = line.strip(), None
+                    if into := typed_into(line):
+                        resolved, err, table = await self._resolve_type(*into)
+                    else:
+                        resolved, err = await self._resolve_line(line)
                     if err:
-                        return {"ok": False, "done": done, "error": err}
-                    ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
-                    out = await self.s.live_act([resolved])
+                        return {"ok": False, "done": done, "error": err} | (SELECT_AGAIN if select else {})
+                    if _SELECT_ALL.match(line) and typed_into(after.strip()):
+                        # In the background it counts only for a `type #N` in the same call.
+                        select = [resolved]
+                        continue
+                    ran["line"] = resolved if table is None else line, getattr(self.s, "sent_cmd_id", None)
+                    if table is not None:
+                        out = await self.s.live_act([*select, resolved], table=table)
+                        out = [o.replace(resolved, line, 1) for o in out]
+                        if select and len(out) == 1 and not act_failed(out[0]):
+                            out.append(f"{line} (denied: stopped before it ran)")
+                    elif named := self.line_targets:
+                        out = await self.s.live_act([resolved], named)
+                    else:
+                        out = await self.s.live_act([resolved])
                     del ran["line"]
-                    status = out[-1] if out else "no result"
-                    done.append(status)
+                    note, select = SELECT_AGAIN if select and len(out) > 1 else {}, []
+                    # Live names its fields, it knows no numbers.
+                    done += [o.replace("type #N", INTO_FIELD) for o in (out if table is not None else out[-1:])]
+                    status = done[-1] if out else "no result"
+                    if not out:
+                        done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
+                            note = {}
+                        return {"ok": False, "done": done, "error": status} | note
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -1159,14 +1351,42 @@ class LiveAgent:
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
-        if self.act_lock.locked() or self.last_act_t is not None:
-            # A backend can send act and check together. Wait for the action
-            # to finish without holding the action lock while the screen catches up.
-            def ready(f: Frame) -> bool:
-                return not self.act_lock.locked() and (self.last_act_t is None or f.t > self.last_act_t + 0.15)
-
-            if await self.s.ring.wait_for(ready, timeout=1.2) is None:
+        # A backend can send act and check together: the action ends first.
+        while True:
+            async with self.act_lock:
+                pass
+            if self.last_act_t is None:
+                break
+            # Then a frame taken after it. The lock is free while the screen catches up.
+            acted = self.last_act_t
+            if await self.s.ring.wait_for(
+                lambda f: not self.act_lock.locked() and f.t > self.last_act_t + 0.15, timeout=1.2
+            ):
+                break
+            if not self.act_lock.locked() and self.last_act_t == acted:
                 return {"ok": False, "error": "no fresh screen frame after the action"}
+        out = await self._ask_check(question)
+        if out.get("answer") != "no" or self.last_act_t is None:
+            return out
+        now = self.s.clock.now()
+        soon = now - self.last_act_t < SLOW_APP_S
+        # A task's input after Live's own is not "your action".
+        times = getattr(self.s, "action_times", None)
+        since = min(times[-1]["decided_t"], self.last_act_t) if times else self.last_act_t
+        if (self.s.ring.last_changed_t or 0) <= since:
+            # Nothing moved since the input went out: the app may only be slow,
+            # and a model that hears "no" sends the message again.
+            left = max(0.0, self.last_act_t + SLOW_APP_S - now)
+            if await self.s.ring.wait_for(lambda f: f.changed and f.t > since, timeout=left):
+                out = await self._ask_check(question)
+            elif self.s.clock.now() - self.s.ring.newest().t < PICTURE_GAP_S:
+                return {**out, "note": "the screen has not changed since your action"}
+        if soon and out.get("answer") == "no":
+            # Typed text or a pressed button moved it, not yet the app's answer.
+            out["note"] = "the app may still be working: check again before you repeat an action"
+        return out
+
+    async def _ask_check(self, question: str) -> dict:
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
@@ -1185,7 +1405,10 @@ class LiveAgent:
         return {"ok": True, "answer": "yes" if p > 0.5 else "no", "probability": p if rounded == 0.5 else rounded}
 
     async def tool_say(self, text: str = "") -> dict:
-        await self.s.emit("say", text=text[:300])
+        room = WORDS_CHARS if self.words_only else SAY_CHARS
+        await self.s.emit("say", text=text[:room])
+        if len(text) > room:
+            return {"ok": True, "note": f"only the first {room} characters are shown"}
         return {"ok": True}
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:

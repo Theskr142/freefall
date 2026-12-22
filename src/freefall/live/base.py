@@ -67,7 +67,10 @@ class LiveEvent:
     """One thing that happened in the live session.
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
-          interrupted | activity | turn_complete | usage | error | closed
+          interrupted | activity | answer_complete | turn_complete | usage |
+          error | closed
+    answer_complete: the whole answer is here, its voice may still be playing.
+    Not every service says so; turn_complete always comes after it.
     An error with args["reason"] ended an answer before its end; Live goes on.
     Its args["why"] has the service's own words for the app, "" for none: text
     goes to the run notes.
