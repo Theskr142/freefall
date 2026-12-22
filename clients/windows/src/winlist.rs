@@ -197,7 +197,7 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 /// The programs behind a name people use for an app when the two differ
 /// (Word is WINWORD.EXE). Only names the app itself shows; no guesses.
 fn programs_called(name: &str) -> &'static [&'static str] {
-    let name = name.trim().to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
     match name.strip_prefix("microsoft ").unwrap_or(&name) {
         "word" => &["winword"],
         "excel" => &["excel"],
@@ -217,6 +217,14 @@ fn programs_called(name: &str) -> &'static [&'static str] {
         "google chrome" => &["chrome"],
         "mozilla firefox" => &["firefox"],
         "vlc media player" => &["vlc"],
+        // Its own windows say Writer, Calc and so on; all belong to one program.
+        "libreoffice"
+        | "libreoffice writer"
+        | "libreoffice calc"
+        | "libreoffice impress"
+        | "libreoffice draw"
+        | "soffice"
+        | "soffice.exe" => &["soffice.bin"],
         _ => &[],
     }
 }
@@ -1021,6 +1029,32 @@ mod everyday_names {
     }
 
     #[test]
+    fn libreoffice_is_found_though_its_windows_are_not_an_exes() {
+        // soffice.exe only starts it; the windows belong to soffice.bin.
+        let open = [
+            (
+                "sums.ods \u{2014} LibreOffice Calc",
+                r"C:\Program Files\LibreOffice\program\soffice.bin",
+                1,
+            ),
+            ("Calculator", r"C:\Apps\CalculatorApp.exe", 2),
+        ];
+        for typed in [
+            "LibreOffice",
+            "LibreOffice Writer",
+            "libreoffice calc",
+            "soffice",
+            "soffice.exe",
+            "soffice.bin",
+        ] {
+            assert_eq!(find(typed, &open), Ok(1), "{typed}");
+        }
+        assert_eq!(find("Calculator", &open), Ok(2));
+        // Not a guess between the two.
+        assert!(find("Calc", &open).is_err());
+    }
+
+    #[test]
     fn for_any_other_app_the_message_says_what_to_type() {
         let open = [
             ("June - Acme Ledger", r"C:\Apps\acmelgr64.exe", 1),
@@ -1077,6 +1111,8 @@ mod everyday_names {
             ("Word", r"C:\Games\word.exe", 2),
         ];
         assert_eq!(find("word", &both), Ok(2));
+        // A space typed too much never turns it into the other one.
+        assert_ne!(find(" Word ", &both), Ok(1));
     }
 
     #[test]
