@@ -181,6 +181,11 @@ class OpenAITranscription:
 class GeminiTranscription:
     _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 
+    # Room for two minutes of fast speech (server.session.MAX_TALK_S), about 400
+    # words, in a language that needs several tokens a word, and as much again
+    # for a model that thinks first: Gemini counts that too. Unused room is free.
+    MAX_OUTPUT_TOKENS = 4096
+
     def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
         self.model = (model or "gemini-3.5-flash-lite").removeprefix("models/")
         self.name = f"gemini:{self.model}"
@@ -213,7 +218,7 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": self.MAX_OUTPUT_TOKENS},
         }
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
