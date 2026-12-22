@@ -23,7 +23,7 @@ from websockets.exceptions import ConnectionClosed
 from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage
+from .base import LiveEvent, Usage, with_now
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
@@ -122,7 +122,7 @@ class OpenAIRealtimeBackend:
             happy_eyeballs_delay=0.25,  # IPv6 may lead nowhere: try the next address too
         )
         self._ws = await self._cm.__aenter__()
-        await self._send(self.session_update(system, tools))
+        await self._send(self.session_update(with_now(system), tools))
         self._images.clear()
         self._crops_since_full = 0
         self.prefers_crops = False  # no full screen in the new conversation yet

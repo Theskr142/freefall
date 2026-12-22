@@ -8,7 +8,10 @@ agent transcripts, agent audio, function calls, barge-in, usage). The
 
 from __future__ import annotations
 
+import sys
+import time
 from dataclasses import dataclass, field
+from email.utils import formatdate
 from typing import Any, AsyncIterator, Protocol, Sequence
 
 from ..types import Frame, ToolSpec
@@ -94,6 +97,26 @@ class LiveBackend(Protocol):
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None: ...
     def events(self) -> AsyncIterator[LiveEvent]: ...
     async def close(self) -> None: ...
+
+
+def read_time_zone() -> None:
+    """Python reads the time zone once and keeps it. A brain that started
+    before a trip would go on telling the time at home."""
+    if sys.platform == "win32":
+        import ctypes
+
+        # PyDLL holds the interpreter lock, so no other Python thread reads the
+        # clock meanwhile. It takes a few microseconds.
+        ctypes.PyDLL("ucrtbase")._tzset()
+    else:
+        time.tzset()
+
+
+def with_now(system: str) -> str:
+    """The Live prompt with the date and time on the user's PC, for "next
+    Friday". `formatdate` names days in English whatever the PC's language."""
+    read_time_zone()
+    return f"{system}\n\nNow, as this starts: {formatdate(localtime=True)}, the user's local time"
 
 
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:

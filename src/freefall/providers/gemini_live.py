@@ -249,7 +249,7 @@ class GeminiLiveSession:
         api_key: str,
         base_url: str = DEFAULT_BASE_URL,
         config: LiveSessionConfig | None = None,
-        system_instruction: str = "",
+        system_instruction: str | Callable[[], str] = "",
         tools: Sequence[ToolSpec] = (),
         max_tokens: int | None = None,
         state: LiveSessionState | None = None,
@@ -309,10 +309,11 @@ class GeminiLiveSession:
             if timing is not None:
                 timing.mark_headers()
 
+            text = self.system_instruction
             setup_msg = build_setup_message(
                 self.model,
                 self.config,
-                system_instruction=self.system_instruction,
+                system_instruction=text() if callable(text) else text,
                 tools=self.tools,
                 max_tokens=self.max_tokens,
                 resumption_handle=self.state.valid_handle(self._clock()),
