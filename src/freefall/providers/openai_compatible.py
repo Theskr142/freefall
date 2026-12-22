@@ -11,6 +11,7 @@ from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .thought_room import THOUGHT_ROOM, has_thought, with_thought_room
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -44,6 +45,8 @@ class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
     vendor = "openai-compatible"
+    thought_room = THOUGHT_ROOM
+    thought = False  # the last reply had some thinking in it
 
     def __init__(
         self,
@@ -83,6 +86,7 @@ class OpenAICompatibleProvider:
             p["reasoning_effort"] = self.reasoning_effort
         return p
 
+    @with_thought_room
     async def stream(
         self,
         messages: list[Message],
@@ -117,6 +121,10 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+            if has_thought(ev):
+                self.thought = True
+                if self.thought_room:
+                    yield ""  # the brain looks for a stop at every chunk
         self.timing.mark_done()
 
 
