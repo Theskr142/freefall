@@ -1,0 +1,68 @@
+# Throwaway measurement, only on the windows-rc-try-typing branch; never merged.
+# Does Background typing arrive as typed in our own small windows and page?
+# windows-rc against the waiting typist. Read-only token, no secrets, actions
+# pinned by commit.
+name: Typing in apps
+
+on:
+  push:
+    branches: ["windows-rc-try-typing"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  typing:
+    name: typing-${{ matrix.name }}
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: idle
+            load: 0
+          - name: load
+            load: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          path: new
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: c05afea23ae9d3f9260f63016ab63f41301cfb01
+          path: old
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+      - name: Build both
+        shell: bash
+        run: |
+          for v in old new; do
+            mkdir -p $v/clients/windows/examples "exe/$v"; cp new/probe/type-into.rs $v/clients/windows/examples/
+            CARGO_TARGET_DIR="$PWD/target-$v" rustup run "$RUST_TOOLCHAIN" cargo build --locked --release --manifest-path $v/clients/Cargo.toml -p freefall-windows --example type-into
+            cp target-$v/release/examples/type-into.exe "exe/$v/"
+          done
+      - name: The client's own tests
+        if: matrix.name == 'idle'
+        shell: bash
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path new/clients/Cargo.toml -p freefall-client-core -p freefall-windows --no-fail-fast
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path new/clients/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Type
+        if: always()
+        shell: cmd
+        env:
+          LOAD: ${{ matrix.load }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -STA -File new\probe\typing-apps.ps1 -Main exe\old\type-into.exe -New exe\new\type-into.exe -Out out.txt -Load %LOAD%
+      - name: What came of it
+        if: always()
+        shell: bash
+        run: sed 's/^/LINE /' out.txt
