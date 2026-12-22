@@ -210,6 +210,18 @@ pub fn window_for_keys(windows: &[(isize, isize)], used: &[isize], open: &dyn Fn
     used.iter().rev().find_map(of).or_else(only)
 }
 
+/// The main windows of `windows` that opened after Freefall last looked. They
+/// answer what it did, such as a message box or a new mail. `titled`: the
+/// app's windows on screen with a title bar, as in `window_for_keys`; menus
+/// and tooltips have none. `seen`: all its windows then. A new dialog of a
+/// window that was there says nothing: the person may have opened it.
+pub fn opened(titled: &[(isize, isize)], seen: &[isize]) -> Vec<isize> {
+    let new = titled
+        .iter()
+        .filter(|(h, main)| !seen.contains(h) && !seen.contains(main));
+    new.map(|(_, main)| *main).collect()
+}
+
 /// The control of `window` that Background keys go to: the one with the
 /// focus; when Windows reports none (the app is in the background), the
 /// caret's, then `clicked` (where Freefall last clicked or typed), then the
@@ -767,6 +779,22 @@ mod tests {
         let minimized = |main| main == TASK;
         assert_eq!(window_for_keys(&[mine], &[TASK], &minimized), None);
         assert_eq!(window_for_keys(&[mine], &[MINE, TASK], &minimized), Some(MINE));
+    }
+
+    #[test]
+    fn a_window_that_opened_since_belongs_to_the_task() {
+        const HELPER: isize = 9; // never on screen
+        let seen = [1, 3];
+        let new = |titled: &[(isize, isize)]| opened(titled, &seen);
+        let none: [isize; 0] = [];
+        assert_eq!(new(&[(1, 1), (3, 3)]), none);
+        assert_eq!(new(&[(3, 3), (5, 5), (1, 1)]), [5], "a message box or a new mail");
+        assert_eq!(new(&[(1, 1), (6, HELPER)]), [HELPER], "Save As of Windows Forms");
+        assert_eq!(
+            new(&[(1, 1), (3, 3), (7, 3)]),
+            none,
+            "a dialog of a window that was there"
+        );
     }
 
     #[test]

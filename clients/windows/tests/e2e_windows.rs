@@ -1074,6 +1074,66 @@ fn text_typed_by_number_is_what_a_windows_forms_program_saves() {
     text_typed_by_number_is_what_the_program_saves("forms");
 }
 
+/// A window that opens because of what the task did gets the next keys, with
+/// another app in front and the person's own window of the same program open.
+#[test]
+fn background_keys_reach_a_window_the_task_opened() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    win::init().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("opens_windows.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .expect("start Windows PowerShell");
+    let out = lines(&mut child);
+    let app = Proc(child);
+    let ready = out
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the window did not open");
+    assert_eq!(ready, format!("ready pid={}", app.0.id()));
+    std::thread::sleep(Duration::from_millis(500));
+    let _front = fixture();
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("powershell").unwrap();
+    assert_eq!(target.pid, app.0.id());
+    let mut b = win::backends(Some(target), true).unwrap();
+    let key = |k: &str| {
+        vec![
+            PlannedEvent::KeyDown { key: k.into() },
+            PlannedEvent::KeyUp { key: k.into() },
+        ]
+    };
+    for (button, line, got) in [
+        ("Box", key("return"), "Box OK"),
+        ("Save", key("escape"), "Save Cancel"),
+        ("New", vec![PlannedEvent::Unicode { text: "x".into() }], "New x"),
+    ] {
+        let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 260.0], [400, 260]).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [400, 260]);
+        let element = table
+            .iter()
+            .find(|e| e.role == "button" && e.title.as_deref() == Some(button))
+            .unwrap_or_else(|| panic!("no {button} in {table:?}"));
+        let at = |x: i64, w: i64| (x + w / 2) as f64;
+        let (x, y) = (600.0 + at(element.x, element.w), 100.0 + at(element.y, element.h));
+        b.input.before_action(target);
+        b.ax.act(target, element, &AxAction::Press).unwrap();
+        b.input.acted_in(element.window.expect("its window"), (x, y));
+        std::thread::sleep(Duration::from_secs(2));
+        b.input.post(&line, Mode::Background, Some(target)).expect(button);
+        assert_eq!(out.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(got), "{button}");
+    }
+}
+
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);
 /// this drives the real input backend directly on the runner's desktop.
 #[test]

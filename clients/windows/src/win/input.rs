@@ -22,9 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GA_ROOTOWNER,
-    GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WindowFromPoint,
+    GUITHREADINFO, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_CAPTION, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -44,6 +44,8 @@ pub struct WinInput {
     used: Vec<isize>,
     /// The control Freefall last clicked or typed in, 0 for none.
     clicked: isize,
+    /// The app's windows just before Freefall's last action, minimized ones too.
+    seen: Vec<isize>,
 }
 
 /// The keyboard is in a window of the app that Freefall did not act in.
@@ -64,14 +66,23 @@ fn main_window(h: isize) -> isize {
     unsafe { GetAncestor(probe::hwnd(h), GA_ROOTOWNER) }.0 as isize
 }
 
+/// The target's windows on screen, bottom first, each with its main window.
+fn on_screen(target: TargetBinding) -> Vec<(isize, isize)> {
+    let windows = winlist::paint_order(&probe::windows(), target);
+    windows.iter().map(|(h, _)| (*h, main_window(*h))).collect()
+}
+
+fn has_title_bar(h: isize) -> bool {
+    // SAFETY: a plain query; 0 for a stale handle.
+    let style = unsafe { GetWindowLongPtrW(probe::hwnd(h), GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 /// The target's control that takes keys (`winlist::window_for_keys`, then
 /// `winlist::control_for_keys`). With nothing in `used` yet it is wherever
 /// the app's topmost window has the keyboard. It must belong to the target.
 fn focus_window(target: TargetBinding, used: &[isize], clicked: isize) -> Result<HWND, String> {
-    let windows: Vec<(isize, isize)> = winlist::paint_order(&probe::windows(), target)
-        .iter()
-        .map(|(h, _)| (*h, main_window(*h)))
-        .collect();
+    let windows = on_screen(target);
     let top = windows.last().ok_or("off_target_window")?.0;
     let window = match used {
         [] => top,
@@ -227,6 +238,7 @@ fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBindi
                 ]
                 .contains(&msg)
                 {
+                    input.before_action(target);
                     input.uses(h);
                 }
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
@@ -243,7 +255,7 @@ fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBindi
             Msg::Key { .. } | Msg::TypedKey { .. } | Msg::Char { .. } => {
                 let h = match focus {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target, &input.used, input.clicked)?),
+                    None => *focus.insert(input.keys_go_to(target)?),
                 };
                 post_typed(h, &m)?;
             }
@@ -319,19 +331,36 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     pub fn new(target: Option<TargetBinding>) -> Self {
-        let start = target.and_then(|t| focus_window(t, &[], 0).ok());
-        Self {
-            used: start.map(|h| main_window(h.0 as isize)).into_iter().collect(),
-            ..Self::default()
+        let mut input = Self::default();
+        if let Some(t) = target {
+            input.before_action(t);
+            let start = focus_window(t, &[], 0).ok();
+            input.used = start.map(|h| main_window(h.0 as isize)).into_iter().collect();
         }
+        input
+    }
+
+    /// The control the next keys go to. A window that opened since the last
+    /// action belongs to the task now.
+    fn keys_go_to(&mut self, target: TargetBinding) -> Result<HWND, String> {
+        let mut titled = on_screen(target);
+        titled.retain(|(h, _)| has_title_bar(*h));
+        for main in winlist::opened(&titled, &self.seen) {
+            self.works_in(main);
+        }
+        self.before_action(target);
+        focus_window(target, &self.used, self.clicked)
+    }
+
+    fn works_in(&mut self, main: isize) {
+        self.used.retain(|w| *w != main);
+        self.used.push(main);
     }
 
     /// Freefall clicked or typed in this control: the next keys go there.
     fn uses(&mut self, h: HWND) {
         self.clicked = h.0 as isize;
-        let main = main_window(self.clicked);
-        self.used.retain(|w| *w != main);
-        self.used.push(main);
+        self.works_in(main_window(self.clicked));
     }
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
@@ -415,6 +444,11 @@ impl Input for WinInput {
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
+    }
+
+    fn before_action(&mut self, target: TargetBinding) {
+        let ours = probe::windows().into_iter().filter(|(_, w)| w.owner == target);
+        self.seen = ours.map(|(h, _)| h).collect();
     }
 
     fn acted_in(&mut self, window: i64, (x, y): (f64, f64)) {

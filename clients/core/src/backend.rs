@@ -64,6 +64,9 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// A numbered line is about to act in the app: windows that open from now
+    /// on may be its answer.
+    fn before_action(&mut self, _target: TargetBinding) {}
     /// A numbered line acted on a control of this top-level window, at this
     /// point of the screen. A backend that posts keys to one of the app's
     /// windows sends the next ones there.
