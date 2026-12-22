@@ -124,6 +124,17 @@ class GeminiLiveBackend:
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
+        heard = ""  # what the user said, in pieces, until it is final
+        answering = False
+
+        def said() -> list[LiveEvent]:
+            """The user's words are complete. `finished` says so, but the API
+            need not send it. A tool call and an answer come after them; only
+            their text can come later (it has no guaranteed order)."""
+            nonlocal heard
+            text, heard = heard, ""
+            return [LiveEvent("transcript_in", text=text, final=True)] if text.strip() else []
+
         while True:
             try:
                 msg = await s.recv_message()
@@ -137,6 +148,8 @@ class GeminiLiveBackend:
                 continue
             call = msg.get("toolCall")
             if isinstance(call, dict):
+                for ev in said():
+                    yield ev
                 for fc in call.get("functionCalls") or []:
                     yield LiveEvent(
                         "tool_call", call_id=str(fc.get("id", "")), name=fc.get("name", ""), args=fc.get("args") or {}
@@ -152,16 +165,27 @@ class GeminiLiveBackend:
             sc = msg.get("serverContent")
             if isinstance(sc, dict):
                 tx = sc.get("inputTranscription")
-                if isinstance(tx, dict) and tx.get("text"):
-                    yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
+                if isinstance(tx, dict):
+                    heard += tx.get("text") or ""
+                    if tx.get("finished"):
+                        for ev in said():
+                            yield ev
+                    elif tx.get("text"):
+                        yield LiveEvent("transcript_in", text=tx["text"])
                 # Text riding on the interrupted message is the tail of the
                 # reply just cut off. LiveAgent clears its reply on
                 # "interrupted", so yielding that tail after it would open the
                 # next reply with it. Display only: audio is left as it was.
                 interrupted = bool(sc.get("interrupted"))
                 if interrupted:
+                    # What the user said into the answer goes on after it.
+                    answering = False
                     yield LiveEvent("interrupted")
                 turn = sc.get("modelTurn")
+                if not interrupted and not answering and (turn or sc.get("outputTranscription")):
+                    answering = True
+                    for ev in said():
+                        yield ev
                 if isinstance(turn, dict):
                     for part in turn.get("parts") or []:
                         if not isinstance(part, dict) or part.get("thought"):
@@ -174,8 +198,17 @@ class GeminiLiveBackend:
                 out = sc.get("outputTranscription")
                 if isinstance(out, dict) and out.get("text") and not interrupted:
                     yield LiveEvent("transcript_out", text=out["text"])
-                if sc.get("turnComplete") and sc.get("interactionStatus") != "IN_PROGRESS":
+                # The whole answer is here at generationComplete. turnComplete
+                # comes when its voice would have been played to the end.
+                ended = sc.get("turnComplete") and sc.get("interactionStatus") != "IN_PROGRESS"
+                if answering and (sc.get("generationComplete") or ended):
+                    answering = False
+                    for ev in said():
+                        yield ev
+                if ended:
                     yield LiveEvent("turn_complete")
+                elif sc.get("generationComplete"):
+                    yield LiveEvent("answer_complete")
             meta = msg.get("usageMetadata")
             if isinstance(meta, dict):
                 yield LiveEvent("usage", usage=usage_from(meta))

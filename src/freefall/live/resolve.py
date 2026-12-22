@@ -13,13 +13,14 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
-from ..commands import POINTER, Command, parse_line
+from ..commands import POINTER, Command, element_name, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
@@ -66,6 +67,8 @@ SHORT_ROLES = {
     "text": "AXStaticText",
     "image": "AXImage",
 }
+# What takes text by its number, as the clients call it.
+TEXT_INPUTS = TEXT_ROLES | {"field", "combobox", "document"}
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -138,6 +141,10 @@ def words(text: str) -> list[str]:
     return out
 
 
+class SeveralFields(LookupError):
+    """A request that fits more than one text field. The text names them."""
+
+
 @dataclass
 class Found:
     x: int
@@ -149,6 +156,8 @@ class Found:
     role: str = ""
     element_id: str | None = None
     element_name: str | None = None
+    # The accessibility entry it came from, with every name the app gives it.
+    element: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -253,10 +262,41 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
     return matches
 
 
+# Words that turn a button's name into its opposite: "Don't Save" is not Save,
+# "Ne pas enregistrer" not Enregistrer. "No" and "Undo" do it only in front.
+NOT = set(
+    words("dont not never without ne pas jamais nicht ohne nie não nao sem sin nunca non senza niet zonder")
+    + words("inte utan ikke uden uten nie bez не без ei ilman 안 не")
+)
+_NOT = re.compile(r"\w\wn['’]t\b|\bsans\b|しない\b|않음\b")
+
+
+_FIELD_WORD = re.compile(r"\s+(?:text\s+)?(?:field|box|input|bar)$", re.IGNORECASE)
+
+
+def refuses(text: str) -> bool:
+    w = words(text)
+    return bool(w[:1] in (["no"], ["undo"]) or NOT.intersection(w) or _NOT.search(text.casefold()))
+
+
+def opposite(target: str, c: dict) -> bool:
+    """Named the opposite of what was asked: "Don't Save" for "save", or
+    "Save" for "don't save"."""
+    name = str(c.get("title") or c.get("label") or "")
+    if words(target)[:1] != ["no"]:
+        name = re.sub(r"^\s*no\s*[^\w\s]", "", name, flags=re.IGNORECASE)  # "No, keep it" keeps it
+    return refuses(name) != refuses(target)
+
+
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
     toks = words(target.lower().replace("check box", "checkbox"))
+    # A button that does the opposite is no match, not even when it is the only
+    # one. A link or a row may just have such a word in its title.
+    buttons = ("AXButton", "AXMenuItem")
     candidates = [c for c in candidates if fits(toks, c)]
+    turned = [c for c in candidates if role_of(c) in buttons and opposite(target, c)]
+    candidates = [c for c in candidates if c not in turned]
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
     for t in toks:
@@ -267,7 +307,11 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         candidates = _full_name_matches(target, roles, candidates) or candidates
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
     if not content and not roles:
-        return None  # No candidate can score above zero. Other tiers may still understand the target.
+        # No candidate can score above zero, but a filler word can be a whole
+        # name too: the button "Open", the field "To".
+        called = [c for c in candidates if named_in(target, c) == 3 and c.get("w", 1) > 0 and c.get("h", 1) > 0]
+        called = [c for c in called if role_of(c) != "AXStaticText"] or called
+        return (called[0], 1.0) if len(called) == 1 else None
 
     if ordinal is None:
         # Scores cannot exceed one, so once a perfect match is in, a later
@@ -297,8 +341,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if not scored:
         return None
     best = max(s for s, _ in scored)
-    if best < threshold:
-        return None
+    against = max((score_candidate(content, roles, c) for c in turned), default=0.0)
+    if best < threshold or best <= against and best < 1.0:
+        return None  # nothing close, or what is as close says the opposite: then not a half match
     if ordinal is None:
         # A control called just what was asked wins: the button "Close tab", not
         # a tab "Closed". Then the best match. Between equal ones it is the one
@@ -309,7 +354,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
             s, c = sc
             n = named_in(target, c)
             called = n == 3 and s >= threshold and role_of(c) != "AXStaticText"
-            return called, s, n, bool(c.get("layer"))
+            return called, s, not opposite(target, c), n, bool(c.get("layer"))
 
         ranks = [rank(sc) for sc in scored]
         first = max(ranks)
@@ -335,6 +380,27 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if i >= len(group) or (not content and group[i].get("role") == "button"):
         return None  # On Windows "third button" would be Close
     return group[i], best
+
+
+def pick_field(target: str, fields: list[dict]) -> tuple[dict | None, list[dict]]:
+    """The text field a request names, and all of them when it names several
+    as well: "name" is both First name and Last name."""
+
+    def one(fit: list[dict]) -> tuple[dict | None, list[dict]]:
+        return (fit[0], []) if len(fit) == 1 else (None, fit)
+
+    fields = [c for c in fields if c.get("w", 1) > 0 and c.get("h", 1) > 0]
+    bare = _FIELD_WORD.sub("", target.strip())
+    if fit := [c for c in fields if 3 in (named_in(target, c), named_in(bare, c))]:
+        return one(fit)
+    said = [w for w in words(bare) if w not in STOP]
+    names = [set(words(" ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id")))) for c in fields]
+    if said and (fit := [c for c, name in zip(fields, names) if name.issuperset(said)]):
+        return one(fit)  # also "last name", which is no count here
+    if any(w in ORDINALS for w in said):  # "second address"
+        m = match_ax(target, fields)
+        return (m[0] if m else None), []
+    return one([c for c in fields if match_ax(target, [c])])
 
 
 class ProviderGrounder:
@@ -373,7 +439,7 @@ class ProviderGrounder:
             Message("system", "You are a GUI grounding model. Output one command line only."),
             Message("user", prompt),
         ]
-        text = ""
+        text, places = "", set()
         self.calls += 1
         async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
             text += chunk
@@ -388,9 +454,12 @@ class ProviderGrounder:
                 p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
             else:
                 p = parse_line(line, width=frame.width, height=frame.height)
-            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+            if isinstance(p, Command) and p.verb in POINTER:
+                clicks = p.verb in ("click", "double")  # which button does not matter here
+                places.add((int(p.args["x"]), int(p.args["y"])) if clicks else None)
+        # A scroll or a move names a place too, often the middle of the
+        # picture, when the model does not see the target. Two places are none.
+        return places.pop() if len(places) == 1 else None
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
@@ -439,6 +508,7 @@ class Resolver:
             c.get("role", ""),
             own_id or None,
             name or None,
+            element=c,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
@@ -504,9 +574,10 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 1.5, fields: bool = False) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        then the grounder. `fields`: text fields only, and no guess, since
+        text in the wrong field is worse than none (SeveralFields)."""
         # Only a genuinely blank description can skip all tiers. A symbol
         # or a name outside the tokenizer's vocabulary can still be visible.
         if not target.strip():
@@ -522,7 +593,14 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            m = match_ax(target, cands)
+            if fields:  # not the label or the button of the same name
+                cands = [c for c in cands if c.get("role") in TEXT_INPUTS]
+                c, several = pick_field(target, cands)
+                if several:
+                    raise SeveralFields(", ".join(repr(element_name(c)[:40]) for c in several[:8]))
+                m = c and (c, 1.0)
+            else:
+                m = match_ax(target, cands)
             if m:
                 c, s = m
                 self.stats["ax"] += 1
@@ -531,6 +609,9 @@ class Resolver:
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
+        if fields:
+            self.stats["miss"] += 1
+            return None
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
