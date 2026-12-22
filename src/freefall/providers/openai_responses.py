@@ -10,6 +10,12 @@ import httpx
 from ._http import _safe_error_text
 from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
 
+# OpenAI counts what the model thinks into max_output_tokens, as OpenRouter and
+# Gemini do. Without room for it on top a turn can end before a line is written.
+# More than for those two: Freefall sets no effort here, so the model thinks at
+# its own default. Billed only when used; gpt-4o takes 16,384 in all at most.
+THINKING_HEADROOM = 8192
+
 
 def image_part(frame: Frame):
     data = base64.b64encode(frame.jpeg).decode("ascii")
@@ -44,7 +50,7 @@ class OpenAIResponses:
             "input": inputs(messages, images),
             "stream": True,
             "store": False,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": max_tokens + THINKING_HEADROOM,
         }
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
