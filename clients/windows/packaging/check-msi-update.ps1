@@ -9,9 +9,11 @@
   - tray: the installed tray runs with its own brain, and a second start shows
     the first one's window. Then the update is installed. No process from
     before it may be left, Apps and features lists Freefall once, no restart is
-    needed, and a new start gives a new tray and a new brain with the saved
-    setting.
-  - terminal: the same with a brain that freefall-brain.cmd started.
+    needed, and one new tray comes back by itself, without a window, with a new
+    brain and the saved setting.
+  - terminal: the same with a brain that freefall-brain.cmd started. No tray
+    ran, so none may start.
+  - uninstall while the tray runs: nothing is left running or on disk.
   Every msiexec log is written next to the MSI.
 
 .EXAMPLE
@@ -32,6 +34,7 @@ $SttFile = Join-Path $env:APPDATA "Freefall\tray-stt.txt"
 if (Test-Path -LiteralPath $InstallDir) { throw "this check needs a machine without Freefall" }
 Add-Type -Namespace FreefallUpdate -Name User32 -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
 [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wp, System.Text.StringBuilder lp, uint flags, uint timeout, out IntPtr result);
 '@
@@ -79,7 +82,10 @@ function Show-Running([string] $When, $Processes) {
 
 # Start the tray and wait for its own brain. Returns the two process ids.
 function Start-Tray {
-  $Tray = Start-Process -FilePath $TrayExe -WorkingDirectory $InstallDir -PassThru
+  Wait-Tray (Start-Process -FilePath $TrayExe -WorkingDirectory $InstallDir -PassThru)
+}
+
+function Wait-Tray($Tray) {
   $Status = ""
   $Watch = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $Status.StartsWith("Ready")) {
@@ -119,6 +125,22 @@ function Test-Update([string] $Name, [string] $Package) {
   foreach ($f in @($TrayExe, $BrainExe)) { if (-not (Test-Path -LiteralPath $f)) { "${Name}: missing after the update: $f" } }
 }
 
+# The tray that Windows Installer started again: one, with only its icon.
+function Get-TrayBack {
+  $Watch = [System.Diagnostics.Stopwatch]::StartNew()
+  do {
+    Start-Sleep -Milliseconds 500
+    $Trays = @(Get-Running | Where-Object { $_.ExecutablePath -eq $TrayExe })
+  } while (-not $Trays -and $Watch.Elapsed.TotalSeconds -lt 30)
+  if ($Trays.Count -ne 1) { throw "$($Trays.Count) trays run" }
+  Write-Host "back by itself: $($Trays[0].CommandLine)"
+  $Ids = Wait-Tray (Get-Process -Id $Trays[0].ProcessId)
+  if ([FreefallUpdate.User32]::IsWindowVisible([FreefallUpdate.User32]::FindWindowW("FreefallTray", "Freefall task"))) {
+    throw "its task window opened by itself"
+  }
+  $Ids
+}
+
 $Installed = $Msi
 try {
   if ((Invoke-Msiexec "/i" $Msi "update-first.log") -ne 0) { throw "the first install failed" }
@@ -135,7 +157,7 @@ try {
   $Update = New-Update "Freefall-update-1.msi"
   $Problems += @(Test-Update "tray" $Update)
   $Installed = $Update
-  try { [void](Start-Tray) } catch { $Problems += "tray, started after the update: $($_.Exception.Message)" }
+  try { [void](Get-TrayBack) } catch { $Problems += "tray, after the update: $($_.Exception.Message)" }
   Get-Running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 2
 
@@ -150,11 +172,20 @@ try {
   $Problems += @(Test-Update "terminal" $Update)
   $Installed = $Update
   Write-Host "terminal window still open: $(-not $Console.HasExited)"
+  if (Get-Running | Where-Object { $_.ExecutablePath -eq $TrayExe }) { $Problems += "terminal: a tray started that did not run before" }
   try { [void](Start-Tray) } catch { $Problems += "tray, started after the terminal case: $($_.Exception.Message)" }
+
+  $Code = Invoke-Msiexec "/x" $Update "update-uninstall.log"
+  if ($Code -ne 0) { $Problems += "uninstall while the tray runs ended with $Code" }
+  Start-Sleep -Seconds 5
+  $Left = @(Get-Running)
+  Show-Running "uninstall: after it" $Left
+  if ($Left) { $Problems += "uninstall: $($Left.Count) programs still run" }
+  if (Test-Path -LiteralPath $InstallDir) { $Problems += "uninstall: $InstallDir is still there" }
 } finally {
   Get-Running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 2
-  [void](Invoke-Msiexec "/x" $Installed "update-remove.log")
+  if (Test-Path -LiteralPath $InstallDir) { [void](Invoke-Msiexec "/x" $Installed "update-remove.log") }
   Remove-Item -LiteralPath $SttFile -Force -ErrorAction SilentlyContinue
   foreach ($Log in @(Get-ChildItem -LiteralPath $Logs -Filter "update-*.log")) {
     Write-Host "--- $($Log.Name)"
