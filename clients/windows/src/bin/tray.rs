@@ -2649,11 +2649,11 @@ mod app {
                         GetWindowRect(yes, &mut at).unwrap();
                         SetCursorPos((at.left + at.right) / 2, (at.top + at.bottom) / 2).unwrap();
                     }
-                    let press = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dwFlags| INPUT {
+                    let press = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flag| INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
                             mi: MOUSEINPUT {
-                                dwFlags,
+                                dwFlags: flag,
                                 ..Default::default()
                             },
                         },
@@ -2678,9 +2678,10 @@ mod app {
                     let cover = unsafe {
                         let mut at = RECT::default();
                         GetWindowRect(window, &mut at).unwrap();
+                        // Not a STATIC: Windows looks through one of the same thread.
                         CreateWindowExW(
                             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                            w!("STATIC"),
+                            w!("FreefallTrayTest"),
                             w!(""),
                             WS_POPUP | WS_VISIBLE,
                             at.left + 60,
