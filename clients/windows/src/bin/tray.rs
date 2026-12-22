@@ -1380,7 +1380,7 @@ mod app {
                 close_question(app);
                 return set_status(app, t::CHANGED_STATUS);
             }
-            (Some(Line::Closed { id, yes }), Some(q)) => q.closed(id, yes, now),
+            (Some(Line::Closed { id, yes }), Some(q)) => q.closed(id, yes == Some(true), now),
             (Some(voice), Some(q)) => {
                 q.voice(&voice);
                 Act::Nothing
@@ -2701,7 +2701,7 @@ mod app {
                         .unwrap()
                     };
                     work_until(3, || false);
-                    assert!(heading().contains("sends this in 1 s"), "{}", heading());
+                    assert!(heading().contains("Move it away"), "{}", heading());
                     unsafe { DestroyWindow(cover) }.unwrap();
                     let sent = || heading() == "Sending.";
                     assert!(work_until(5, sent), "{:?} {}", ask_window::sight(window), heading());

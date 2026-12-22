@@ -18,6 +18,8 @@ use freefall_client_core::spoken::{LISTENING, NOT_READ};
 const BEFORE_YES: Duration = Duration::from_millis(700);
 /// After its yes a send can still be stopped here for this long.
 const AFTER_YES: Duration = Duration::from_millis(1500);
+/// Covered for this long, the window says why its yes does not work.
+const COVERED: Duration = Duration::from_secs(1);
 /// How often [`Question::tick`] is called. A longer gap (the PC slept) counts
 /// as no more than two of them.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -32,8 +34,9 @@ pub enum Line<'a> {
         wait: Option<u64>,
         text: &'a str,
     },
-    /// It closed, whoever answered.
-    Closed { id: &'a str, yes: bool },
+    /// It closed. None: without an answer from here. The brain may have heard
+    /// a yes itself, so nobody can tell.
+    Closed { id: &'a str, yes: Option<bool> },
     /// The voice is done and the microphone is on.
     Listening,
     /// The microphone is off, or there is no voice.
@@ -56,7 +59,12 @@ pub fn read(line: &str) -> Option<Line<'_>> {
         "changed" if line == CHANGED => Some(Line::Changed(rest)),
         "asked" => {
             let (id, how) = rest.split_once(' ')?;
-            Some(Line::Closed { id, yes: how == "yes" })
+            let yes = match how {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            };
+            Some(Line::Closed { id, yes })
         }
         "ask" | "goes" => {
             let (id, rest) = rest.split_once(' ')?;
@@ -79,8 +87,9 @@ pub fn log(line: &str) -> String {
     match read(line) {
         Some(Line::Opened { wait: None, text, .. }) => format!("Freefall asks: {text}"),
         Some(Line::Opened { text, .. }) => format!("Freefall goes ahead unless you stop it: {text}"),
-        Some(Line::Closed { yes: true, .. }) => "The answer was yes.".into(),
-        Some(Line::Closed { .. }) => "There was no yes, so Freefall did not do it.".into(),
+        Some(Line::Closed { yes: Some(true), .. }) => "The answer was yes.".into(),
+        Some(Line::Closed { yes: Some(false), .. }) => "The answer was no, so Freefall did not do it.".into(),
+        Some(Line::Closed { yes: None, .. }) => "The question is closed.".into(),
         Some(Line::Listening) => "The microphone is on for your answer.".into(),
         Some(Line::Told(text) | Line::Changed(text)) => text.into(),
         _ => line.into(),
@@ -118,6 +127,7 @@ pub struct Question {
     unread: bool,
     listening: bool,
     in_sight: Duration,
+    out_of_sight: Duration,
     counted: Duration,
     last: Instant,
     /// When its yes was given.
@@ -134,6 +144,7 @@ impl Question {
             unread: false,
             listening: false,
             in_sight: Duration::ZERO,
+            out_of_sight: Duration::ZERO,
             counted: Duration::ZERO,
             last: now,
             yes: None,
@@ -166,14 +177,13 @@ impl Question {
             let over = now.saturating_duration_since(at) >= AFTER_YES;
             return if over { Act::Close } else { Act::Nothing };
         }
-        self.in_sight = if sight.seen {
-            self.in_sight + passed
+        (self.in_sight, self.out_of_sight) = if sight.seen {
+            (self.in_sight + passed, Duration::ZERO)
         } else {
-            Duration::ZERO
+            (Duration::ZERO, self.out_of_sight + passed)
         };
         let Some(wait) = self.wait else { return Act::Nothing };
-        let heard = self.listening && !self.unread;
-        if sight.touched || self.reading || !heard && !sight.seen {
+        if sight.touched || self.reading || !self.heard() && !sight.seen {
             return Act::Nothing;
         }
         self.counted += passed;
@@ -182,6 +192,11 @@ impl Question {
         }
         self.yes = Some(now);
         Act::Tell(format!("answer {} yes", self.id))
+    }
+
+    /// Whoever listens knows all of it and can stop it.
+    fn heard(&self) -> bool {
+        self.listening && !self.unread
     }
 
     /// The button that says yes works now.
@@ -203,12 +218,17 @@ impl Question {
 
     /// The line above the text, and the names of the two buttons.
     pub fn words(&self) -> (String, &'static str, &'static str) {
+        let covered = self.out_of_sight >= COVERED;
+        let move_it = |yes| format!("Another window covers a part of this one. Move it away to press \"{yes}\".");
         let Some(wait) = self.wait else {
+            let yes = "Yes, do it";
             let say = "Freefall asks. Say yes or no, or press a button. No ends the task.";
-            return (say.into(), "Yes, do it", "No");
+            return (if covered { move_it(yes) } else { say.into() }, yes, "No");
         };
         let head = if self.yes.is_some() {
             "Sending.".into()
+        } else if covered && !self.heard() {
+            move_it("Send now")
         } else {
             let left = wait.saturating_sub(self.counted).as_secs_f32().ceil() as u64;
             format!("Freefall sends this in {left} s, as you asked. Say no or press Cancel to stop it.")
@@ -264,8 +284,21 @@ mod tests {
             read("goes k_1 55 3 In \"Dana\": Hi"),
             opened("k_1", Some(3), "In \"Dana\": Hi")
         );
-        assert_eq!(read("asked k_1 yes"), Some(Line::Closed { id: "k_1", yes: true }));
-        assert_eq!(read("asked k_1 gone"), Some(Line::Closed { id: "k_1", yes: false }));
+        assert_eq!(
+            read("asked k_1 yes"),
+            Some(Line::Closed {
+                id: "k_1",
+                yes: Some(true)
+            })
+        );
+        assert_eq!(
+            read("asked k_1 no"),
+            Some(Line::Closed {
+                id: "k_1",
+                yes: Some(false)
+            })
+        );
+        assert_eq!(read("asked k_1 gone"), Some(Line::Closed { id: "k_1", yes: None }));
         assert_eq!(read("answer: listening"), Some(Line::Listening));
         assert_eq!(read("answer: on the screen only"), Some(Line::NotRead));
         for line in ["answer: microphone off", "answer: no voice."] {
@@ -295,7 +328,9 @@ mod tests {
             ("ask k_1 55 press #1", "Freefall asks: press #1"),
             ("goes k_1 55 3 Hi", "Freefall goes ahead unless you stop it: Hi"),
             ("asked k_1 yes", "The answer was yes."),
-            ("asked k_1 gone", "There was no yes, so Freefall did not do it."),
+            ("asked k_1 no", "The answer was no, so Freefall did not do it."),
+            // The brain heard the answer itself, and it may have been a yes.
+            ("asked k_1 gone", "The question is closed."),
             ("told Press Send yourself.", "Press Send yourself."),
             ("answer: microphone off", "answer: microphone off"),
         ] {
@@ -405,5 +440,16 @@ mod tests {
         let (head, yes, no) = Clock::new(None).0.words();
         assert!(head.contains("Say yes or no"));
         assert_eq!((yes, no), ("Yes, do it", "No"));
+        // Yes is grey under another window: say why, not at once.
+        for wait in [None, Some(3)] {
+            let mut covered = Clock::new(wait);
+            covered.0.voice(&Line::Off);
+            covered.run(HIDDEN, 5);
+            assert!(!covered.0.words().0.contains("Move it away"));
+            covered.run(HIDDEN, 6);
+            assert!(covered.0.words().0.contains("Move it away"));
+            covered.run(SEEN, 1);
+            assert!(!covered.0.words().0.contains("Move it away"));
+        }
     }
 }
