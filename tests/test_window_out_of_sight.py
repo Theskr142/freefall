@@ -83,6 +83,24 @@ def test_a_click_where_another_window_is_in_front_is_told_to_the_model(line):
     asyncio.run(run())
 
 
+def test_a_text_that_another_window_of_the_app_cut_short_is_told_as_partly_typed():
+    """The app looks for the window again after a Return or Tab, and the person may have gone to another one."""
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
+            asked = []
+            work = asyncio.create_task(planner(s, 'type "one\\ttwo"', asked=asked).run("write one and two"))
+            await answer(ws, (await until(ws, "computer.commands"))["cmds"][0], "other_window")
+            await asyncio.sleep(0.4)
+            assert len(asked) == 1 and not work.done()
+            await picture(ws, 18)
+            await finishes(ws, work, on_frame=18)
+            assert "The text may be partly typed" in asked[1]
+            assert "did not run" not in asked[1] and "nothing was typed" not in asked[1]
+
+    asyncio.run(run())
+
+
 def test_no_new_picture_after_a_refused_click_ends_the_task():
     """The screen the model knows may be older than the half of the click that went out."""
 
