@@ -23,6 +23,7 @@
 pub mod apps;
 pub mod background;
 pub mod brain;
+pub mod follow_up;
 pub mod frame;
 pub mod hooks;
 pub mod keys;

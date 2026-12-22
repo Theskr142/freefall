@@ -404,6 +404,12 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    /// Context for the next request. The brain keeps it for this connection
+    /// only and marks it as untrusted for the model.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }

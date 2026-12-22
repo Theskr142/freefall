@@ -46,8 +46,10 @@ mod app {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
+    use freefall_client_core::earlier;
     use freefall_client_core::owner::{self, Place};
     use freefall_windows::brain::{self, StartedBrain};
+    use freefall_windows::follow_up::{Conversation, FollowUps};
     use freefall_windows::runs::{Client, Runs, Start};
     use freefall_windows::starts::Brains;
     use freefall_windows::tray as t;
@@ -138,6 +140,9 @@ mod app {
         token: Option<String>,
         args: Vec<String>,
         kind: t::Kind,
+        /// What was typed; None when it is still to be spoken.
+        request: Option<String>,
+        conversation: Option<Conversation>,
     }
 
     /// A client process the tray started.
@@ -192,6 +197,8 @@ mod app {
         listening: bool,
         /// On a brain this tray did not start, which its saved Settings miss.
         reused: bool,
+        /// The last requests and answers, in memory only.
+        follow_ups: FollowUps,
     }
 
     /// The hidden tray window, for WM_CLOSE and WM_DESTROY (which may come
@@ -665,7 +672,10 @@ mod app {
         args: Vec<String>,
         private: String,
         kind: t::Kind,
+        request: Option<String>,
+        mode: String,
     ) {
+        let planner = load_provider().text();
         std::thread::spawn(move || {
             let mut cmd = client(&["--brain".into(), url.clone()], &token, &url);
             let mut pipes = None;
@@ -690,8 +700,11 @@ mod app {
                         STOPPED_FIRST.into()
                     } else if code == Some(0) {
                         let who = t::recipients(&text).unwrap_or_else(|| "The brain named no hosted service.".into());
+                        let live = kind == t::Kind::Live;
                         let consent = Consent {
                             number,
+                            conversation: Conversation::of(&mode, &planner, &who, &private, live, token.is_some()),
+                            request,
                             question: t::consent_question(&who, &private, kind, token.is_none()),
                             url,
                             token,
@@ -716,12 +729,21 @@ mod app {
         });
     }
 
-    fn run_task(hwnd: isize, send: Sender<Event>, runs: Runs<Process>, c: Consent) {
+    /// `before`: what the client may tell the brain about earlier requests.
+    fn run_task(hwnd: isize, send: Sender<Event>, runs: Runs<Process>, mut c: Consent, before: Option<String>) {
         std::thread::spawn(move || {
+            if before.is_some() {
+                c.args.push("--earlier".into());
+            }
             let mut cmd = client(&c.args, &c.token, &c.url);
             let mut pipes = None;
             let started = runs.run(c.number, || {
-                let (process, out, err) = spawn(&mut cmd, true)?;
+                let (mut process, out, err) = spawn(&mut cmd, true)?;
+                if let (Some(text), Some(input)) = (&before, process.input.as_mut()) {
+                    // The pipe holds it all, so this waits for nobody. A
+                    // client that cannot read it says so itself.
+                    let _ = input.write_all(earlier::line(text).as_bytes());
+                }
                 pipes = Some((out, err));
                 Ok(process)
             });
@@ -1221,6 +1243,7 @@ mod app {
     /// The user's own Stop or Save: the end of that request needs no notice.
     fn user_stop(app: &mut App) {
         app.stopped = app.request;
+        app.follow_ups.stopped();
         stop_task(app);
     }
 
@@ -1346,6 +1369,8 @@ mod app {
             args,
             private,
             kind,
+            (kind == t::Kind::Text).then_some(task),
+            mode.to_string(),
         );
     }
 
@@ -1381,8 +1406,10 @@ mod app {
         unsafe {
             let _ = ShowWindow(app.settings, SW_HIDE);
         }
-        // A request made with the old settings ends here, started or not.
+        // A request made with the old settings ends here, started or not, and
+        // another model gets nothing of what was said before.
         user_stop(app);
+        app.follow_ups.forget();
         // Stop our brain, started or still starting, and start one with the new settings.
         app.again = None;
         set_status(app, "Restarting the brain...");
@@ -1418,6 +1445,7 @@ mod app {
             }
             // Only shown: confirmations are denied in this build.
             Event::Line(l) => {
+                app.follow_ups.line(&l, Instant::now());
                 append_log(app.task, &l);
                 if let Some(status) = app.active.and_then(|kind| t::listening_status(kind, &l)) {
                     app.listening = true;
@@ -1426,6 +1454,7 @@ mod app {
                 }
             }
             Event::Done(number, end, s) => {
+                app.follow_ups.ended();
                 append_log(app.task, &s);
                 // The next request may already have its own buttons and status.
                 if number == app.request {
@@ -1455,13 +1484,19 @@ mod app {
     /// Stop, Quit and a Settings save still work while the question is open;
     /// each of them ends the request, and then a yes starts nothing.
     fn ask_consent(c: Consent) {
-        let Some((task, stopped)) = with_app(|a| {
+        let Some((task, stopped, before)) = with_app(|a| {
             a.no_answers = 0;
-            (a.task, a.runs.stopped(c.number))
+            let before = a.follow_ups.before(c.conversation.as_ref(), Instant::now());
+            (a.task, a.runs.stopped(c.number), before.is_some())
         }) else {
             return;
         };
-        let yes = !stopped && ask(task, &c.question, START_QUESTION);
+        let question = if before {
+            t::also_earlier(&c.question)
+        } else {
+            c.question.clone()
+        };
+        let yes = !stopped && ask(task, &question, START_QUESTION);
         with_app(|app| {
             // Looked at again after the answer: a Stop, Quit or save may have
             // come meanwhile, and then no answer starts anything.
@@ -1484,7 +1519,11 @@ mod app {
             app.active = Some(c.kind);
             app.listening = false;
             set_buttons(app);
-            run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c);
+            // Looked at again: some of it may have grown too old meanwhile.
+            let now = Instant::now();
+            let before = app.follow_ups.before(c.conversation.as_ref(), now);
+            app.follow_ups.asked(c.request.as_deref(), now);
+            run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c, before);
         });
     }
 
@@ -1562,7 +1601,10 @@ mod app {
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_BRAIN => {
-                with_app(check_brain);
+                with_app(|a| {
+                    check_brain(a);
+                    a.follow_ups.expire(Instant::now());
+                });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ICON => {
@@ -1721,6 +1763,7 @@ mod app {
                     active: None,
                     listening: false,
                     reused: false,
+                    follow_ups: FollowUps::default(),
                 })
             });
             append_log(
@@ -1948,6 +1991,7 @@ mod app {
                         active: None,
                         listening: false,
                         reused: false,
+                        follow_ups: FollowUps::default(),
                     })
                 });
                 let open = || unsafe { IsWindowVisible(task) }.as_bool();
@@ -2157,6 +2201,8 @@ mod app {
                             token: None,
                             args: Vec::new(),
                             kind: t::Kind::Text,
+                            request: None,
+                            conversation: None,
                         });
                         let told = notices();
                         if by_the_user {
@@ -2166,6 +2212,25 @@ mod app {
                         }
                     });
                 }
+            }
+
+            /// What the client prints reaches the next request.
+            #[test]
+            fn an_answer_in_the_log_is_kept_for_the_follow_up() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|_| {
+                    with_app(|a| {
+                        let now = Instant::now();
+                        let chat = Conversation::of("guide", "synthetic", "none", "", false, true);
+                        a.follow_ups.before(chat.as_ref(), now);
+                        a.follow_ups.asked(Some("Rename the invoice"), now);
+                        on_event(a, Event::Line("say: March or April?".into()));
+                        let told = a.follow_ups.before(chat.as_ref(), Instant::now()).unwrap();
+                        assert!(told.ends_with("Freefall answered: March or April?"));
+                    });
+                });
             }
 
             /// Passes without the notices too: this always opened the window.

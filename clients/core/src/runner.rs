@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
+use crate::earlier::Earlier;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
@@ -64,6 +65,8 @@ pub struct Args {
     pub drive_consent: bool,
     /// Ask about each confirmation (stdout line, stdin answer) instead of denying.
     pub confirm_ask: bool,
+    /// The requests before this one, from the launcher.
+    pub earlier: Earlier,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -94,6 +97,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
         speak: false,
         drive_consent: false,
         confirm_ask: false,
+        earlier: Earlier::None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -106,6 +110,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--earlier" => a.earlier = Earlier::OnInput,
             "--voice" => a.voice = Some(Voice::Mic),
             "--voice-file" => a.voice = Some(Voice::File(value()?)),
             "--live" => a.live = true,
@@ -158,6 +163,11 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    // The consent question reads the input too, so not without --yes.
+    let asks = a.text.is_some() || (a.voice.is_some() && !a.live);
+    if a.earlier != Earlier::None && (!asks || !a.yes) {
+        return Err("--earlier goes with a request and --yes".into());
     }
     Ok(a)
 }
@@ -317,6 +327,7 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let earlier = a.earlier.text()?;
     // Refuse audio that cannot work before connecting: no frame leaves for a
     // run that could never start. The microphone itself opens after consent.
     let file = match &a.voice {
@@ -394,6 +405,9 @@ pub fn run_with_output(
         }
         // A brain that already closed, even behind a label, gets no frame.
         c.closed_before_capture()?;
+    }
+    if let Some(text) = &earlier {
+        c.set_memory(text)?;
     }
     // Stdin lines: the end of a push to talk or of Live, and confirmation
     // answers. Read only after consent, which may read stdin itself.
@@ -1051,6 +1065,8 @@ mod tests {
     struct Received {
         frames: usize,
         kinds: Vec<String>,
+        /// What each `memory.set` said.
+        memory: Vec<String>,
     }
 
     /// A WebSocket brain on a free loopback port that answers
@@ -1068,6 +1084,7 @@ mod tests {
             let mut got = Received {
                 frames: 0,
                 kinds: Vec::new(),
+                memory: Vec::new(),
             };
             while let Ok(msg) = ws.read() {
                 match msg {
@@ -1075,6 +1092,9 @@ mod tests {
                     Message::Text(text) => {
                         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                         let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        if kind == ev::MEMORY_SET {
+                            got.memory.push(v["data"]["text"].as_str().unwrap().to_string());
+                        }
                         let reply = match kind.as_str() {
                             ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
                             ev::INPUT_TEXT_APPEND => {
@@ -1196,6 +1216,46 @@ mod tests {
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn earlier_requests_reach_the_brain_after_the_yes_and_before_the_new_one() {
+        use crate::protocol::ev;
+        let earlier = "User asked: Rename the invoice\nFreefall answered: Which one, March or April?";
+        let run = |text: Option<&str>, answers: &[Option<&str>]| {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut a = parse_args(&s(&["--brain", &url, "--text", "April", "--seconds", "5"])).unwrap();
+            a.earlier = text.map_or(Earlier::None, |t| Earlier::Text(t.into()));
+            let (hooks, _) = real_hooks(&consent_file("earlier"), answers);
+            let mut out = Vec::new();
+            let end = run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l));
+            assert!(!out.join("\n").contains("invoice"), "never printed: {out:?}");
+            (end.is_ok(), brain.join().unwrap())
+        };
+        let (ran, got) = run(Some(earlier), &[Some("yes")]);
+        assert!(ran);
+        assert_eq!(got.memory, [earlier]);
+        let at = |kind: &str| got.kinds.iter().position(|k| k == kind).unwrap();
+        assert!(at(ev::MEMORY_SET) < at(ev::INPUT_TEXT_APPEND), "{:?}", got.kinds);
+        let (ran, got) = run(Some(earlier), &[Some("no")]);
+        assert!(!ran && got.memory.is_empty(), "no yes, no context");
+        let (ran, got) = run(None, &[Some("yes")]);
+        assert!(ran && !got.kinds.iter().any(|k| k == ev::MEMORY_SET));
+    }
+
+    #[test]
+    fn earlier_requests_come_with_a_request_and_a_yes() {
+        let parse = |args: &[&str]| parse_args(&s(args)).map(|a| a.earlier);
+        let request = ["--earlier", "--yes", "--text", "April"];
+        assert_eq!(parse(&request), Ok(Earlier::OnInput));
+        assert_eq!(parse(&request[1..]), Ok(Earlier::None));
+        for args in [
+            &["--earlier"][..],
+            &["--earlier", "--yes"],
+            &["--earlier", "--text", "April"],
+        ] {
+            assert!(parse(args).unwrap_err().starts_with("--earlier goes with"), "{args:?}");
+        }
     }
 
     #[test]
