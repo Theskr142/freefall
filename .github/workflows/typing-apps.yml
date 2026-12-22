@@ -1,0 +1,42 @@
+# Throwaway measurement, only on the windows-rc-try-typing-apps branch; never
+# merged. It types and clicks in ten ordinary apps on the runner's own desktop,
+# before and after our own change. Read-only token, no secrets.
+name: Typing in apps
+
+on:
+  push:
+    branches: ["windows-rc-try-typing-apps"]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 4e2a36923b
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  apps:
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+      - name: The change, and the version before it
+        shell: bash
+        run: |
+          mkdir -p /c/p
+          cp scripts/apps/* /c/p/
+          git diff "$BASE" HEAD -- clients/windows/src > ../change.patch
+          python -c "import lzma; lzma.open(r'C:\p\p.xz', 'wb').write(open('../change.patch', 'rb').read())"
+          git checkout --quiet "$BASE"
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Ten apps
+        shell: pwsh
+        run: C:\p\run.ps1
