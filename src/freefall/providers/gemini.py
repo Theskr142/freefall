@@ -130,7 +130,11 @@ class GeminiProvider:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            code=err.get("code"),
+                            in_stream=True,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")

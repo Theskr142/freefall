@@ -105,7 +105,11 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError(
+                    f"{self.vendor} error: {redact_provider_text(msg)[:200]}",
+                    code=err.get("code") if isinstance(err, dict) else None,
+                    in_stream=True,
+                )
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
                 if text:

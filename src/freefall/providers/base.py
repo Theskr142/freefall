@@ -63,7 +63,14 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        *args: object,
+        status: int | None = None,
+        retry_after: float | None = None,
+        code: object = None,
+        in_stream: bool = False,
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
@@ -71,13 +78,19 @@ class ProviderError(RuntimeError):
         # seconds, when there was one (blip_delay and next_step read them).
         self.status = status
         self.retry_after = retry_after
+        # The code of an error event inside a stream that began with HTTP 200
+        # (Gemini, Chat Completions servers such as OpenRouter), as sent.
+        self.code = code
+        # Raised for such an event, with a code or without one: its text is
+        # the server's message, never read for a status (`_status`).
+        self.in_stream = in_stream
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
-# not retried.
-BLIP_STATUS = frozenset({500, 502, 503, 504})
+# not retried. 529 is Anthropic's "overloaded".
+BLIP_STATUS = frozenset({500, 502, 503, 504, 529})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 # A limit of so many requests a minute (free models, new accounts): the turn
@@ -85,7 +98,10 @@ BLIP_MAX_WAIT_S = 5.0
 LIMIT_MAX_WAIT_S = 60.0
 LIMIT_TOTAL_WAIT_S = 120.0  # in a row, for one turn
 LIMIT_WAITS_S = (1.0, 5.0, 15.0, 30.0)  # at least, by try; services often do not say how long
-_HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+# The adapters' own form for an HTTP error, "HTTP 503 from host: ...", at the
+# start of the message. A status that a server's message quotes further on
+# ("Earlier HTTP 529 from gateway") is not the status of this reply.
+_HTTP_STATUS = re.compile(r"HTTP (\d{3}) from ")
 # "request (5603 tokens) exceeds the available context size (4096 tokens)" (Ollama,
 # llama.cpp), "maximum context length is 4096 tokens" (vLLM), "greater than the
 # context length" (LM Studio).
@@ -111,11 +127,17 @@ def _chain(exc: BaseException):
 
 
 def _status(e: BaseException) -> int | None:
-    status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
-    if status is None and isinstance(e, ProviderError):
-        m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
-        status = int(m.group(1)) if m else None
-    return status
+    if not isinstance(e, ProviderError):
+        return None
+    status = getattr(e, "status", None)
+    if status is not None:
+        return status
+    if getattr(e, "in_stream", False):
+        # An error event inside a stream: its own code decides, and with no
+        # code it is not retried. Never an "HTTP 529" that its message quotes.
+        return stream_status(getattr(e, "code", None))
+    m = _HTTP_STATUS.match(str(e))
+    return int(m.group(1)) if m else None
 
 
 def _network(e: BaseException) -> bool:
@@ -163,6 +185,28 @@ def _limit_step(wait: float) -> str:
     return f"The limit of this model is used up for about {left}. Pick another model or try again then."
 
 
+# The message the Anthropic adapter raises for an SSE error event.
+_ANTHROPIC_OVERLOADED = "Anthropic error: overloaded_error"
+
+
+def _overloaded(e: BaseException) -> bool:
+    # Anthropic can also say it is overloaded inside a stream that began with
+    # HTTP 200: an SSE error event of type overloaded_error, which the adapter
+    # raises with no status. Only that exact error: not a rate_limit_error or
+    # api_error event, not an HTTP error whose body names it (its status
+    # decides), and not another provider's 4xx event whose message quotes it
+    # (a relay can pass an Anthropic body through).
+    return isinstance(e, ProviderError) and _status(e) is None and str(e) == _ANTHROPIC_OVERLOADED
+
+
+def stream_status(code: object) -> int | None:
+    """The status for an error event inside a stream that began with HTTP 200
+    (Gemini, Chat Completions servers such as OpenRouter): its numeric code,
+    only when that is a busy server's, a 5xx in BLIP_STATUS or 529. A 4xx, a
+    missing or a non-numeric code gives None, so the event stays unretried."""
+    return code if type(code) is int and code >= 500 and code in BLIP_STATUS else None
+
+
 def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
@@ -170,7 +214,7 @@ def blip_delay(exc: BaseException) -> float | None:
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
-        if _network(e):
+        if _network(e) or _overloaded(e):
             return BLIP_WAIT_S
     return None
 
@@ -287,7 +331,7 @@ def next_step(exc: BaseException) -> str | None:
             if why == "limit":
                 return _limit_step(getattr(e, "retry_after", None) or 0.0)
             return REFUSED[why]
-        if status in BLIP_STATUS:
+        if status in BLIP_STATUS or _overloaded(e):
             return "Try again in a minute or pick another model."
         if _network(e):
             return "Check your connection or proxy, then try again."
