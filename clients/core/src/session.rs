@@ -1265,11 +1265,17 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
         if let (AxAction::Insert(text), Some(old)) = (&action, &current.value) {
             self.typed.insert(row, (old.clone() + text, self.lines));
         }
         self.record_action();
+        if let Some(window) = current.window
+            && let Ok(at) = m.to_global(current.x + current.w / 2, current.y + current.h / 2)
+        {
+            self.b.input.acted_in(window, at);
+        }
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -1565,6 +1571,9 @@ mod tests {
             };
             assert_eq!(r, want, "{planned:?} -> {now:?}");
             assert_eq!(h.acted.borrow().len(), usize::from(pressed));
+            // The next keys belong to the window that was acted in.
+            let told: Vec<i64> = planned.filter(|_| pressed).into_iter().collect();
+            assert_eq!(*h.acted_in.borrow(), told);
         }
     }
 

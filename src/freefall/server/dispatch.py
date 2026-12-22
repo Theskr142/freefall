@@ -495,6 +495,9 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "other_window": "the keyboard is in another window of this app, which the user may be typing in, so nothing "
+    "was typed. If that window is the one you need, click in it first. Otherwise use type #N and press #N, which "
+    "do not need the keyboard.",
     "background_click": "this app does not take that click or scroll by position in Background mode, so nothing "
     "changed. Use press #N or type #N with an element listed this turn, or say so with say.",
     # Windows: with another app in front, most apps drop text unless a field was clicked.
