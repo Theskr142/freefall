@@ -1992,6 +1992,12 @@ class SafetyGate:
     def typed_overflow(self, value: bool) -> None:
         self.line.overflow = value
 
+    def presses_keys(self, cmd: Command) -> bool:
+        """Typed text goes in as key presses, so a line break in it is Return
+        and a tab moves on. The Windows and Linux clients put the text of `type
+        #N` straight into the field; the Mac app may type it instead."""
+        return cmd.verb == "type" or (cmd.verb in TEXT_VERBS and self.platform == "macos")
+
     def chords(self) -> bool:
         """Typed characters go down as chords (a held Cmd, Control or Option), not text."""
         return bool(self.held_keys() & CHORD_MODIFIERS)
@@ -2082,7 +2088,7 @@ class SafetyGate:
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text):
+            if has_line_break(text) and self.presses_keys(cmd):
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -2295,7 +2301,7 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
-            if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
+            if not floor and self.presses_keys(cmd) and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"

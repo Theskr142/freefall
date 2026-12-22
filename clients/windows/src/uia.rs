@@ -308,7 +308,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         AxAction::Press => return Err("bad_command: element has no press action".into()),
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
-            UiaAct::SetValue(format!("{current}{text}"))
+            UiaAct::SetValue(format!("{current}{}", crlf(text)))
         }
         AxAction::Replace(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
@@ -317,10 +317,15 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
                     "replace_too_long: the field holds more than {REPLACE_LIMIT} characters; nothing was changed"
                 ));
             }
-            UiaAct::SetValue(text.clone())
+            UiaAct::SetValue(crlf(text))
         }
         AxAction::Insert(_) | AxAction::Replace(_) => return Err("bad_command: element takes no text".into()),
     })
+}
+
+/// A classic text box shows a line break only for CR LF.
+fn crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 #[cfg(test)]
@@ -527,6 +532,8 @@ mod tests {
             let act = plan_act(field, &replace, Some(&old), true).unwrap();
             assert_eq!(act, UiaAct::SetValue("new".into()));
         }
+        let list = plan_act(field, &AxAction::Replace("milk\neggs".into()), Some("old"), true).unwrap();
+        assert_eq!(list, UiaAct::SetValue("milk\r\neggs".into()));
         for old in ["é".repeat(REPLACE_LIMIT + 1), "a line\r\n".repeat(625)] {
             let err = plan_act(field, &replace, Some(&old), true).unwrap_err();
             assert!(err.starts_with("replace_too_long:"), "{err}");
@@ -555,6 +562,11 @@ mod tests {
         assert_eq!((set.via(), set), ("ax-value", UiaAct::SetValue("hello".into())));
         let empty = plan_act(field, &insert, Some(""), false).unwrap();
         assert_eq!(empty, UiaAct::SetValue("lo".into()));
+        let list = AxAction::Insert("milk\neggs\r\nbread".into());
+        assert_eq!(
+            plan_act(field, &list, Some("Buy:\r\n"), true).unwrap(),
+            UiaAct::SetValue("Buy:\r\nmilk\r\neggs\r\nbread".into())
+        );
         assert!(plan_act(field, &insert, None, false).is_err());
         assert!(plan_act(pw, &AxAction::Insert("secret".into()), None, false).is_err());
         assert!(plan_act(pw, &AxAction::Press, None, false).is_err());
