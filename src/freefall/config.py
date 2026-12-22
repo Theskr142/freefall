@@ -188,6 +188,18 @@ DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
 
 
+# What a copy and paste can leave around a key: spaces, line breaks, characters
+# that do not show (no-break and zero-width spaces, a byte order mark) and quotes.
+_AROUND_KEY = " \t\r\n\v\f\u00a0\u200b\u200c\u200d\u2060\ufeff\"'`\u201c\u201d\u201e\u2018\u2019"
+
+
+def clean_key(value: str) -> str:
+    """An API key without what a paste left around it. No key starts or ends
+    with these, and with one of them the request fails before it is sent, or
+    the provider refuses a key that looks right."""
+    return value.strip(_AROUND_KEY)
+
+
 @dataclass
 class Config:
     provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
@@ -315,15 +327,14 @@ class Config:
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
-            if value:
+            if value := clean_key(os.environ.get(name, "")):
                 return value
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if clean_key(os.environ.get(name, "")):
                 return name
         return None
 
