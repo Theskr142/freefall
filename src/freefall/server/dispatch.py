@@ -396,7 +396,11 @@ class WireSink(Executor):
         if point := target(cmd, frame):
             item["target"] = point
         s.sent_cmd_id = s.cmd_id
+        if cmd.verb in MUTATING:
+            s.unanswered.append((s.clock.now(), cmd.verb, cmd.raw))
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if cmd.verb in MUTATING and reply is not None:
+            s.unanswered.pop()  # it ran, or the app refused it
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:

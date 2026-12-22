@@ -257,6 +257,8 @@ def with_hint(message: str, hint: str, limit: int = 300) -> str:
 # Said when a task ends on its own after a step ran: asking again could do the
 # same thing twice, and in Background the app may not be in view.
 STEPS_RAN = " Some steps already ran, so check the app before you ask again."
+STEP_MAY_HAVE_RUN = " A step may already have run, so check the app before you ask again."
+MAY_HAVE_RUN = " (may have run)"  # after a step the app never answered
 # Lines that are safe to run twice.
 REPEATABLE = {"scroll", "open", "copy", "el_focus"}
 
@@ -264,7 +266,8 @@ REPEATABLE = {"scroll", "open", "copy", "el_focus"}
 def with_steps(message: str, hint: str, steps: list[str]) -> str:
     """`message` and its `hint`, and that steps ran when there are `steps`."""
     if steps:
-        hint += STEPS_RAN if (message + hint).endswith((".", "!", "?")) else "." + STEPS_RAN
+        ran = STEP_MAY_HAVE_RUN if all(step.endswith(MAY_HAVE_RUN) for step in steps) else STEPS_RAN
+        hint += ran if (message + hint).endswith((".", "!", "?")) else "." + ran
     return with_hint(message, hint)
 
 
@@ -477,6 +480,8 @@ class Session:
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
+        # The same for one that went out and got no answer yet: it may have run.
+        self.unanswered: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
         # Per acknowledged mutating command, session-clock marks for benches:
         # frame_t (the frame it was planned on reached the brain), decided_t
         # (the brain had the command), posted_t (the client posted the input,
@@ -1276,13 +1281,14 @@ class Session:
         del self._history[:-TASK_HISTORY]
 
     def steps_since(self, t0) -> list[str]:
-        """The lines the app has run since `t0` that could do harm twice,
-        without the text they typed. None in Dry-run, where nothing happens."""
+        """The lines the app has run since `t0`, or may have run, that could do
+        harm twice, without the text they typed. None in Dry-run, where nothing happens."""
         if self.mode == "dry-run":
             return []
+        lines = [(*step, "") for step in self.acted] + [(*step, MAY_HAVE_RUN) for step in self.unanswered]
         return [
-            f"{verb.removeprefix('el_')} ..." if verb in ("type", "el_type") else line
-            for t, verb, line in self.acted
+            (f"{verb.removeprefix('el_')} ..." if verb in ("type", "el_type") else line) + mark
+            for t, verb, line, mark in sorted(lines, key=lambda step: step[0])
             if t >= t0 and verb not in REPEATABLE
         ]
 
