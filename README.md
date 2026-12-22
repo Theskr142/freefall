@@ -4,9 +4,9 @@ Each report covers the commit shown and links to its job logs.
 
 | Pull request | Commit | Python comparison |
 |---|---|---|
-| [#2768](https://github.com/walidboulanouar/freefall/pull/2768) | cb711f5a | [Awaiting checks](./2768/README.md) |
-| [#2766](https://github.com/walidboulanouar/freefall/pull/2766) | 7f2066f7 | [Awaiting checks](./2766/README.md) |
-| [#2765](https://github.com/walidboulanouar/freefall/pull/2765) | 0c4ef0c7 | [Awaiting checks](./2765/README.md) |
+| [#2768](https://github.com/walidboulanouar/freefall/pull/2768) | cb711f5a | [No new test failures](./2768/README.md) |
+| [#2766](https://github.com/walidboulanouar/freefall/pull/2766) | 7f2066f7 | [No new test failures](./2766/README.md) |
+| [#2765](https://github.com/walidboulanouar/freefall/pull/2765) | 0c4ef0c7 | [No new test failures](./2765/README.md) |
 | [#2764](https://github.com/walidboulanouar/freefall/pull/2764) | 511c075b | [No new test failures](./2764/README.md) |
 | [#2762](https://github.com/walidboulanouar/freefall/pull/2762) | 308209fe | [No new test failures](./2762/README.md) |
 | [#2761](https://github.com/walidboulanouar/freefall/pull/2761) | 5b3b6ae7 | [No new test failures](./2761/README.md) |
@@ -100,7 +100,6 @@ Each report covers the commit shown and links to its job logs.
 | [#1322](https://github.com/walidboulanouar/freefall/pull/1322) | ad809f58 | [Review needed](./1322/README.md) |
 | [#1319](https://github.com/walidboulanouar/freefall/pull/1319) | 390a3a20 | [Review needed](./1319/README.md) |
 | [#1316](https://github.com/walidboulanouar/freefall/pull/1316) | a1e1474f | [No new test failures](./1316/README.md) |
-| [#1313](https://github.com/walidboulanouar/freefall/pull/1313) | fcc55443 | [No new test failures](./1313/README.md) |
 | [#1305](https://github.com/walidboulanouar/freefall/pull/1305) | d336c5d9 | [Review needed](./1305/README.md) |
 | [#1291](https://github.com/walidboulanouar/freefall/pull/1291) | 378716ec | [No new test failures](./1291/README.md) |
 | [#1290](https://github.com/walidboulanouar/freefall/pull/1290) | 639ae06c | [Review needed](./1290/README.md) |
@@ -126,7 +125,7 @@ Each report covers the commit shown and links to its job logs.
 | [#773](https://github.com/walidboulanouar/freefall/pull/773) | 842a7ea1 | [No new test failures](./773/README.md) |
 | [#770](https://github.com/walidboulanouar/freefall/pull/770) | 0bef0e93 | [Review needed](./770/README.md) |
 | [#744](https://github.com/walidboulanouar/freefall/pull/744) | c5e5b842 | [No new test failures](./744/README.md) |
-| [#743](https://github.com/walidboulanouar/freefall/pull/743) | a0591733 | [Awaiting checks](./743/README.md) |
+| [#743](https://github.com/walidboulanouar/freefall/pull/743) | a0591733 | [No new test failures](./743/README.md) |
 | [#741](https://github.com/walidboulanouar/freefall/pull/741) | a1cea018 | [Review needed](./741/README.md) |
 | [#740](https://github.com/walidboulanouar/freefall/pull/740) | 6b78c3b9 | [No new test failures](./740/README.md) |
 | [#739](https://github.com/walidboulanouar/freefall/pull/739) | 9587c1d1 | [No new test failures](./739/README.md) |
