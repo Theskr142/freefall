@@ -1492,7 +1492,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None, text=""):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called, unless
-        "open the ..." opened no app: then the model gets the request."""
+        an "open ..." opened nothing and may mean something on the screen:
+        then the model gets the request."""
         b = None
         planner = None
         status = "stopped"
@@ -1517,8 +1518,9 @@ class Session:
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
-            if failed and str(failed[0].extra.get("error")).startswith(self.NOTHING_OPENED):
-                planner = self.planner_for_open(t.title, intent.text, decider)
+            error = str(failed[0].extra.get("error")) if failed else ""
+            if error.startswith(self.NOTHING_OPENED):
+                planner = self.planner_for_open(t.title, intent.text, error, decider)
             if planner is None:
                 self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if planner is not None:
@@ -1587,18 +1589,29 @@ class Session:
         "bad_command: this app is not on the list",
         "bad_command: no app on the Start menu has this name",
     )
+    ITS_OWN_NAME = ("background_focus: opening an app", "bad_command: this client cannot open apps")
     POINTS_AT = re.compile(
         r"\bopen\s+(up\s+)?(the|my|this|that|these|those|first|second|third|last|latest|next|previous)\s",
         re.I,
     )
     NAMES_AN_APP = re.compile(r"\b(app|application|folder)\W*$", re.I)
 
-    def planner_for_open(self, request, name, decider=None):
+    def planner_for_open(self, request, name, error, decider=None):
         """The planner for "open the attachment" or "open my inbox": no app was
         opened, so nothing has happened yet, and it is likely a thing on the
         screen. None for a bare name ("open Notes"), a web or mail address,
-        "open the Notes app", or when no model can plan here."""
-        if ":" in name or not self.POINTS_AT.search(request) or self.NAMES_AN_APP.search(request):
+        "open the Notes app", or when no model can plan here.
+        A Windows or Linux session that shares one app opens nothing by name:
+        the client gives ITS_OWN_NAME for the shared app and off_target_app
+        for every other name (the Mac app only for an app or folder it found).
+        "open bookmarks", "open the Photos folder" or an address can
+        only mean that app, so all of them go to the planner."""
+        one_app = (
+            self.private_capture
+            and self.platform in ("windows", "linux")
+            and error.startswith(("off_target_app", *self.ITS_OWN_NAME))
+        )
+        if not one_app and (":" in name or not self.POINTS_AT.search(request) or self.NAMES_AN_APP.search(request)):
             return None
         try:
             self.require_key(self.cfg.provider)
@@ -1609,7 +1622,12 @@ class Session:
             log(f"no planner for an open request: {type(exc).__name__}")
             return None
         b.hints.append(
-            f"No app or folder was opened by the name {quote(name)}. "
+            f"Nothing was opened for {quote(name)}: this session is limited to the shared app, so an open line "
+            "cannot open another app, a folder or a link. The shared app itself is open already. It may be something "
+            "in the shared app: look for it there. "
+            "If it needs another app, tell the user with say which app to share."
+            if one_app
+            else f"No app or folder was opened by the name {quote(name)}. "
             "It is likely something on the screen or inside the app: look for it there."
         )
         return b
