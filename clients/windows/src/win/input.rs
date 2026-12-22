@@ -6,7 +6,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -35,6 +36,8 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// The last key posted in background mode, until something is typed behind it.
+    posted_key: Option<Instant>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -83,12 +86,44 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-/// Post one key or character to `h`.
-fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
+/// How long an app gets to make the character of a posted key.
+const KEY: Duration = Duration::from_millis(50);
+/// An app that answers this fast is not busy.
+const AT_ONCE: Duration = Duration::from_millis(2);
+/// The longest wait for a busy app.
+const BUSY: Duration = Duration::from_secs(1);
+
+/// An app makes the character of a posted key when it takes the key, behind
+/// everything already posted. So what is typed next waits until it has: `KEY`
+/// after the key was posted, or after a busy app takes messages again.
+fn wait_for_key(h: HWND, posted: Instant) {
+    let start = Instant::now();
+    let mut from = posted;
+    while start.elapsed() < BUSY {
+        std::thread::sleep(KEY.saturating_sub(from.elapsed()));
+        let asked = Instant::now();
+        let left = BUSY.saturating_sub(start.elapsed()).as_millis() as u32;
+        // SAFETY: WM_NULL does nothing. An app answers it between two messages.
+        unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, left, None) };
+        if asked.elapsed() < AT_ONCE {
+            return;
+        }
+        from = Instant::now();
+    }
+}
+
+/// Post one key or character to `h`. `posted_key` is the last key whose
+/// character may still be missing.
+fn post_typed(h: HWND, m: &Msg, posted_key: &mut Option<Instant>) -> Result<(), String> {
+    if let (Msg::TypedKey { .. } | Msg::Char { .. }, Some(posted)) = (m, *posted_key) {
+        wait_for_key(h, posted);
+        *posted_key = None;
+    }
     // SAFETY: a pure mapping call.
     let scan = |vk: u16| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
     match *m {
         Msg::Key { msg, vk } => {
+            *posted_key = Some(Instant::now());
             let extended = keys::EXTENDED_VKS.contains(&vk);
             post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
         }
@@ -100,7 +135,11 @@ fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
     }
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+fn background(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    posted_key: &mut Option<Instant>,
+) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
     for m in msgs {
@@ -144,7 +183,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                post_typed(h, &m)?;
+                post_typed(h, &m, posted_key)?;
             }
             Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
         }
@@ -294,7 +333,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => background(events, target.ok_or("no_target_app")?, &mut self.posted_key),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -337,7 +376,6 @@ impl WinInput {
 mod tests {
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
@@ -380,6 +418,16 @@ mod tests {
         HWND(rx.recv().unwrap() as *mut _)
     }
 
+    /// Post the lines as `background` does, one right behind the other.
+    fn type_lines(h: HWND, lines: &[&str]) {
+        let mut posted_key = None;
+        for line in lines {
+            for m in background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap() {
+                post_typed(h, &m, &mut posted_key).unwrap();
+            }
+        }
+    }
+
     /// The text once the app has all `n` characters (or 30 s went by).
     fn arrived(h: HWND, n: usize) -> String {
         let start = Instant::now();
@@ -404,10 +452,7 @@ mod tests {
             for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
                 for lines in [&["one line"][..], &["line one\nline two"], &["Name\tValue"], &mail] {
                     let h = editor(class, each, Arc::default());
-                    for line in lines {
-                        let msgs = background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap();
-                        msgs.iter().for_each(|m| post_typed(h, m).unwrap());
-                    }
+                    type_lines(h, lines);
                     let want = lines.concat();
                     assert_eq!(arrived(h, want.chars().count()), want, "{name}, {each:?} a message");
                 }
@@ -416,31 +461,49 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_starts_with_a_key_waits_behind_the_last_key_of_the_line_before() {
-        // A rich edit takes a Return before the characters waiting in front of it,
-        // so its Tab and Return change places whatever is posted: not tried here.
-        let both = [["a\n", "\tb"], ["a\t", "\nb"]];
-        for (name, class, pairs) in [
-            ("EDIT", w!("EDIT"), &both[..]),
-            ("rich edit", w!("RICHEDIT50W"), &both[..1]),
+    fn a_line_waits_for_the_last_key_of_the_line_before_while_the_app_is_busy() {
+        // The app takes nothing from `after` ms on, for 200 ms.
+        for (after, lines) in [
+            (0, ["a\n", "b"]),
+            (0, ["a\n", "\tb"]),
+            (0, ["a\t", "\nb"]),
+            // Busy only once the text has started, reported in #2761.
+            (25, ["\n\tH2\n", "OK"]),
         ] {
-            for lines in pairs {
+            for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
+                // A rich edit takes a Return before the characters waiting in front of
+                // it, so its Tab and Return change places whatever is posted.
+                if name == "rich edit" && lines[1].starts_with('\n') {
+                    continue;
+                }
                 let busy = Arc::new(Mutex::new(()));
                 let h = editor(class, Duration::ZERO, busy.clone());
-                let mut held = Some(busy.lock().unwrap());
-                for (n, line) in lines.iter().enumerate() {
-                    for m in background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap() {
-                        if n == 1 && matches!(m, Msg::Char { unit } if unit == b'b' as u16) {
-                            // The app takes everything it has before the b comes.
-                            held = None;
-                            arrived(h, 3);
-                        }
-                        post_typed(h, &m).unwrap();
-                    }
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(after));
+                    let _held = busy.lock();
+                    let _ = tx.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                if after == 0 {
+                    rx.recv().unwrap();
                 }
-                drop(held);
-                assert_eq!(arrived(h, 4), lines.concat(), "{name}");
+                type_lines(h, &lines);
+                let want = lines.concat();
+                assert_eq!(arrived(h, want.chars().count()), want, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_frozen_app_does_not_hold_the_typing_up_for_long() {
+        let busy = Arc::new(Mutex::new(()));
+        let h = editor(w!("EDIT"), Duration::ZERO, busy.clone());
+        let held = busy.lock().unwrap();
+        let start = Instant::now();
+        type_lines(h, &["a\n", "b"]);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        drop(held);
+        arrived(h, 3);
     }
 }

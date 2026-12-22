@@ -32,7 +32,8 @@ pub const MK_MBUTTON: usize = 0x0010;
 /// One message to post. Mouse messages carry the global point; the backend
 /// finds the window under it, checks its owner and converts to client
 /// coordinates (wheel messages keep screen coordinates, as Windows does).
-/// `TypedKey` is a Return or Tab inside typed text, see `typed_key`.
+/// `TypedKey` is a Return or Tab inside typed text, see `typed_key`; one that a
+/// text starts or ends with is a `Key`, and what is typed next waits for it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Mouse { msg: u32, x: f64, y: f64, wparam: usize },
@@ -139,9 +140,6 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 let first_char = typed.iter().position(is_char);
                 let last_char = typed.iter().rposition(is_char);
                 for (i, piece) in typed.into_iter().enumerate() {
-                    if i > 0 && Some(i) == first_char {
-                        out.push(Msg::Sleep { ms: LEADING_KEYS_MS });
-                    }
                     match piece {
                         keys::Typed::Key(vk) if first_char < Some(i) && Some(i) < last_char => {
                             out.push(Msg::TypedKey { vk });
@@ -159,11 +157,6 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     }
     Ok(out)
 }
-
-/// How long an app gets to take the Returns and Tabs a text starts with, before
-/// the first character is posted behind them. They stay ordinary keys: a key
-/// from the line before can still be waiting, and its character has to come first.
-const LEADING_KEYS_MS: u64 = 50;
 
 /// The messages (msg, wParam, lParam) of a Return or Tab inside a text.
 /// An app makes the character of a posted key only when it takes the key, and
@@ -326,10 +319,9 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                // The app may still have the line before: an ordinary key, and time to take it.
+                // The app may still have the line before: an ordinary key.
                 key(WM_KEYDOWN, keys::VK_TAB),
                 key(WM_KEYUP, keys::VK_TAB),
-                Msg::Sleep { ms: LEADING_KEYS_MS },
                 Msg::Char { unit: b'a' as u16 },
                 Msg::TypedKey { vk: keys::VK_RETURN },
                 Msg::TypedKey { vk: keys::VK_TAB },
