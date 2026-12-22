@@ -708,6 +708,26 @@ def test_live_refusal_names_the_speech_model_in_use():
     assert "Voice stays on this Mac" not in last["data"]["error"]
 
 
+def test_live_refusal_on_windows_names_the_tray_setting():
+    from freefall.server.session import Session
+
+    sent = []
+
+    class WS:
+        async def send(self, msg):
+            sent.append(json.loads(msg))
+
+    async def run():
+        s = Session(Config(stt="whisper:small", live_provider="gemini-live:gemini-4-live"), ws=WS())
+        s.platform = "windows"
+        with pytest.raises(ValueError):
+            await s.live_start()
+
+    asyncio.run(run())
+    error = sent[-1]["data"]["error"]
+    assert "Mac" not in error and "whisper:small" in error and "Speech-to-text for Talk" in error
+
+
 def test_instant_commands_never_open_live_while_voice_stays_local():
     """Instant commands (no model) run next to the Live refusal: they take
     their own path, never create a live agent, and a live.start on the wire

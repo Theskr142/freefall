@@ -795,7 +795,10 @@ class Session:
                     f"No {exc.vendor_label} speech key. See Settings.",
                     "No speech key. See Settings.",
                 ),
-                f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+                f"No key for {exc.vendor_label} speech to text. Save it in Settings, or enter whisper:small as "
+                "Speech-to-text for Talk to use this computer. You can still type."
+                if self.platform == "windows"
+                else f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                 "a speech model on this Mac in Settings > Voice. You can still type.",
                 fallback=True,
             )
@@ -1752,12 +1755,13 @@ class Session:
             # A speech model the brain runs itself does too, with that switch
             # off: name the model then (#1237).
             why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
-            await self.emit(
-                "live.state",
-                on=False,
-                provider=spec,
-                error=f"{why}: Live mode would stream your voice to its model",
-            )
+            error = f"{why}: Live mode would stream your voice to its model"
+            if self.platform == "windows":
+                error = (
+                    f"Live is off: Talk uses {cfg.stt}, which keeps your voice on this computer, and Live sends it "
+                    "to its model. To use Live, clear Speech-to-text for Talk in Settings."
+                )
+            await self.emit("live.state", on=False, provider=spec, error=error)
             raise ValueError("live mode is off while voice stays on this Mac")
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
