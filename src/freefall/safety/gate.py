@@ -78,6 +78,7 @@ from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
+from .plain_editor import CELL, TEXT, UNKNOWN, Editing, plain_cell_text
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -1529,6 +1530,32 @@ ADDRESS_BAR_NAMES = frozenset(
 )
 
 
+# "Send me offers" on a tick box is a choice: ticking it sends nothing, a button
+# does. Only the words for send are left out; "Delete my data" on one still asks.
+# Windows and Linux report the role "checkbox".
+SEND_WORDS = re.compile(
+    r"\b(?:send(?:s|ing)?|env[ií]a(?:r|rme|dme|me|ndo)?|manda(?:r|rme)?|envoyer|envoyez|envoie|envoi|"
+    r"sende[nt]?|zusenden|schicken?|envie|enviando|отправ(?:ить|лять|ляйте|ьте|ка)|"
+    r"שלח|שלחו|לשלוח|תשלח|שליחה|שליחת)\b|"
+    "إرسال|ارسال|أرسل|ارسل|يرسل|भेज|发送|發送|傳送|送信|送って|보내|보낼|전송",
+    re.I,
+)
+
+
+# Named in the question (dispatch.ask).
+FORMULA_REASON = "a formula that may reach outside this workbook"
+
+
+def ticks(cmd: Command, els: Sequence[dict]) -> bool:
+    """The line ticks or unticks a named box and does nothing else. Return on
+    one sends the form it is in."""
+    if not els or els[0].get("role") != "checkbox" or not (els[0].get("title") or els[0].get("label")):
+        return False
+    if cmd.verb == "press":
+        return set(cmd.args["keys"]) == {"space"}
+    return cmd.verb == "el_press" or (cmd.verb == "click" and cmd.args.get("button", "left") == "left")
+
+
 def presses_return(cmd: Command) -> bool:
     """`press` or `hold` of Return, with or without modifiers (Enter is the
     same key: commands.py maps it to return)."""
@@ -1559,8 +1586,9 @@ def search_or_address_field(el: dict) -> bool:
 # Notes or an editor. Exact ids, never a prefix: a vendor also ships chat apps.
 # Browsers, mail and chat apps are never here; Return in their text areas may
 # send. Terminal apps are left out: Return runs the line, and the gate's
-# terminal rules see only the part the agent typed. Windows and Linux report
-# no app the gate can trust, so nothing there is exempt.
+# terminal rules see only the part the agent typed. Linux reports no app
+# the gate can trust, so nothing there is exempt; Notepad, Word and Excel on
+# Windows have their own rule (safety/plain_editor.py).
 #
 # Document apps: any text area or document, unless it or what is around it
 # reads like a chat or a terminal.
@@ -1977,6 +2005,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    editing: Editing = UNKNOWN  # the plain editor it writes in (safety/plain_editor.py)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2168,13 +2197,18 @@ class SafetyGate:
             return Verdict("confirm", ESCAPED_REASON)
         return None
 
-    def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+    def new_line_only(self, editing: Editing, held: Iterable[str] = ()) -> bool:
+        """Return starts a new line or goes on to the next cell: a plain
+        editor's writing area, with no key or button held."""
+        return editing.kind in (TEXT, CELL) and not self.held_keys(held) and not self.mouse_held(held)
+
+    def rule_check(self, cmd: Command, held: Iterable[str] = (), editing: Editing = UNKNOWN) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text) and self.presses_keys(cmd):
+            if has_line_break(text) and self.presses_keys(cmd) and not self.new_line_only(editing, held):
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -2258,10 +2292,13 @@ class SafetyGate:
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
         button backs out (Cancel, No)."""
-        if under and risky(under):
+        els = SafetyGate._elements(cmd, targets)
+        if under and risky(SEND_WORDS.sub(" ", under) if ticks(cmd, els) else under):
             return f"target is {under}"
-        for el in SafetyGate._elements(cmd, targets):
+        for el in els:
             names = element_names(el)
+            if ticks(cmd, [el]):
+                names = [SEND_WORDS.sub(" ", n) for n in names]
             if any(risky(n) for n in names):
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
@@ -2298,7 +2335,13 @@ class SafetyGate:
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
     async def risk(
-        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        editing: Editing = UNKNOWN,
     ) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
         # The element's role and name come from the target app: their own
@@ -2307,6 +2350,13 @@ class SafetyGate:
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
         action = f"Proposed action: {cmd.raw}{target}"
         text = f"{action}\n{context}".strip()
+        ticking = ticks(cmd, self._elements(cmd, targets))
+        if ticking:
+            # The offline check reads words only, also those of the task
+            # ("untick Send me offers"). A model sees what the box is for.
+            action = SEND_WORDS.sub(" ", action)
+            if self.decider is None or isinstance(self.decider, LocalDecider):
+                text = action
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
         answers = None
@@ -2348,11 +2398,13 @@ class SafetyGate:
         # typing says nothing about its target: then the task decides,
         # so a click that may hit Send or Pay in a send/pay task asks.
         # Space and Return keep the task too even with a known focus:
-        # Return in a compose box sends ("send Bob the report").
+        # Return in a compose box sends ("send Bob the report"), except in a
+        # plain editor, where it cannot.
         # A text-only decider cannot see a pixel target either (it scored
         # `click 812 640` in "reply to Bob" 0.03), so it never scores below this.
         decided = score if answers is not None else None
-        answers = await self.fallback.decide([question], text=text if not what or is_focus_key(cmd) else action)
+        by_task = not what or (is_focus_key(cmd) and not editing.kind and not ticking)
+        answers = await self.fallback.decide([question], text=text if by_task else action)
         backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         a = risk_answer(answers, question.name)
@@ -2374,6 +2426,7 @@ class SafetyGate:
         allow_fast: bool = True,
         app: str | None = None,
         selection: bool = False,
+        editing: Editing = UNKNOWN,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2389,21 +2442,44 @@ class SafetyGate:
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
         lets Return in a text area run without asking. `selection`: a Delete
-        line (`deletes_selection`) with no text field known to have focus."""
-        v = self.rule_check(cmd, held)
+        line (`deletes_selection`) with no text field known to have focus.
+        `editing`: the writing area of Notepad, Word or Excel on Windows the
+        line acts in, when the run knows it (safety/plain_editor.py): typing
+        and Return there do not ask, a formula that may reach outside the
+        workbook does."""
+        v = await self._assess(cmd, frame, context, under, targets, held, allow_fast, app, selection, editing)
+        v.editing = editing
+        return v
+
+    async def _assess(
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str,
+        targets: Sequence[dict],
+        held: Iterable[str],
+        allow_fast: bool,
+        app: str | None,
+        selection: bool,
+        editing: Editing,
+    ) -> Verdict:
+        v = self.rule_check(cmd, held, editing)
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
-            score, ms, backend = await self.risk(cmd, frame, context, under, targets)
+            score, ms, backend = await self.risk(cmd, frame, context, under, targets, editing)
             floor = self.floor(cmd, under, targets)
+            if not floor and (editing.reaches or not plain_cell_text(editing.entry)):
+                floor = FORMULA_REASON
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
             if not floor and selection:
                 floor = SELECTION_REASON
-            if not floor and presses_return(cmd):
+            if not floor and presses_return(cmd) and not (editing.kind and self.keys_down(cmd, held) == {"return"}):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
                 # it run (dev #353). It asks like unknown focus does, unless
@@ -2416,7 +2492,7 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
-            if not floor and self.presses_keys(cmd) and _tab_then_press(cmd.args["text"]):
+            if not floor and self.presses_keys(cmd) and not editing.kind and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
@@ -2448,7 +2524,7 @@ class SafetyGate:
         # Holding a key does not ask by itself. With confirmations off,
         # only quit and close shortcuts ask; deny rules still hold.
         if v.action == "allow":
-            again = self.rule_check(cmd)
+            again = self.rule_check(cmd, editing=v.editing)
             if again is not None and again.action != "allow":
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
         line = self.line_check(cmd)

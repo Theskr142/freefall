@@ -20,7 +20,8 @@ from ..config import from_tray
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SELECTION_REASON, SafetyGate, Verdict, _unside
+from ..safety.gate import FORMULA_REASON, MODIFIER_KEYS, SELECTION_REASON, SafetyGate, Verdict, _unside
+from ..safety.plain_editor import program
 from ..tasks.routines import Recording
 
 
@@ -181,7 +182,11 @@ class WireGate(SafetyGate):
         target = (
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
-            else (verdict.reason if verdict.reason.startswith(("the focused element", SELECTION_REASON)) else "")
+            else (
+                verdict.reason
+                if verdict.reason.startswith(("the focused element", SELECTION_REASON, FORMULA_REASON))
+                else ""
+            )
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         approved = await s.request(
@@ -598,6 +603,15 @@ class SessionBrain(Brain):
         if not isinstance(focus, dict) or _cmd_serial(focus.get("after_cmd")) != s.serial:
             return None
         return bundle
+
+    def plain_app(self):
+        """A Windows client keeps input in its one app: the program the user
+        chose (`notepad`, `Excel.exe`). Not in Drive, where keys follow the
+        window in front."""
+        s = self.executor.s
+        if s.local or not s.private_capture or s.mode not in ("background", "dry-run"):
+            return None
+        return program(s.target_app) if resolve_platform(s.platform) == "windows" else None
 
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)
