@@ -8,6 +8,8 @@
 
 use std::time::{Duration, Instant};
 
+use freefall_client_core::runner::MORE_OF_IT;
+
 use crate::tray::End;
 
 const KEEP: usize = 3;
@@ -58,6 +60,8 @@ struct Turn {
     at: Instant,
     request: Request,
     answer: String,
+    /// While an answer still comes in: the ones before it, and its lines so far.
+    coming: Option<(String, String)>,
     /// The person ended it: not to be taken up again by itself.
     stopped: bool,
     /// How its client ended; None while it runs.
@@ -65,6 +69,21 @@ struct Turn {
 }
 
 impl Turn {
+    /// An answer, or one more line of it. All its lines are looked at together:
+    /// a secret can stand in the line under the word for it.
+    fn hears(&mut self, before: String, lines: String) {
+        self.answer = match clean(&lines) {
+            Some(said) => {
+                // A question comes last, so the end stays.
+                let all = format!("{before} {said}");
+                let extra = all.chars().count().saturating_sub(ANSWER_CHARS);
+                all.chars().skip(extra).collect::<String>().trim().into()
+            }
+            None => before.clone(),
+        };
+        self.coming = Some((before, lines));
+    }
+
     /// "Try again" after a message may send it twice, so the model hears how
     /// far the request came. These words only: an error can quote a page.
     fn how_it_ended(&self) -> &'static str {
@@ -119,6 +138,7 @@ impl FollowUps {
             at: now,
             request: request.map_or(Request::Unheard, kept),
             answer: String::new(),
+            coming: None,
             stopped: false,
             end: None,
         });
@@ -140,6 +160,8 @@ impl FollowUps {
     pub fn ended(&mut self, end: End) {
         if let Some(turn) = self.turns.last_mut().filter(|_| self.running) {
             turn.end = Some(end);
+            // Its lines may hold what was not kept.
+            turn.coming = None;
         }
         self.running = false;
     }
@@ -150,14 +172,15 @@ impl FollowUps {
             return self.stopped();
         }
         let Some(turn) = self.turns.last_mut() else { return };
+        let coming = turn.coming.take();
         match (&turn.request, line.strip_prefix("task: "), line.strip_prefix("say: ")) {
             (Request::Unheard, Some(heard), _) => turn.request = kept(heard),
-            (Request::Is(_), _, Some(said)) => {
-                let Some(said) = clean(said) else { return };
-                // A question comes last, so the end stays.
-                let all = format!("{} {said}", turn.answer);
-                let extra = all.chars().count().saturating_sub(ANSWER_CHARS);
-                turn.answer = all.chars().skip(extra).collect::<String>().trim().into();
+            (Request::Is(_), _, Some(said)) => turn.hears(turn.answer.clone(), said.into()),
+            (Request::Is(_), ..) => {
+                let (Some((before, lines)), Some(more)) = (coming, line.strip_prefix(MORE_OF_IT)) else {
+                    return;
+                };
+                turn.hears(before, format!("{lines} {more}"));
             }
             _ => return,
         }
@@ -386,6 +409,40 @@ mod tests {
             text.ends_with("User asked: Paste in the box\nFreefall answered: Done."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn an_answer_of_several_lines_is_kept_whole() {
+        let now = Instant::now();
+        let told = |lines: &[&str]| {
+            let mut f = FollowUps::default();
+            f.before(Some(&chat()), now);
+            f.asked(Some("Open the invoice"), now);
+            for line in lines {
+                f.line(line, now);
+            }
+            let text = f.before(Some(&chat()), now).unwrap();
+            text.split_once("Open the invoice").unwrap().1.to_string()
+        };
+        assert_eq!(
+            told(&["say: One moment.", "say: Which one?", "     1. March", "     2. April"]),
+            "\nFreefall answered: One moment. Which one? 1. March 2. April"
+        );
+        // Other lines of the client are no part of it.
+        let other = told(&["say: Done.", "c_1 ok=true", "     more"]);
+        assert_eq!(other, "\nFreefall answered: Done.");
+        // The secret stands under the word for it.
+        let secret = told(&["say: Found it.", "say: The password is:", "     hunter2"]);
+        assert_eq!(secret, "\nFreefall answered: Found it.");
+        assert_eq!(told(&["say: hunter2", "     is your password"]), "");
+        // Nor does it stay in memory once the client has ended.
+        let mut f = FollowUps::default();
+        f.before(Some(&chat()), now);
+        f.asked(Some("Open the invoice"), now);
+        f.line("say: The password is hunter2", now);
+        assert!(f.turns[0].coming.is_some());
+        f.ended(End::Ended);
+        assert!(f.turns[0].coming.is_none() && f.turns[0].answer.is_empty());
     }
 
     #[test]

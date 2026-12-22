@@ -518,7 +518,7 @@ pub fn run_with_output(
         ));
     }
     for s in &c.said {
-        output(format!("say: {s}"));
+        output(say_line(s));
     }
     if let Some(line) = stopped_line(&c) {
         output(line);
@@ -536,6 +536,16 @@ pub fn run_with_output(
         output(line);
     }
     outcome.and_then(|()| lost_monitor(&c))
+}
+
+/// What stands before every further line of an answer, so that the tray knows
+/// where the answer ends.
+pub const MORE_OF_IT: &str = "     ";
+
+/// An answer as the client prints it.
+pub(crate) fn say_line(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    format!("say: {}", lines.join(&format!("\n{MORE_OF_IT}")))
 }
 
 /// The exit line for a run that Esc twice or a lost input monitor stopped.
@@ -734,7 +744,7 @@ fn live<T: Transport>(
             Some(BrainEvent::Say(_)) => {
                 // Shown now, so not again with the results at the end.
                 for text in c.said.drain(..) {
-                    output(format!("say: {text}"));
+                    output(say_line(&text));
                 }
             }
             Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
@@ -889,7 +899,7 @@ fn wait_for_task<T: Transport>(
         let event = c.pump_while(timeout.min(Duration::from_millis(100)), || elapsed() < budget)?;
         // An answer shows when it comes, not once the task is over.
         for text in c.said.drain(..) {
-            output(format!("say: {text}"));
+            output(say_line(&text));
         }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
@@ -920,7 +930,7 @@ fn wait_for_task<T: Transport>(
                         // An answer may be only in `done "..."`. Right after a `say`
                         // the answer is out, and `done` only sums up.
                         if let (false, Some(words)) = (c.spoke_last, t.closing_words()) {
-                            output(format!("say: {words}"));
+                            output(say_line(words));
                         }
                         // The brain cannot see a crash.
                         if c.app_crashed() {
@@ -1711,6 +1721,13 @@ mod tests {
             .collect();
         said.append(&mut c.said);
         (outcome, said)
+    }
+
+    #[test]
+    fn every_line_of_an_answer_shows_that_it_belongs_to_it() {
+        let list = "Which one?\n\n1. March\r\n2. April\n";
+        assert_eq!(say_line(list), "say: Which one?\n     1. March\n     2. April");
+        assert_eq!(say_line("Done."), "say: Done.");
     }
 
     #[test]
