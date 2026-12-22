@@ -15,6 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from itertools import zip_longest
 from typing import Callable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
@@ -24,6 +25,7 @@ from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
 from ..commands import (
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MAX_STROKE_POINTS,
@@ -33,7 +35,6 @@ from ..commands import (
     Command,
     LineParser,
     Rejected,
-    VERB_ALIASES,
     coordinate_space,
     element_name,
     element_describe,
@@ -189,11 +190,39 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
-def _types_text(acts: list[str]) -> bool:
-    """True when one of a turn's action lines, as written, types text: `type`,
-    its alias `write`, or `type #N` on an element."""
-    verbs = (a.split(maxsplit=1)[0].lower() for a in acts if a.strip())
-    return any(VERB_ALIASES.get(v, v) in ("type", "el_type") for v in verbs)
+def _types(cmd: Command) -> bool:
+    return cmd.verb in ("type", "el_type")
+
+
+def _aimed_at(cmd: Command) -> tuple | None:
+    """What a line types and the field it names, for the repeat guard. None
+    for a line that types nothing and names no element.
+
+    N in `type #N` numbers a row of one accessibility table: in the next
+    turn's table the same field can have another number, and another field the
+    same one. So the field is known by its role, name, named ancestor and
+    position. Its value is left out, since typing changes it."""
+    el = cmd.args.get("element") or {}
+    if not _types(cmd) and not (el and cmd.verb in ELEMENT_VERBS):
+        return None
+    place = (el.get("role"), element_name(el), el.get("ancestor"), el.get("x"), el.get("y"))
+    return (cmd.verb, cmd.args.get("text"), *place)
+
+
+# Keys that leave a field or a table cell for the next one.
+_NEXT_FIELD_KEYS = {"tab", "left", "right", "up", "down", "pageup", "pagedown"}
+
+
+def _moves_on(cmds: list[Command]) -> bool:
+    """A typing turn that goes to the next place by itself, so the same turn
+    again types somewhere else: "0" and Tab in ten cells, or "none" and Next
+    on every page. A click before the text only picks the field."""
+    if any(c.verb == "press" and _NEXT_FIELD_KEYS.intersection(c.args["keys"]) for c in cmds):
+        return True
+    typing = [i for i, c in enumerate(cmds) if _types(c)]
+    if any("\t" in cmds[i].args["text"] for i in typing):
+        return True
+    return bool(typing) and any(c.verb in ("click", "double", "el_press") for c in cmds[typing[-1] + 1 :])
 
 
 @dataclass
@@ -608,6 +637,10 @@ class Brain:
         # turns: what changed there changed while nothing of ours was sent.
         self._quiet_looks: list[tuple[Frame, Frame]] = []
         self._prev_actions: list[str] = []
+        # The parsed lines of this turn, and what each line of the last one
+        # typed and where (_aimed_at).
+        self._turn_cmds: list[Command] = []
+        self._prev_aimed: list[tuple | None] = []
         self._repeat_streak = 0
         # Turns in a row that ran nothing because every line was refused, or
         # because no line could be read (every line rejected, or prose only),
@@ -616,6 +649,7 @@ class Brain:
         self._unread_streak = 0
         self._actions_run = 0  # action lines this run ran (not refused, denied, failed or skipped)
         self._no_line_turn = False  # the last turn had no valid line at all
+        self._retyped = False  # the last turn repeated typing that changed the screen
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1222,6 +1256,7 @@ class Brain:
         if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
             self._turn_points.pop()
+            self._turn_cmds.pop()
         if cmd.verb == "done":
             self._done_summary = None  # this line did not complete, so replan on the new frame
         if timing.extra.get("draw_checked") and not timing.extra.get("draw_replacement"):
@@ -2338,8 +2373,10 @@ class Brain:
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
-        turns ran these same actions and this turn is starting a third copy."""
-        i = len(self._turn_actions)
+        turns ran these same actions and this turn is starting a third copy.
+        When those turns typed and changed the screen, the copy is skipped from
+        its first typing line on: a click before it still runs, because other
+        text may follow it and must land in the field it focuses."""
         self._turn_actions.append(cmd.as_written)
         a = cmd.args
         point = (
@@ -2349,15 +2386,31 @@ class Brain:
         )
         self._turn_points.append((a["x"], a["y"]) if point else None)
         self._watch_turn()
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        self._turn_cmds.append(cmd)
+        if self._repeat_streak < 1 or not self._same_so_far():
+            return False
+        return not self._retyped or _types(cmd) or bool(self._repeat_blocked)
+
+    def _same_so_far(self) -> bool:
+        """This turn's action lines match the first lines of the last turn
+        that acted. Two lines that type or name an element match by the text
+        and the field, whatever number it has this turn."""
+        n = len(self._turn_actions)
+        if n > len(self._prev_actions):
+            return False
+        aimed = [_aimed_at(c) for c in self._turn_cmds]
+        lines = zip_longest(self._turn_actions, self._prev_actions[:n], aimed, self._prev_aimed[:n])
+        return all(now == before if now and before else a == b for a, b, now, before in lines)
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
-        True when the turn only tried to repeat itself again (every action
-        was skipped): the run is stuck. A repeat counts only when the screen
-        did not change during the turn: the same click on a wizard's Next, or
-        the same scroll down a page, that keeps changing the screen is making
-        progress, not stuck."""
+        True when the turn only tried to repeat itself again (every action,
+        or its typing, was skipped): the run is stuck. A repeat counts only
+        when the screen did not change during the turn: the same click on a
+        wizard's Next, or the same scroll down a page, that keeps changing the
+        screen is making progress, not stuck. Typing the same text into the
+        same place again counts all the same: a field that appends shows a
+        new screen every time. A turn that types and moves on does not."""
         acts = self._turn_actions
         if not acts:
             # A refused line is never recorded as an action, so a planner that
@@ -2390,15 +2443,18 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if moved and acts == self._prev_actions and self._changed_only_elsewhere():
+        same = len(acts) == len(self._prev_actions) and self._same_so_far()
+        if moved and same and self._changed_only_elsewhere():
             moved = False
-        # Retyping the same text changes the screen each time (a field that appends): no progress.
-        if acts == self._prev_actions and (not moved or _types_text(acts)):
+        types = any(_types(c) for c in self._turn_cmds)
+        self._retyped = same and moved and types and not _moves_on(self._turn_cmds)
+        if same and (not moved or self._retyped):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
         self._prev_actions = list(acts)
-        if len(self._repeat_blocked) == len(acts):
+        self._prev_aimed = [_aimed_at(c) for c in self._turn_cmds]
+        if self._repeat_blocked and (same or len(self._repeat_blocked) == len(acts)):
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
@@ -3005,7 +3061,7 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_actions, self._turn_points, self._repeat_blocked = [], [], []
+            self._turn_actions, self._turn_points, self._turn_cmds, self._repeat_blocked = [], [], [], []
             first = self.ring.newest()
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
             self._turn_acted = 0
