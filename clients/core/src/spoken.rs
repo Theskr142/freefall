@@ -103,7 +103,10 @@ impl Answers {
             State::Reading(since) => match self.reader.reading() {
                 Ok(true) if now.saturating_duration_since(*since) < MAX_READING => {}
                 Ok(true) => self.fail("the voice did not end.", &mut todo),
-                Ok(false) if self.unheard => self.state = State::Off,
+                Ok(false) if self.unheard => {
+                    self.state = State::Off;
+                    todo.push(Do::Show(MICROPHONE_OFF.into()));
+                }
                 Ok(false) => self.state = State::Pause(now + PAUSE),
                 Err(e) => self.fail(&e, &mut todo),
             },
@@ -466,6 +469,7 @@ mod tests {
             let next = Some((id, "Delete it?"));
             assert_eq!(a.step(next, None, now), []);
             room.borrow_mut().speaking = false;
+            assert_eq!(a.step(next, None, now), [show(MICROPHONE_OFF)], "read to its end");
             for t in 1..5 {
                 assert_eq!(a.step(next, None, now + t * PAUSE), []);
             }
