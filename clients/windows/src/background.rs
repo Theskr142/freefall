@@ -182,6 +182,32 @@ pub fn key_down_once(vk: u16, scan: u32) -> Option<Vec<(u32, usize, isize)>> {
     Some(out)
 }
 
+/// An emoji is two halves, and Firefox and programs made with Qt drop a half
+/// that comes without a key. Other apps take the halves alone, and some lose
+/// text when a key comes with them (WPF).
+pub fn halves_need_a_key(class: &str) -> bool {
+    class.starts_with("Mozilla") || made_with_qt(class)
+}
+
+/// Qt gives an emoji only to the window in front, whatever way it comes.
+pub fn made_with_qt(class: &str) -> bool {
+    class.starts_with("Qt")
+}
+
+/// The messages (msg, wParam, lParam) of an emoji's two halves, each with its
+/// key, as Windows makes them for typed text that has no key of its own
+/// (VK_PACKET). The "released" bit keeps the app from making a character of the
+/// key itself. A half that the app sees before or after its key is lost, so a
+/// key without one goes first: while the app looks at that, the rest arrives.
+pub fn halves_with_keys(halves: [u16; 2]) -> Vec<(u32, usize, isize)> {
+    const VK_PACKET: usize = 0xE7;
+    let quiet = i32::MIN as isize;
+    let down = (WM_KEYDOWN, VK_PACKET, key_lparam(WM_KEYDOWN, 0, false) | quiet);
+    let up = (WM_KEYUP, VK_PACKET, key_lparam(WM_KEYUP, 0, false));
+    let [first, second] = halves.map(|unit| (WM_CHAR, unit as usize, 1));
+    vec![down, up, down, first, up, down, second, up]
+}
+
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
 /// for key up the previous-state and transition bits.
 pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
