@@ -168,6 +168,7 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 };
 /// The shared app is gone, often because the request closed it.
 const APP_CLOSED: &str = "The app you shared has closed.";
+const APP_CRASHED: &str = "The app you shared crashed, so the request is not finished.";
 const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// This much sound missing between two reads of the Live microphone is told.
@@ -967,8 +968,11 @@ fn tell<T: Transport>(c: &mut Client<T>, words: &str) {
 
 /// How a run ends once nothing of the shared app is left to see. "Close
 /// Notepad" did what was asked, so after a line that reached the app this is
-/// no error; the lines above it say what was done.
+/// no error; the lines above it say what was done. A crash always is one.
 fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
+    if c.app_crashed() {
+        return Err(APP_CRASHED.into());
+    }
     if c.results.iter().any(reached_the_app) {
         tell(c, why);
         return Ok(());
@@ -1728,6 +1732,20 @@ mod tests {
             ] {
                 let got = end_of_task(lines, state, none.clone(), closed);
                 assert_eq!(got, (Err(APP_CLOSED.to_string()), said), "{state:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crash_of_the_app_is_an_error_also_after_a_line_that_reached_it() {
+        let crashed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.crashed.set(true);
+        };
+        for state in ["", "active", "stopped"] {
+            for lines in ["", "click 200 200"] {
+                let got = end_of_task(lines, state, serde_json::Value::Null, crashed);
+                assert_eq!(got, (Err(APP_CRASHED.to_string()), vec![]), "{state:?} {lines:?}");
             }
         }
     }
