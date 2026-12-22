@@ -71,6 +71,7 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    element_window,
     quote,
 )
 from ..decide import base as q
@@ -2260,8 +2261,12 @@ class SafetyGate:
         if not els:
             return under
         el = els[0]
-        dialog = element_dialog(el)
-        return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
+        dialog, window = element_dialog(el), element_window(el)
+        return (
+            element_describe(el)
+            + (f" in dialog {quote(dialog[:200])}" if dialog else "")
+            + (f" {window}" if window else "")
+        )
 
     @staticmethod
     def names_itself(cmd: Command, targets: Sequence[dict]) -> bool:
@@ -2301,18 +2306,19 @@ class SafetyGate:
             names = element_names(el)
             if ticks(cmd, [el]):
                 names = [SEND_WORDS.sub(" ", n) for n in names]
+            window = f" {w}" if (w := element_window(el)) else ""
             if any(risky(n) for n in names):
-                return f"target is {element_describe(el)}"
+                return f"target is {element_describe(el)}{window}"
             dialog = element_dialog(el)
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
-                return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+                return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}{window}"
             name = element_name(el)
             loses = "loses unsaved work" if loses_work(name, dialog) else ""
             if not loses and replaces_file(name, dialog):
                 loses = "replaces an existing file"
             if loses:
                 where = f" in dialog {quote(dialog[:80])}" if dialog else ""
-                return f"target is {element_describe(el)}{where}, which {loses}"
+                return f"target is {element_describe(el)}{where}{window}, which {loses}"
         return ""
 
     @staticmethod

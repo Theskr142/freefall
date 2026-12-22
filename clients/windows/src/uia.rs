@@ -296,6 +296,9 @@ pub struct UiaElement {
     pub top_level: bool,
     /// The top-level window has an owner window (GW_OWNER).
     pub owned: bool,
+    /// On the root of a window that is not the app's window in front
+    /// (`winlist::other_windows`): its title.
+    pub other_window: Option<String>,
     pub children: Vec<UiaElement>,
 }
 
@@ -445,6 +448,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
         layer: layer(e).map(str::to_string),
+        other_window: e.other_window.clone(),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -470,7 +474,8 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone, and None when
+/// role and names, same window (`other_window`; `el` is from the same read),
+/// rect within a pixel. None when it is gone, and None when
 /// more than one control matches: twins cannot be told apart, so neither is
 /// acted on.
 pub fn locate<'a>(
@@ -508,8 +513,9 @@ pub fn locate<'a>(
         }
         e.children.iter().find_map(|c| walk(c, el, start_time, target, first))
     }
+    let mut roots = roots.iter().filter(|r| r.other_window == el.other_window);
     let mut first = None;
-    let twin = roots.iter().find_map(|r| walk(r, el, start_time, target, &mut first));
+    let twin = roots.find_map(|r| walk(r, el, start_time, target, &mut first));
     if twin.is_some() { None } else { first }
 }
 
@@ -906,6 +912,27 @@ mod tests {
         assert_eq!(at(control::BUTTON, true, true, true), None);
         assert_eq!(at(control::MENU_ITEM, false, true, false), None);
         assert_eq!(role(control::MENU), "group", "the menu itself is never a row");
+    }
+
+    #[test]
+    fn a_control_is_found_in_the_window_it_was_listed_in() {
+        let (ben, me) = fixture();
+        let start = |pid: u32| (pid == 10).then_some(99);
+        // Ann's window is the same one, exactly behind Ben's.
+        let mut ann = ben.clone();
+        ann.other_window = Some("Ann - Chat".into());
+        ann.children.iter_mut().for_each(|c| c.handle += 100);
+        let roots = [ben, ann];
+        let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &start)).collect();
+        let (table, _) = element_table(&nodes, me, [1280, 800]);
+        let found: Vec<_> = table
+            .iter()
+            .filter(|e| e.role == "button")
+            .map(|e| (e.other_window.as_deref(), locate(&roots, e, &start, me).unwrap().handle))
+            .collect();
+        assert_eq!(found, [(None, 2), (Some("Ann - Chat"), 102)]);
+        let hers = table.iter().find(|e| e.other_window.is_some()).unwrap();
+        assert!(locate(&roots[..1], hers, &start, me).is_none(), "her window is gone");
     }
 
     #[test]

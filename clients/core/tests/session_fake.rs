@@ -567,6 +567,71 @@ fn typing_rejects_a_lost_value_but_allows_an_initially_unknown_one() {
 }
 
 #[test]
+fn a_press_goes_to_the_window_it_was_listed_in() {
+    // Two chats of one app, one exactly behind the other.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let chat = |other: Option<&str>| AxNode {
+        role: "window".into(),
+        owner: Some(APP),
+        rect: [0, 0, 700, 500],
+        other_window: other.map(Into::into),
+        children: vec![button("Send", [600, 300, 80, 30], true)],
+        ..Default::default()
+    };
+    *h.tree.borrow_mut() = vec![chat(None), chat(Some("Ann - Chat"))];
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    assert_eq!(table["elements"][0]["other_window"], json!(null));
+    assert_eq!(table["elements"][1]["other_window"], json!("Ann - Chat"));
+    let mut press = |line: &str, n: u32| {
+        let line = json!([{"cmd_id": "c1", "line": line, "frame_seq": 1, "mode": "background",
+            "element": {"table": "t1", "n": n}}]);
+        command(&mut brain, &mut c, line)[0]["error"].take()
+    };
+    assert_eq!(press("press #2", 2), json!(null));
+    assert_eq!(press("press #1", 1), json!(null));
+    // Her title changes, she closes, or she comes to the front: nothing tells
+    // whose button it is now, so neither is pressed.
+    for tree in [
+        vec![chat(None), chat(Some("(1) Ann - Chat"))],
+        vec![chat(None)],
+        vec![chat(None), chat(Some("Ben - Chat"))],
+    ] {
+        *h.tree.borrow_mut() = tree;
+        assert_eq!(press("press #2", 2), json!("stale_target"));
+        assert_eq!(press("press #1", 1), json!("stale_target"));
+    }
+    let windows = h.acted_windows.borrow().clone();
+    assert_eq!(windows, [Some("Ann - Chat".to_string()), None]);
+}
+
+#[test]
+fn the_only_window_with_a_control_may_change_its_title() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let chat = |other: Option<&str>| AxNode {
+        role: "window".into(),
+        owner: Some(APP),
+        rect: [0, 0, 700, 500],
+        other_window: other.map(Into::into),
+        children: vec![button("Send", [600, 300, 80, 30], true)],
+        ..Default::default()
+    };
+    *h.tree.borrow_mut() = vec![chat(Some("Ann - Chat"))];
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    for now in [Some("(1) Ann - Chat"), None] {
+        *h.tree.borrow_mut() = vec![chat(now)];
+        let line = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+            "element": {"table": "t1", "n": 1}}]);
+        assert_eq!(command(&mut brain, &mut c, line)[0].get("error"), None);
+    }
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([

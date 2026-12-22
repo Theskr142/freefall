@@ -247,6 +247,10 @@ pub struct AxElement {
     /// of the app ("menu", "popover", "sheet" or "dialog"); listed first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
+    /// Title of the app's window the element sits in, when that is not the
+    /// window in front; the window in front is listed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_window: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
