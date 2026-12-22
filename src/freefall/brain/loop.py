@@ -647,6 +647,7 @@ class Brain:
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        self._turn_rejected = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._tight = False  # the model has little room: fewer elements and a smaller picture (too_long)
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -2400,6 +2401,7 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        self._turn_rejected = rejected
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -3046,6 +3048,7 @@ class Brain:
             if (
                 self._turn_mutated
                 and not self.cfg.guide  # opening an app is never the whole answer
+                and not self._turn_rejected  # let the planner correct the rejected line first
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
@@ -3167,7 +3170,13 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+            # Narration before a rejected line can describe an action that never ran.
+            if (
+                self.cfg.guide
+                and self._showed
+                and not self._turn_rejected
+                and (self._done_summary is not None or not self._inspected)
+            ):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.
                 # A turn whose lines were all refused gets another turn, with
@@ -3175,7 +3184,7 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and self._asked():
+            if self._done_summary is None and not self._turn_rejected and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
                 # answers with a new request.
