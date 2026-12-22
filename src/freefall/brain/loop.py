@@ -3453,11 +3453,7 @@ class Brain:
                     self._turn_mutated = False
                     continue
                 result.verified_p = p
-                unsure = (
-                    self.cfg.verify_done
-                    and not self.cfg.dry_run
-                    and (p is None or p == 0.5 or p < self.cfg.done_threshold)
-                )
+                unsure = self.cfg.verify_done and not self.cfg.dry_run and (p is None or p < self.cfg.done_threshold)
                 if unsure and not self._verify_held and self._only_said(said_told):
                     if said_told or turn >= self.cfg.max_turns:
                         # The user heard it. Another turn would only say it
@@ -3475,18 +3471,15 @@ class Brain:
                     )
                     self._done_summary = None
                     continue
-                if self.cfg.verify_done and not self.cfg.dry_run and (p is None or p == 0.5):
-                    # The action may have succeeded. Don't repeat it just because the decider can't tell.
+                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                    # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
-                    if p == 0.5:
-                        result.error = "model said done but step_done was inconclusive (p=0.5)"
-                    else:
-                        result.error = (
-                            f"model said done but the app held the screen until the deadline ({self._verify_held}), "
-                            "so it was not checked"
-                            if self._verify_held
-                            else "model said done but step_done returned no verdict"
-                        )
+                    result.error = (
+                        f"model said done but the app held the screen until the deadline ({self._verify_held}), "
+                        "so it was not checked"
+                        if self._verify_held
+                        else "model said done but step_done returned no verdict"
+                    )
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
