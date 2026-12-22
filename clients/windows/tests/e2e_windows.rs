@@ -1112,6 +1112,11 @@ fn background_keys_reach_a_window_the_task_opened() {
             PlannedEvent::KeyUp { key: k.into() },
         ]
     };
+    let shown = || -> Vec<isize> {
+        let windows = win::probe::windows().into_iter();
+        let ours = windows.filter(|(_, w)| w.owner == target && w.on_screen);
+        ours.map(|(h, _)| h).collect()
+    };
     for (button, line, got) in [
         ("Box", key("return"), "Box OK"),
         ("Save", key("escape"), "Save Cancel"),
@@ -1125,12 +1130,23 @@ fn background_keys_reach_a_window_the_task_opened() {
             .unwrap_or_else(|| panic!("no {button} in {table:?}"));
         let at = |x: i64, w: i64| (x + w / 2) as f64;
         let (x, y) = (600.0 + at(element.x, element.w), 100.0 + at(element.y, element.h));
+        let before = shown();
         b.input.before_action(target);
         b.ax.act(target, element, &AxAction::Press).unwrap();
         b.input.acted_in(element.window.expect("its window"), (x, y));
+        // The first Save As of a program can take many seconds.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while shown().iter().all(|h| before.contains(h)) {
+            assert!(Instant::now() < deadline, "{button} opened nothing");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         std::thread::sleep(Duration::from_secs(2));
         b.input.post(&line, Mode::Background, Some(target)).expect(button);
-        assert_eq!(out.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(got), "{button}");
+        assert_eq!(
+            out.recv_timeout(Duration::from_secs(15)).as_deref(),
+            Ok(got),
+            "{button}"
+        );
     }
 }
 
