@@ -66,17 +66,24 @@ const MODIFIER_NAMES: [&str; 12] = [
     "fn",
 ];
 
+/// No drags in Background. A press and a release with no way between them draws,
+/// selects and moves nothing in most apps. Posted moves would be worse: where
+/// something can be picked up (a file, a link, selected text) Windows starts a
+/// real drag, which ends at once and drops it under the user's own pointer.
+const NO_DRAG: &str = "background_drag: a mouse button cannot be held down in Background mode";
+
 /// The messages for planned events. Mouse events need a point first (every
-/// planned click starts with a move); modifier keys are refused.
+/// planned click starts with a move); modifier keys and drags are refused.
 pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
     for e in events {
         match e {
+            PlannedEvent::MouseMove { .. } if buttons != 0 => return Err(NO_DRAG.into()),
             PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
-                let (x, y) = at.ok_or("bad_command: no point for the click")?;
+                let (x, y) = at.ok_or(NO_DRAG)?; // `hold mouse` comes alone
                 let (down, up, mk) = button_msgs(*button);
                 let msg = if matches!(e, PlannedEvent::MouseDown { .. }) {
                     buttons |= mk;
@@ -264,6 +271,29 @@ mod tests {
             e.starts_with("background_modifiers:") && e.contains("drive mode"),
             "{e}"
         );
+    }
+
+    /// Lines as the brain sends them, each planned alone.
+    fn line(l: &str) -> Result<Vec<Msg>, String> {
+        use freefall_client_core::{lines, plan};
+        let map = plan::Mapping {
+            region: [0.0, 0.0, 800.0, 600.0],
+            frame: [800, 600],
+        };
+        messages(&plan::plan(&lines::parse(l).unwrap(), &map).unwrap())
+    }
+
+    #[test]
+    fn a_drag_and_a_held_button_are_refused_under_their_own_code() {
+        for l in ["drag 10 10 300 200", "hold mouse left", "hold mouse right"] {
+            let refused = line(l).unwrap_err();
+            assert!(refused.starts_with("background_drag:"), "{l}: {refused}");
+        }
+        // Clicks, scrolls and lone moves are as before.
+        assert_eq!(line("move 5 5").unwrap(), []);
+        assert_eq!(line("click 10 20").unwrap().len(), 2);
+        assert_eq!(line("double 10 20").unwrap().len(), 4);
+        assert_eq!(line("scroll 10 20 0 120").unwrap().len(), 1);
     }
 
     #[test]

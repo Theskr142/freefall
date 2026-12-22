@@ -189,7 +189,9 @@ WINDOWS_BACKGROUND_HINT = (
     "press (press backspace, press backspace): xN repeats clicks only. Pressing an element can bring the app to "
     "the front, typed keys never do. So in a calculator never press its buttons: type the whole sum as keys in "
     'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks and scrolls '
-    "also reach a part of the app that another window covers."
+    "also reach a part of the app that another window covers. A mouse button cannot be held down here: drag and "
+    "hold mouse are refused, so you cannot draw in an app, select by dragging or move things. If only that would do, "
+    "say so with say."
 )
 
 # The same hints for a client that refused press ctrl+a (NO_REPLACE_HINT).
