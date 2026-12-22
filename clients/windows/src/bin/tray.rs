@@ -961,7 +961,7 @@ mod app {
             control(
                 hwnd,
                 w!("STATIC"),
-                "Only this app (Private mode, optional: e.g. notepad)",
+                "Only this app (Private mode, optional, e.g. Word)",
                 st,
                 322,
                 66,

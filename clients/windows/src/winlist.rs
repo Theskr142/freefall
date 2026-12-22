@@ -256,8 +256,39 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
     !want.is_empty() && stem.eq_ignore_ascii_case(want)
 }
 
+/// The programs behind a name people use for an app when the two differ
+/// (Word is WINWORD.EXE). Only names the app itself shows; no guesses.
+fn programs_called(name: &str) -> &'static [&'static str] {
+    let name = name.trim().to_ascii_lowercase();
+    match name.strip_prefix("microsoft ").unwrap_or(&name) {
+        "word" => &["winword"],
+        "excel" => &["excel"],
+        "powerpoint" => &["powerpnt"],
+        "onenote" => &["onenote"],
+        // The new one and the classic one: both show just "Outlook".
+        "outlook" => &["olk", "outlook"],
+        "teams" => &["ms-teams"],
+        "edge" => &["msedge"],
+        "paint" => &["mspaint"],
+        "calculator" => &["CalculatorApp"],
+        "snipping tool" => &["SnippingTool"],
+        "settings" => &["SystemSettings"],
+        "file explorer" => &["explorer"],
+        "task manager" => &["Taskmgr"],
+        "vs code" | "visual studio code" => &["Code"],
+        "whatsapp" => &["WhatsApp.Root", "WhatsApp"],
+        "google chrome" => &["chrome"],
+        "mozilla firefox" => &["firefox"],
+        "vlc media player" => &["vlc"],
+        _ => &[],
+    }
+}
+
 /// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
+/// visible window whose executable matches, else of one of the programs
+/// people call by that name ([`programs_called`]; when the name is one of
+/// theirs too, as for Outlook, the topmost of them). A window's title never
+/// counts: any program can write any name there. `image` answers the image path
 /// of a pid (QueryFullProcessImageNameW).
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
@@ -268,33 +299,42 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+    let topmost = |is_it: &dyn Fn(&str) -> bool| {
+        windows
+            .iter()
+            .filter(|(_, w)| w.on_screen)
+            .find(|(_, w)| image(w.owner.pid).is_some_and(|p| is_it(&p)))
+            .map(|(_, w)| w.owner)
+    };
+    let called = programs_called(name);
+    let one_of_them = |p: &str| called.iter().any(|program| exe_matches(p, program));
+    let exact = if one_of_them(name) {
+        None // several programs have this name: the topmost, below
+    } else {
+        topmost(&|p| exe_matches(p, name))
+    };
+    exact.or_else(|| topmost(&one_of_them)).ok_or_else(|| {
+        let missing = format!("no visible window of an app named {name:?}; start it first");
+        // Windows Terminal draws cmd, PowerShell and every other console
+        // program it hosts, so those have no window of their own and
+        // `--private cmd` finds nothing (public #919). Binding Windows
+        // Terminal instead would share every Terminal window and every
+        // tab, other programs' included, so Private mode never does that
+        // and the hint does not suggest it.
+        let terminal = windows
+            .iter()
+            .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+        if terminal && !exe_matches(name, TERMINAL) {
+            let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            format!(
+                "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
                      Terminal shows it inside a window whose tabs can hold other programs. Start it in \
                      a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
-            }
-        })
+            )
+        } else {
+            missing
+        }
+    })
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -354,9 +394,15 @@ pub fn find_target_in(
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
         }
+        // An app inside Windows Terminal has no window here to restore or to name.
+        let or_else = if missing.ends_with("start it first") {
+            " If it is minimized, restore it. If its program has another name in this list, type that one."
+        } else {
+            ""
+        };
         format!(
-            "{missing}. Windows considered (titles can name your files; edit them before sharing \
-             this):\n{}",
+            "{missing}.{or_else} Windows considered (titles can name your files; edit them before \
+             sharing this):\n{}",
             lines.join("\n")
         )
     })
@@ -1114,5 +1160,247 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+}
+
+#[cfg(test)]
+mod everyday_names {
+    //! "Only this app" takes the name a person sees, not only the program's file name.
+    use super::*;
+
+    const OPEN: [(&str, &str, u32); 17] = [
+        (
+            "Report.docx - Word",
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            1,
+        ),
+        (
+            "Budget - Excel",
+            r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+            2,
+        ),
+        (
+            "Plan - PowerPoint",
+            r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+            3,
+        ),
+        (
+            "Mail - Outlook",
+            r"C:\Program Files\WindowsApps\Microsoft.OutlookForWindows\olk.exe",
+            4,
+        ),
+        (
+            "Chat | Microsoft Teams",
+            r"C:\Program Files\WindowsApps\MSTeams\ms-teams.exe",
+            5,
+        ),
+        (
+            "News - Microsoft Edge",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            6,
+        ),
+        (
+            "Untitled - Paint",
+            r"C:\Program Files\WindowsApps\Microsoft.Paint\PaintApp\mspaint.exe",
+            7,
+        ),
+        (
+            "Calculator",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator\CalculatorApp.exe",
+            8,
+        ),
+        ("Settings", r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe", 9),
+        ("Documents - File Explorer", r"C:\Windows\explorer.exe", 10),
+        (
+            "app.py - Visual Studio Code",
+            r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            11,
+        ),
+        ("Task Manager", r"C:\Windows\System32\Taskmgr.exe", 12),
+        (
+            "Untitled - Notepad",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad\Notepad\Notepad.exe",
+            13,
+        ),
+        (
+            "Snipping Tool",
+            r"C:\Program Files\WindowsApps\Microsoft.ScreenSketch\SnippingTool\SnippingTool.exe",
+            14,
+        ),
+        (
+            "WhatsApp",
+            r"C:\Program Files\WindowsApps\WhatsAppDesktop\WhatsApp.Root.exe",
+            15,
+        ),
+        (
+            "Notes - OneNote",
+            r"C:\Program Files\Microsoft Office\root\Office16\ONENOTE.EXE",
+            16,
+        ),
+        ("Song - VLC media player", r"C:\Program Files\VideoLAN\VLC\vlc.exe", 17),
+    ];
+
+    fn find(name: &str, open: &[(&str, &str, u32)]) -> Result<u32, String> {
+        let raws: Vec<RawWindow> = open
+            .iter()
+            .map(|(_, _, pid)| RawWindow {
+                hwnd: *pid as isize,
+                pid: *pid,
+                visible: true,
+                bounds: [0, 0, 800, 600],
+                ..Default::default()
+            })
+            .collect();
+        let of = |pid: u32| open.iter().find(|(_, _, p)| *p == pid).unwrap();
+        let title = |hwnd: isize| of(hwnd as u32).0.to_string();
+        find_target_in(&raws, name, &|_| Some(1), &|pid| Some(of(pid).1.to_string()), &title).map(|b| b.pid)
+    }
+
+    #[test]
+    fn an_open_app_is_found_by_the_name_on_its_window() {
+        let mut missed = Vec::new();
+        for (typed, pid) in [
+            ("Word", 1),
+            ("Excel", 2),
+            ("PowerPoint", 3),
+            ("Outlook", 4),
+            ("Teams", 5),
+            ("Microsoft Teams", 5),
+            ("Edge", 6),
+            ("Microsoft Edge", 6),
+            ("Paint", 7),
+            ("Calculator", 8),
+            ("Settings", 9),
+            ("File Explorer", 10),
+            ("Visual Studio Code", 11),
+            ("VS Code", 11),
+            ("Task Manager", 12),
+            ("Notepad", 13),
+            ("Snipping Tool", 14),
+            ("WhatsApp", 15),
+            ("Microsoft OneNote", 16),
+            ("VLC media player", 17),
+        ] {
+            if find(typed, &OPEN) != Ok(pid) {
+                missed.push(typed);
+            }
+        }
+        assert!(missed.is_empty(), "open, but not found: {missed:?}");
+    }
+
+    #[test]
+    fn for_any_other_app_the_message_says_what_to_type() {
+        let open = [
+            ("June - Acme Ledger", r"C:\Apps\acmelgr64.exe", 1),
+            ("Documents", r"C:\Windows\explorer.exe", 2),
+        ];
+        let e = find("Acme Ledger", &open).unwrap_err();
+        assert!(
+            e.contains("If its program has another name in this list, type that one"),
+            "{e}"
+        );
+        assert!(e.contains("acmelgr64.exe"), "{e}");
+        assert_eq!(find("acmelgr64", &open), Ok(1));
+    }
+
+    #[test]
+    fn a_minimized_app_is_to_be_restored() {
+        let raws = [RawWindow {
+            hwnd: 1,
+            pid: 1,
+            visible: true,
+            iconic: true,
+            bounds: [0, 0, 800, 600],
+            ..Default::default()
+        }];
+        let image = |_| Some(r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE".to_string());
+        let e = find_target_in(&raws, "Word", &|_| Some(1), &image, &|_| {
+            "Report.docx - Word".to_string()
+        })
+        .unwrap_err();
+        assert!(e.contains("If it is minimized, restore it"), "{e}");
+    }
+
+    // ---- controls: these hold today and must keep holding ----
+
+    #[test]
+    fn program_names_work_as_before() {
+        for (typed, pid) in [
+            ("winword", 1),
+            ("EXCEL.EXE", 2),
+            ("olk", 4),
+            ("msedge", 6),
+            ("explorer.exe", 10),
+            ("notepad", 13),
+        ] {
+            assert_eq!(find(typed, &OPEN), Ok(pid), "{typed}");
+        }
+        // The program that really has the typed name comes first, also behind another one.
+        let both = [
+            (
+                "Report.docx - Word",
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                1,
+            ),
+            ("Word", r"C:\Games\word.exe", 2),
+        ];
+        assert_eq!(find("word", &both), Ok(2));
+    }
+
+    #[test]
+    fn outlook_is_the_one_on_top() {
+        const NEW: (&str, &str, u32) = (
+            "Mail - Outlook",
+            r"C:\Program Files\WindowsApps\Microsoft.OutlookForWindows\olk.exe",
+            1,
+        );
+        const CLASSIC: (&str, &str, u32) = (
+            "Inbox - Outlook",
+            r"C:\Program Files\Microsoft Office\root\Office16\OUTLOOK.EXE",
+            2,
+        );
+        for name in ["Outlook", "microsoft outlook"] {
+            assert_eq!(find(name, &[NEW, CLASSIC]), Ok(1), "{name}");
+            assert_eq!(find(name, &[CLASSIC, NEW]), Ok(2), "{name}");
+        }
+        // The file name still picks one of them.
+        assert_eq!(find("OUTLOOK.EXE", &[NEW, CLASSIC]), Ok(2));
+        assert_eq!(find("olk", &[CLASSIC, NEW]), Ok(1));
+    }
+
+    #[test]
+    fn a_name_never_finds_another_app() {
+        let open = [
+            (
+                "Letter - WordPad",
+                r"C:\Program Files\Windows NT\Accessories\wordpad.exe",
+                1,
+            ),
+            ("a.txt - Notepad++", r"C:\Program Files\Notepad++\notepad++.exe", 2),
+            (
+                "How to use Word - Google Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                3,
+            ),
+        ];
+        for typed in ["Word", "Notepad", "Paint", "Excel"] {
+            assert!(find(typed, &open).is_err(), "{typed}");
+        }
+        // Nothing open: said as today.
+        assert!(find("Word", &[]).unwrap_err().contains("start it first"));
+    }
+
+    #[test]
+    fn windows_terminal_stays_out() {
+        let open = [(
+            "PowerShell",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe",
+            1,
+        )];
+        for typed in ["WindowsTerminal", "Windows Terminal", "Terminal", "PowerShell"] {
+            let e = find(typed, &open).unwrap_err();
+            assert!(e.contains("Private mode cannot share"), "{e}");
+            assert!(!e.contains("type that one"), "{e}");
+        }
     }
 }
