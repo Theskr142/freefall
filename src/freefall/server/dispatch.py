@@ -495,6 +495,8 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "background_click": "this app does not take that click or scroll by position in Background mode, so nothing "
+    "changed. Use press #N or type #N with an element listed this turn, or say so with say.",
     # Windows, Background mode: refused before anything was sent to the app.
     "value_refused": "that control did not take the value and still shows the old one. Write a plain number in its "
     "range, or click it by its position and use the arrow keys.",
