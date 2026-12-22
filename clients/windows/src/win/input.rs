@@ -206,6 +206,16 @@ fn control_at(window: HWND, screen: POINT) -> HWND {
     }
 }
 
+/// Ask the app before the first press of a line only: the second half of a
+/// double click must not wait until the app is done with the first.
+fn ask_once(h: HWND, asked: &mut bool) -> Result<(), String> {
+    if std::mem::replace(asked, true) {
+        Ok(())
+    } else {
+        answered(h)
+    }
+}
+
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
@@ -262,6 +272,7 @@ fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
 fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
+    let mut asked = false;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -279,7 +290,7 @@ fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBindi
                 .contains(&msg)
                 {
                     // A frozen app would take every click once it comes back.
-                    answered(h)?;
+                    ask_once(h, &mut asked)?;
                     input.before_action(target);
                     input.uses(h);
                 }
@@ -596,6 +607,20 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_double_click_does_not_wait_between_its_halves() {
+        // The app needs a second for each press.
+        let h = editor(w!("EDIT"), Duration::from_secs(1), Arc::default());
+        let (mut asked, start) = (false, Instant::now());
+        for _ in 0..2 {
+            ask_once(h, &mut asked).unwrap();
+            // WM_APP stands for the press: a real one would take the keyboard.
+            post(h, 0x8000, 0, 0).unwrap();
+            std::thread::sleep(Duration::from_millis(50)); // the app is at it
+        }
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]
