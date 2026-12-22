@@ -706,6 +706,31 @@ class Session:
             seq=seq,
         )
 
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
+
+    # (frame, mapping) the running instant line's pointer was mapped with.
+    planned_mapping = None
+
+    @staticmethod
+    def frame_mapping(frame):
+        """How a global point maps into `frame`'s pixels: through the window
+        crop the frame names, else through its display (as
+        instant.pointer_in_frame does)."""
+        region = frame.meta.get("region")
+        if isinstance(region, list) and len(region) == 4 and all(isinstance(v, (int, float)) for v in region):
+            return ("region", tuple(region))
+        return ("display", frame.meta.get("display"))
+
+    def remapped(self, frame):
+        """True when the running instant line's pointer was mapped into
+        `frame` and the frame's own metadata, which arrives after the JPEG and
+        updates it in place, now maps it to another display or crop."""
+        planned = self.planned_mapping
+        return planned is not None and planned[0] is frame and self.frame_mapping(frame) != planned[1]
+
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
@@ -1539,12 +1564,18 @@ class Session:
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, text))
         return self.describe(t)
 
-    def pointer_px(self, frame):
+    async def pointer_px(self, frame):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
         p = self.request_pointer
-        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+        if not p:
+            return None
+        # Keep this request's point across the wait. The full display gives
+        # the wrong pixel while the app window's crop is still in flight.
+        if self.private_capture and not await self.wait_for_frame_meta(frame):
+            raise instant.InstantError("No window position yet. Please try again.")
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
     async def run_instant(self, t, intent, decider=None, text=""):
         """The matched lines go through the same safety gate, mode checks and
@@ -1564,9 +1595,14 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
+                if point is not None:
+                    self.planned_mapping = (frame, self.frame_mapping(frame))
+                lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
-                await b.raw(lines)
+                # A newer frame can arrive during the update. Keep the frame
+                # whose coordinates instant.plan used so stale() can compare it.
+                await b.raw(lines, frame=frame)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
@@ -1626,6 +1662,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            self.planned_mapping = None
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         if planner is not None:

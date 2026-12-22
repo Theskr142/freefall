@@ -102,15 +102,15 @@ def stale(cmd, frame, latest, now):
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
-    ):
+    # Clients map coordinates using the original frame. Even an identical
+    # JPEG can now cover a different part of the desktop after a window moves.
+    if (frame.width, frame.height) != (latest.width, latest.height):
         return True
-    if frame.jpeg == latest.jpeg:
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return True
+    if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -315,6 +315,28 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
+    async def _stale_target(self, cmd, frame):
+        if cmd.verb not in COORD_VERBS or cmd.verb in READS_ITS_FRAME:
+            return False
+        s = self.s
+        latest = s.ring.newest()
+        if latest is None:
+            return True
+        # Older clients may send only JPEGs. If just one mapping is
+        # missing, give its metadata a chance to catch up.
+        if frame.meta.get("meta_received") != latest.meta.get("meta_received"):
+            pending = latest if frame.meta.get("meta_received") else frame
+            if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
+                return True
+        remapped = getattr(s, "remapped", None)  # stand-in sessions map no pointer
+        if remapped is not None and remapped(frame):
+            # The frame's first metadata arrived after the server mapped the
+            # pointer into it, and it names another display or crop. The
+            # metadata updates the frame in place, so stale() compares the
+            # frame with itself and cannot see it.
+            return True
+        return stale(cmd, frame, latest, s.clock.now())
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -336,8 +358,6 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -347,8 +367,6 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
-        if point := target(cmd, frame):
-            item["target"] = point
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
@@ -367,13 +385,19 @@ class WireSink(Executor):
                 item["ax_only"] = True
         decided = s.clock.now()
         await s.label("Working")
+        # The window can move during the label. Check stop and hold after
+        # the metadata wait too, so they still take priority.
+        outdated = await self._stale_target(cmd, frame)
         if self.stopping():
-            # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if outdated:
+            return ExecResult(cmd, error="stale_target")
+        if point := target(cmd, frame):
+            item["target"] = point
         s.sent_cmd_id = s.cmd_id
         wait_s = 30
         if s.mode == "guide" and cmd.verb == "open":
@@ -978,8 +1002,9 @@ class SessionBrain(Brain):
         self._finish_timing(timing)
         return True
 
-    async def raw(self, lines):
-        frame = self.ring.newest()
+    async def raw(self, lines, *, frame=None):
+        if frame is None:
+            frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
