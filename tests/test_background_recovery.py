@@ -899,7 +899,8 @@ def test_a_text_too_long_to_replace_is_advice_and_the_task_goes_on(monkeypatch):
     assert "press ctrl+a" not in RECOVERY_HINTS["replace_too_long"]
 
 
-def test_a_replace_that_went_stale_asks_for_the_select_all_again(monkeypatch):
+@pytest.mark.parametrize("refusal", ["stale_target", "off_target_window"])
+def test_a_replace_that_did_not_run_asks_for_the_select_all_again(monkeypatch, refusal):
     as_brain_host(monkeypatch, "windows")
     seen = []
     planner(monkeypatch, [PAIR, ['done "x"']], seen)
@@ -913,7 +914,7 @@ def test_a_replace_that_went_stale_asks_for_the_select_all_again(monkeypatch):
             await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[NAME_FIELD])
             await send(ws, "input.text.append", text="replace the name with the new one")
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "stale_target")
+            await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], refusal)
             await ws.send(frame(18))
             await send(ws, "ax.elements", table="t2", frame_seq=18, frame=[128, 96], elements=[NAME_FIELD])
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])

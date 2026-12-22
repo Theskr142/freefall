@@ -888,7 +888,8 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
-                # And a hold that ended: the planner reads this state.
+                # And for a hold: the model reads the state as a hint, and a
+                # window that is back is not away any more.
                 self.state.pop("frames_held", None)
                 self.state.pop("frames_held_since", None)
                 self.state.update(d)
