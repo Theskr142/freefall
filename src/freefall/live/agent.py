@@ -264,24 +264,40 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
 
 
+# What a second look at full size counts as a change: this much brighter or
+# darker, and this many pixels both ways. A blinking caret is thinner.
+FINE_THRESHOLD, FINE_PX = 64, 3
+# A change that only the second look sees may be a clock, and each picture
+# costs money: at rest it waits this long after the last picture.
+SMALL_GAP_S = 5.0
+
+
 def diff_box(
     prev: Image.Image | None, cur: Image.Image, threshold: int = 24
-) -> tuple[float, tuple[int, int, int, int] | None]:
-    """(changed fraction 0..1, bounding box in `cur` pixels) between frames."""
+) -> tuple[float, tuple[int, int, int, int] | None, bool]:
+    """(changed fraction 0..1, bounding box in `cur` pixels, small) between
+    frames. Two looks: a grid 160 wide finds broad and pale changes, but a
+    changed digit is averaged away there. It stands out at full size.
+    `small`: only that second look saw something."""
     if prev is None or prev.size != cur.size:
-        return 1.0, (0, 0, cur.width, cur.height)
+        return 1.0, (0, 0, cur.width, cur.height), False
     w = 160
     h = max(1, round(cur.height * w / cur.width))
     a = prev.convert("L").resize((w, h))
     b = cur.convert("L").resize((w, h))
     d = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
     box = d.getbbox()
+    small = box is None
+    if box is not None:
+        sx, sy = cur.width / w, cur.height / h
+        box = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
+    d = ImageChops.difference(prev, cur).point(lambda v: 255 if v > FINE_THRESHOLD else 0)
+    fine = d.getbbox()
+    if fine is not None and min(fine[2] - fine[0], fine[3] - fine[1]) >= FINE_PX:
+        box = fine if box is None else (*map(min, box[:2], fine[:2]), *map(max, box[2:], fine[2:]))
     if box is None:
-        return 0.0, None
-    sx, sy = cur.width / w, cur.height / h
-    full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
-    frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
-    return frac, full
+        return 0.0, None, False
+    return (box[2] - box[0]) * (box[3] - box[1]) / (cur.width * cur.height), box, small
 
 
 QUEUED_AFTER_DENY = "skipped: an earlier action was denied, so this one did not run"
@@ -415,6 +431,7 @@ class LiveAgent:
         shows_words = getattr(session, "platform", None) in ("windows", "linux")
         self.words_only = shows_words and "draw" not in getattr(session, "capabilities", ())
         self.last_voice_t = -1e9
+        self.began_talking = False  # and no picture went out since
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
@@ -509,7 +526,9 @@ class LiveAgent:
                 return
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
-                self.last_voice_t = self.s.clock.now()
+                now = self.s.clock.now()
+                self.began_talking |= now - self.last_voice_t >= 1.0
+                self.last_voice_t = now
             began = time.monotonic()
             await self.backend.send_audio(pcm, 24000)
             if time.monotonic() - began > STALLED_S:
@@ -534,6 +553,13 @@ class LiveAgent:
         )
         return fast if busy else max(fast, self.idle_gap_s)
 
+    def small_gap(self) -> float:
+        """The same for a change that only the second look sees. It goes out at
+        once after a step or when the user starts to talk. A noisy room or a
+        long task is no reason to send each second of a clock."""
+        at_once = self.began_talking or self.s.clock.now() - self.last_tool_t < self.busy_hold_s
+        return self.frame_gap() if at_once else max(self.frame_gap(), SMALL_GAP_S)
+
     def frame_held(self, f: Frame) -> bool:
         """True while the client holds frames, or for a frame from before the
         hold cleared (Session.frame_hold): such a frame is never sent, at any
@@ -547,6 +573,7 @@ class LiveAgent:
         ring = self.s.ring
         last_seq, last_attempt, prev = 0, -1e9, None
         accepted_jpeg: bytes | None = None
+        small = 0  # the picture with a small change that waits for its turn
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
             keepalive = f is None
@@ -557,9 +584,12 @@ class LiveAgent:
             ):
                 continue
             # Wait out the gap, but wake early when the user starts talking.
-            while (wait := self.frame_gap() - (time.monotonic() - last_attempt)) > 0:
+            while (wait := (self.small_gap() if small else self.frame_gap()) - (time.monotonic() - last_attempt)) > 0:
+                newer = small and (n := ring.newest()) is not None and n.seq > small
+                if newer and self.frame_gap() <= time.monotonic() - last_attempt:
+                    break  # it may have a large change, which does not wait that long
                 await asyncio.sleep(min(wait, 0.1))
-            f = ring.newest()
+            f, small = ring.newest(), 0
             if f is None:
                 continue
             # While the client holds frames the newest one may be stale:
@@ -581,7 +611,10 @@ class LiveAgent:
             except Exception:
                 last_seq = f.seq
                 continue
-            frac, box = diff_box(prev, img)
+            frac, box, only_small = diff_box(prev, img)
+            if only_small and not keepalive and self.small_gap() > time.monotonic() - last_attempt:
+                small = f.seq  # last_seq stays: look again when it is time
+                continue
             if box is None and not keepalive:
                 last_seq = f.seq
                 self.metrics.frames_skipped += 1
@@ -599,7 +632,7 @@ class LiveAgent:
                 if note:
                     self.metrics.crops_sent += 1
                 last_seq = f.seq
-                prev = img
+                prev, self.began_talking = img, False
                 accepted_jpeg = f.jpeg
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
