@@ -247,6 +247,9 @@ def _changed_box(a, b):
     return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
 
 
+ONE_APP = "The screenshot shows only this app: a file or a link that opens in another app does not show in it."
+
+
 def _same_but_typed(before: ElementTable, now: ElementTable, typed: list[str]) -> bool:
     """The app has the controls it had `before`; at most the typed text is new.
     Not when every field shows its text and none holds the typed one: the app
@@ -3106,6 +3109,7 @@ class Brain:
                 self._last_mutating_cmd = None
                 return False
             moved = self._moved_since_mutation(self._last_posted_client_t)
+            elsewhere = f" {ONE_APP} If opening it was the task, reply with done alone." if self.shows_one_app() else ""
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
@@ -3114,13 +3118,14 @@ class Brain:
                         f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
                         "check the screenshot first. If nothing happened: in web browsers or background mode, "
                         "Return may not submit the form. Click the Search or Submit button or focus the field first."
+                        + elsewhere
                     )
                 elif cmd.verb in ("click", "double", "el_press"):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
                         "check the screenshot first. If nothing happened, verify the target position or try a "
-                        "different control."
+                        "different control." + elsewhere
                     )
                 elif cmd.verb == "type" and self._picture_since_post():
                     no_change = True
@@ -3241,6 +3246,10 @@ class Brain:
         """The frontmost app's name, when the client reports it (None: unknown)."""
         return None
 
+    def shows_one_app(self) -> bool:
+        """The pictures show the windows of one app and nothing else."""
+        return False
+
     def clicks_keep_app(self) -> bool:
         """A click cannot move where keys go (`keeps_app`). Never here: the
         CLI's clicks are system-wide and its keys go to the app in front, so a
@@ -3322,7 +3331,9 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=f"Task: {self.task}\nExpected effect: {summary}"
+            + (f"\n{ONE_APP}" if self.shows_one_app() else "")
+            + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -3642,6 +3653,10 @@ class Brain:
                         "You wrote done, but the screen has not changed since your last action. The app may only "
                         "be slow. If the screenshot shows the task is complete, reply with done alone; otherwise "
                         "try another way."
+                        if not self.shows_one_app()
+                        else "You wrote done, but this app's window has not changed since your last action. The app "
+                        f"may only be slow. {ONE_APP} If opening it was the task, or the screenshot shows the task is "
+                        "complete, reply with done alone; otherwise try another way."
                     )
                     if self._after_repeat(changes0, result):
                         break

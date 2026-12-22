@@ -26,7 +26,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, second_try, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK, merge_feedback
+from ..brain.loop import MIXED_STUCK, ONE_APP, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK, merge_feedback
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import from_tray, split_spec
@@ -1277,6 +1277,8 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if planning and self.private_capture:
+            b.hints.append(f"{ONE_APP} Open it once; when that was the task, write done.")
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
