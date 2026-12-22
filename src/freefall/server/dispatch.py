@@ -559,11 +559,19 @@ def in_parts(cmd):
 
 def covered(error, cmd, session):
     """The feedback for a Background line the Windows app refused because
-    another window is in front there, else None. Not for a drag, which may have
-    let go in the wrong place. The Mac app says "off_target_window: ..." for other causes."""
-    if error != "off_target_window" or session.mode != "background" or session.platform != "windows":
+    another window is in front there, or got the keyboard during a text with a
+    Return or Tab in it, else None. Not for a drag, which may have let go in the
+    wrong place. The Mac app says "off_target_window: ..." for other causes."""
+    if session.mode != "background" or session.platform != "windows" or cmd.verb == "drag":
         return None
-    if cmd.verb == "drag":
+    if error == "other_window" and cmd.verb == "type" and in_parts(cmd):
+        return (
+            f"{cmd.raw} was refused: the keyboard is in another window of this app, which the user may be typing in. "
+            "The text may be partly typed, so look at the new screenshot and type only what is missing. If that "
+            "window is the one you need, click in it first. Otherwise use type #N and press #N, which do not need "
+            "the keyboard."
+        )
+    if error != "off_target_window":
         return None
     instead = (
         "Use a listed element (press #N, type #N) where there is one: that works behind other windows. "
@@ -588,7 +596,7 @@ def held_back(error, session, frame):
 
 def posted_nothing(error, cmd, session):
     """A refusal after which the app has surely done nothing."""
-    if error == "off_target_window" and in_parts(cmd):
+    if error in ("off_target_window", "other_window") and in_parts(cmd):
         return False
     return (
         held_back(error, session, None)
