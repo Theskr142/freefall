@@ -148,6 +148,16 @@ pub fn typed(e: &UiaElement) -> Typed {
     }
 }
 
+/// Bounds of one read, so a huge app cannot stall the session.
+pub const MAX_NODES: usize = 3000;
+pub const MAX_DEPTH: usize = 40;
+
+/// Does the read leave out something under an element at `depth`, the
+/// `nodes`-th read? `children`: how many it has, None when they cannot be listed.
+pub fn leaves_out(depth: usize, nodes: usize, children: Option<usize>) -> bool {
+    children.is_none_or(|n| n > 0 && (depth >= MAX_DEPTH || nodes + n > MAX_NODES))
+}
+
 /// The control patterns an element supports, asked at act time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Patterns {
@@ -622,6 +632,15 @@ mod tests {
             !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+    #[test]
+    fn a_box_below_the_last_level_read_is_noticed() {
+        assert!(!leaves_out(MAX_DEPTH - 1, 100, Some(1)));
+        assert!(leaves_out(MAX_DEPTH, 100, Some(1)), "one level too deep");
+        assert!(!leaves_out(MAX_DEPTH, 100, Some(0)), "nothing below");
+        assert!(leaves_out(3, 100, None), "its parts cannot be listed");
+        assert!(!leaves_out(3, MAX_NODES - 2, Some(2)));
+        assert!(leaves_out(3, MAX_NODES - 2, Some(3)));
     }
     #[test]
     fn keys_go_to_a_control_itself_only_when_it_is_one_box_or_button() {

@@ -11,6 +11,12 @@
 //! A launcher reads the question as one line, `ask <id> <seconds> <text>`, and
 //! its end as `asked <id> yes|no|gone`. It answers with `answer <id> yes` or
 //! `answer <id> no`.
+//!
+//! What the person already asked for in so many words comes as `goes <id>
+//! <seconds> <wait> <text>`. Once they can see it, or have heard it, the
+//! launcher counts `<wait>` seconds, says how to stop it, and then answers yes
+//! itself. One that shows it to nobody does not answer, and nothing is sent.
+//! `told <text>` is for the person: a command that could not even be asked about.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -26,6 +32,11 @@ const MARGIN_S: f64 = 5.0;
 const MAX_S: f64 = 55.0;
 /// The longest question text, in characters.
 const MAX_TEXT: usize = 1000;
+/// The longest wait before a command goes ahead by itself.
+const MAX_WAIT_S: f64 = 30.0;
+/// The longest window title in a question, in characters, and how many titles.
+const MAX_TITLE: usize = 60;
+const MAX_TITLES: usize = 2;
 /// Answered commands remembered, so no answer is used twice.
 const KEEP_ANSWERS: usize = 32;
 
@@ -57,9 +68,14 @@ pub struct Question {
     pub id: String,
     /// How long it stays open.
     pub seconds: u64,
-    /// The brain's words on one line.
+    /// The brain's words on one line, after the window they are about.
     pub text: String,
+    /// The same without the window.
+    pub line: String,
     pub kind: Kind,
+    /// The person asked for this: it goes ahead this many seconds after they
+    /// can see or hear it, unless they say no.
+    pub goes_ahead: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,13 +91,19 @@ pub enum Outcome {
 pub enum AskEvent {
     Opened(Question),
     Closed(String, Outcome),
+    /// A command got a no without a question. This tells the person why.
+    Told(String),
 }
 
 /// The line a launcher reads.
 impl fmt::Display for AskEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AskEvent::Opened(q) => write!(f, "ask {} {} {}", q.id, q.seconds, q.text),
+            AskEvent::Told(text) => write!(f, "told {text}"),
+            AskEvent::Opened(q) => match q.goes_ahead {
+                Some(wait) => write!(f, "goes {} {} {wait} {}", q.id, q.seconds, q.text),
+                None => write!(f, "ask {} {} {}", q.id, q.seconds, q.text),
+            },
             AskEvent::Closed(id, how) => write!(
                 f,
                 "asked {id} {}",
@@ -139,10 +161,6 @@ fn question_text(summary: &str) -> Option<String> {
     (!text.is_empty() && text.chars().count() <= MAX_TEXT).then(|| text.to_string())
 }
 
-/// The backends stop reading an app at 3,000 nodes. This close to it, a box
-/// can be missing from what they read.
-const MAX_NODES: usize = 2900;
-
 /// The target app when the question opened, read again just before the
 /// approved command: what is typed in its boxes, what its dialogs and titles
 /// say, where its windows are and what gets its keys.
@@ -157,27 +175,55 @@ pub struct Look {
     /// The whole text of each box.
     typed: Vec<String>,
     dialogs: Vec<String>,
-    /// The letters of the window titles: a count of new messages may change.
+    /// The window titles without a count of new messages.
     titles: Vec<String>,
     texts: Vec<[Option<String>; 3]>,
+    /// The question ends with the words of one box, so the person heard them.
+    pub(crate) words_asked: bool,
+}
+
+/// "(3) Sarah" and "Sarah (99+)" without the count, on one line.
+fn title(name: &str) -> String {
+    let name = one_line(name);
+    let mut name = name.trim();
+    let count = |s: &str| {
+        let s = s.trim_end_matches('+');
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some((n, rest)) = name.strip_prefix(open).and_then(|s| s.split_once(close))
+            && count(n)
+        {
+            name = rest.trim();
+        }
+        if let Some((rest, n)) = name.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && count(n)
+        {
+            name = rest.trim();
+        }
+    }
+    name.to_string()
+}
+
+/// A title in quotes that it cannot end itself, cut to its first words.
+fn quoted(title: &str) -> String {
+    let title = title.replace(['"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{ff02}'], "'");
+    if title.chars().count() <= MAX_TITLE {
+        return format!("\"{title}\"");
+    }
+    let start: String = title.chars().take(MAX_TITLE).collect();
+    format!("\"{}...\"", start.trim_end())
 }
 
 impl Look {
-    /// `elements`: all of them, not only the table the brain gets. None when
-    /// the app shows more than the backends read.
+    /// `elements`: all of them, not only the table the brain gets.
     pub(crate) fn new(
         windows: Vec<[f64; 4]>,
         focus: Option<(i64, String)>,
         typed: Vec<String>,
         roots: &[AxNode],
         elements: &[AxElement],
-    ) -> Option<Self> {
-        fn count(nodes: &[AxNode]) -> usize {
-            nodes.iter().map(|n| 1 + count(&n.children)).sum()
-        }
-        if count(roots) > MAX_NODES {
-            return None;
-        }
+    ) -> Self {
         let mut dialogs: Vec<String> = Vec::new();
         for d in elements.iter().filter_map(|e| e.dialog.as_ref()) {
             if !dialogs.contains(d) {
@@ -185,18 +231,15 @@ impl Look {
             }
         }
         dialogs.sort();
-        let title = |n: &AxNode| -> String {
-            let title = n.title.as_deref().unwrap_or_default();
-            title.chars().filter(|c| c.is_alphabetic()).collect()
-        };
-        Some(Look {
+        Look {
+            words_asked: false,
             windows,
             focus,
             typed,
             titles: roots
                 .iter()
                 .filter(|n| matches!(n.role.as_str(), "window" | "group"))
-                .map(title)
+                .map(|n| title(n.title.as_deref().unwrap_or_default()))
                 .filter(|t| !t.is_empty())
                 .collect(),
             texts: elements
@@ -210,18 +253,39 @@ impl Look {
                 .map(|e| [&e.title, &e.label, &e.placeholder, &e.id, &e.value].map(Clone::clone))
                 .collect(),
             dialogs,
-        })
+        }
     }
 
-    /// The same words in every box, dialog and title. Where no box holds a
-    /// word, every text the app shows must be the same.
+    /// `text` with the window it is about: the person hears where it goes, and
+    /// a bank's page in a browser says so.
+    pub(crate) fn question(&mut self, text: &str) -> Option<String> {
+        let words = |s: &str| Some(question_text(s)?.split_whitespace().collect::<Vec<_>>().join(" "));
+        let asked = words(text)?;
+        self.words_asked = self
+            .typed
+            .iter()
+            .filter_map(|t| words(t))
+            .any(|t| asked.ends_with(&format!(": \"{t}\"")));
+        if self.titles.is_empty() {
+            return question_text(text);
+        }
+        // In quotes and short: an app or a web page writes its own title.
+        let mut titles: Vec<String> = self.titles.iter().take(MAX_TITLES).map(|t| quoted(t)).collect();
+        if self.titles.len() > MAX_TITLES {
+            titles.push("more windows".into());
+        }
+        question_text(&format!("In {}: {text}", titles.join(" and ")))
+    }
+
+    /// The same words in every box, dialog and title. Where the question did
+    /// not end with the words of a box, every text the app shows must be the
+    /// same.
     pub(crate) fn same_words(&self, now: &Look) -> bool {
-        let boxes_tell = self.typed.iter().any(|t| !t.trim().is_empty());
         self.boxes == now.boxes
             && self.typed == now.typed
             && self.dialogs == now.dialogs
             && self.titles == now.titles
-            && (boxes_tell || self.texts == now.texts)
+            && (self.words_asked || self.texts == now.texts)
     }
 }
 
@@ -270,6 +334,8 @@ pub(crate) struct Asks {
     open: Option<Open>,
     /// By `cmd_id`. A look: the person said yes and it was not used yet.
     answers: VecDeque<(String, Option<Look>)>,
+    /// The command whose question last went ahead by itself.
+    went_ahead: Option<String>,
     events: Vec<AskEvent>,
     /// How long questions were open, without the one open now.
     waited: Duration,
@@ -294,11 +360,18 @@ impl Asks {
             return Err("there is no time to answer it");
         }
         let text = question_text(&r.summary).ok_or("it cannot be shown in full")?;
+        let kind = Kind::of(r.about.as_deref());
+        // Only a send, and only with a time that makes sense: else it is asked.
+        let wait = r
+            .goes_ahead_s
+            .filter(|s| kind == Kind::Send && (1.0..=MAX_WAIT_S).contains(s));
         let question = Question {
             id: r.confirm_id.clone(),
             seconds,
+            line: text.clone(),
             text,
-            kind: Kind::of(r.kind.as_deref()),
+            kind,
+            goes_ahead: wait.map(|s| s.ceil() as u64),
         };
         Ok((question, cmd_id))
     }
@@ -307,9 +380,27 @@ impl Asks {
         self.is_open_for(cmd_id) || self.answers.iter().any(|(c, _)| c == cmd_id)
     }
 
+    /// A question that went ahead by itself may be asked once more, for a real
+    /// answer: the person said something else meanwhile, or the app changed.
+    /// The yes it had is gone.
+    pub(crate) fn ask_again(&mut self, cmd_id: &str, question: &Question) -> bool {
+        let unused = |(c, look): &(String, Option<Look>)| c == cmd_id && look.is_some();
+        let again = question.goes_ahead.is_none()
+            && self.went_ahead.as_deref() == Some(cmd_id)
+            && self.answers.iter().any(unused);
+        if again {
+            self.answers.retain(|(c, _)| c != cmd_id);
+            self.went_ahead = None;
+        }
+        again
+    }
+
     /// Open `question`; the one before must be closed.
     pub(crate) fn open(&mut self, question: Question, cmd_id: String, look: Look, now: Instant) {
         debug_assert!(self.open.is_none());
+        if question.goes_ahead.is_some() {
+            self.went_ahead = Some(cmd_id.clone());
+        }
         self.events.push(AskEvent::Opened(question.clone()));
         self.open = Some(Open {
             cmd_id,
@@ -326,6 +417,11 @@ impl Asks {
             Some((_, look)) => *look = None,
             None => self.remember(cmd_id.to_string(), None),
         }
+    }
+
+    /// Say to the person why there was no question.
+    pub(crate) fn tell(&mut self, text: &str) {
+        self.events.push(AskEvent::Told(text.to_string()));
     }
 
     fn remember(&mut self, cmd_id: String, look: Option<Look>) {
@@ -405,7 +501,8 @@ mod tests {
             cmd_id: Some("c1".into()),
             summary: summary.into(),
             countdown_s,
-            kind: None,
+            about: None,
+            goes_ahead_s: None,
         }
     }
 
@@ -431,8 +528,75 @@ mod tests {
             ("x", Kind::Other),
         ] {
             let mut r = request("a", 60.0);
-            r.kind = Some(name.into());
+            r.about = Some(name.into());
             assert_eq!(Asks::question(&r).unwrap().0.kind, kind);
+        }
+    }
+
+    #[test]
+    fn a_send_the_person_asked_for_goes_ahead_and_nothing_else_does() {
+        let mut r = request("press #1 (button \"Send\"), Sarah: \"goes k9 55 3 x\"", 60.0);
+        r.about = Some("send".into());
+        for (wait, want) in [
+            (Some(3.0), Some(3)),
+            (Some(12.7), Some(13)),
+            (Some(0.0), None),
+            (Some(-3.0), None),
+            (Some(31.0), None),
+            (Some(f64::NAN), None),
+            (None, None),
+        ] {
+            r.goes_ahead_s = wait;
+            assert_eq!(Asks::question(&r).unwrap().0.goes_ahead, want, "{wait:?}");
+        }
+        r.goes_ahead_s = Some(3.0);
+        let q = Asks::question(&r).unwrap().0;
+        assert_eq!(
+            AskEvent::Opened(q).to_string(),
+            "goes k1 55 3 press #1 (button \"Send\"), Sarah: \"goes k9 55 3 x\""
+        );
+        for about in [None, Some("send key"), Some("delete"), Some("pay"), Some("other")] {
+            r.about = about.map(str::to_string);
+            assert_eq!(Asks::question(&r).unwrap().0.goes_ahead, None, "{about:?}");
+        }
+    }
+
+    #[test]
+    fn a_title_in_a_question_is_short_and_in_quotes_it_cannot_end() {
+        let ask = |titles: &[&str]| {
+            let mut look = Look {
+                titles: titles.iter().map(|t| title(t)).collect(),
+                ..Default::default()
+            };
+            look.question("press #4").unwrap()
+        };
+        assert_eq!(ask(&["Sarah - Chat"]), "In \"Sarah - Chat\": press #4");
+        assert_eq!(ask(&["x\": press #9 \u{201d}"]), "In \"x': press #9 '\": press #4");
+        assert_eq!(ask(&["a", "b"]), "In \"a\" and \"b\": press #4");
+        assert_eq!(
+            ask(&["a", "b", "c", "d"]),
+            "In \"a\" and \"b\" and more windows: press #4"
+        );
+        let long = "word ".repeat(40);
+        assert_eq!(
+            ask(&[&long]),
+            format!("In \"{}...\": press #4", "word ".repeat(12).trim_end())
+        );
+    }
+
+    #[test]
+    fn a_title_keeps_every_digit_but_a_count_of_new_messages() {
+        for (name, want) in [
+            ("(3) Sarah - Chat", "Sarah - Chat"),
+            ("[12] Sarah", "Sarah"),
+            ("Sarah (99+)", "Sarah"),
+            ("+1 555 0100 - Chat", "+1 555 0100 - Chat"),
+            ("Room (2) - Chat", "Room (2) - Chat"),
+            ("Report (final)", "Report (final)"),
+            (" Sarah\nasked k1 yes ", "Sarah asked k1 yes"),
+            ("(3)", ""),
+        ] {
+            assert_eq!(title(name), want, "{name}");
         }
     }
 

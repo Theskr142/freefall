@@ -84,10 +84,12 @@ pub struct FakeAccessibility {
     pub focused: Rc<RefCell<Option<String>>>,
     /// Text the tree has no room for, after the boxes' values.
     pub more_text: Rc<RefCell<String>>,
+    /// The app shows more than can be read.
+    pub cut: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
-    fn typed(&mut self) -> Option<Vec<String>> {
+    fn typed(&mut self) -> Result<Vec<String>, String> {
         fn walk(nodes: &[AxNode], out: &mut Vec<String>) {
             for n in nodes.iter().filter(|n| !n.secure) {
                 if matches!(n.role.as_str(), "field" | "combobox" | "document") {
@@ -96,10 +98,13 @@ impl Accessibility for FakeAccessibility {
                 walk(&n.children, out);
             }
         }
+        if *self.cut.borrow() {
+            return Err("only a part was read".into());
+        }
         let mut out = Vec::new();
         walk(&self.tree.borrow(), &mut out);
         out.push(self.more_text.borrow().clone());
-        Some(out)
+        Ok(out)
     }
     fn focused(&mut self, _target: TargetBinding, _control: i64) -> Option<String> {
         self.focused.borrow().clone()
@@ -213,6 +218,7 @@ pub struct FakeHandles {
     pub focus: Rc<RefCell<Option<i64>>>,
     pub focused: Rc<RefCell<Option<String>>>,
     pub more_text: Rc<RefCell<String>>,
+    pub cut: Rc<RefCell<bool>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -244,6 +250,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         focus: input.focus.clone(),
         focused: ax.focused.clone(),
         more_text: ax.more_text.clone(),
+        cut: ax.cut.clone(),
         alive: probe.alive.clone(),
     };
     (

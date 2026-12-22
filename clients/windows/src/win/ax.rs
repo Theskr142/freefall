@@ -31,7 +31,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::BSTR;
 
 use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
+use crate::uia::{self, MAX_DEPTH, MAX_NODES, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -49,9 +49,6 @@ const _: () = {
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
 };
 
-/// Bounds of one read, so a huge app cannot stall the session.
-const MAX_NODES: usize = 3000;
-const MAX_DEPTH: usize = 40;
 /// The longest document whose text is compared, in characters.
 const MAX_DOCUMENT: i32 = 20_000;
 
@@ -77,6 +74,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last read left something out.
+    cut: bool,
 }
 
 impl WinAx {
@@ -103,6 +102,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut: false,
             })
         }
     }
@@ -142,18 +142,26 @@ impl WinAx {
             {
                 out.value = Some(uia::clip_value(&v.to_string()));
             }
+            let children = e.GetCachedChildren();
+            let n = match &children {
+                Ok(c) => c.Length().ok(),
+                Err(e) if e.code().is_ok() => Some(0), // no list at all: it has none
+                Err(_) => None,
+            };
+            self.cut |= uia::leaves_out(depth, self.store.len(), n.map(|n| n.max(0) as usize));
             if depth < MAX_DEPTH
-                && self.store.len() < MAX_NODES
-                && let Ok(children) = e.GetCachedChildren()
+                && let Ok(children) = children
             {
-                let n = children.Length().unwrap_or(0);
-                for i in 0..n {
+                for i in 0..n.unwrap_or(0) {
                     if self.store.len() >= MAX_NODES {
+                        self.cut = true;
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
                         let child = self.read(&c, under_password || is_password, depth + 1)?;
                         out.children.push(child);
+                    } else {
+                        self.cut = true;
                     }
                 }
             }
@@ -234,6 +242,7 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.cut = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -256,7 +265,10 @@ impl Accessibility for WinAx {
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
+                Err(_) => {
+                    self.cut = true;
+                    continue; // closed between the list and the read
+                }
             };
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
@@ -266,7 +278,7 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
-    fn typed(&mut self) -> Option<Vec<String>> {
+    fn typed(&mut self) -> Result<Vec<String>, String> {
         fn walk(ax: &WinAx, e: &UiaElement, out: &mut Vec<String>) -> Option<()> {
             if e.is_password {
                 return Some(()); // and nothing under it
@@ -276,9 +288,19 @@ impl Accessibility for WinAx {
             }
             e.children.iter().try_for_each(|c| walk(ax, c, out))
         }
+        fn levels(e: &UiaElement) -> usize {
+            1 + e.children.iter().map(levels).max().unwrap_or(0)
+        }
+        if self.cut {
+            let levels = self.last.iter().map(levels).max().unwrap_or(0);
+            return Err(format!(
+                "only a part of the app was read: {} elements, {levels} levels",
+                self.store.len()
+            ));
+        }
         let mut out = Vec::new();
-        self.last.iter().try_for_each(|e| walk(self, e, &mut out))?;
-        Some(out)
+        let read = self.last.iter().try_for_each(|e| walk(self, e, &mut out));
+        read.map(|()| out).ok_or_else(|| "a text box cannot be read".into())
     }
 
     fn focused(&mut self, target: TargetBinding, control: i64) -> Option<String> {

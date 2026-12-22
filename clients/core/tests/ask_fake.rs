@@ -57,6 +57,8 @@ struct Chat {
     windows: Rc<RefCell<Vec<[f64; 4]>>>,
     picture: Rc<RefCell<u8>>,
     esc: Rc<RefCell<Vec<UserEvent>>>,
+    /// What `session.create` said.
+    created: Value,
 }
 
 fn node(role: &str, title: &str, rect: [i64; 4]) -> AxNode {
@@ -82,6 +84,10 @@ fn chat() -> Vec<AxNode> {
 }
 
 fn start(mode: Mode) -> Chat {
+    start_with(mode, |_| {})
+}
+
+fn start_with(mode: Mode, set: impl FnOnce(&mut ClientConfig)) -> Chat {
     let (end, mut brain) = mem_pair();
     let (mut backends, h) = fakes::backends(Some(APP));
     let windows = Rc::new(RefCell::new(vec![WINDOW]));
@@ -102,6 +108,7 @@ fn start(mode: Mode) -> Chat {
         binding: APP,
         name: "FixtureApp".into(),
     };
+    set(&mut cfg);
     let created = json!({"session": "s_1", "brain": "freefall/0.2"});
     brain
         .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
@@ -119,8 +126,10 @@ fn start(mode: Mode) -> Chat {
         windows,
         picture,
         esc,
+        created: Value::Null,
     };
-    chat.sent();
+    let sent = chat.sent();
+    chat.created = sent.into_iter().find(|(kind, _)| kind == ev::SESSION_CREATE).unwrap().1;
     chat
 }
 
@@ -136,10 +145,19 @@ impl Chat {
     }
 
     fn ask_for(&mut self, cmd: &str, countdown_s: f64) {
+        self.ask_that(cmd, ASKS, countdown_s);
+    }
+
+    fn ask_as(&mut self, cmd: &str, more: Value) {
+        let mut data = json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": ASKS, "countdown_s": 60});
+        data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.say(ev::CONFIRM_REQUEST, data);
+    }
+
+    fn ask_that(&mut self, cmd: &str, summary: &str, countdown_s: f64) {
         self.say(
             ev::CONFIRM_REQUEST,
-            json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": "press #1 (button \"Send\")",
-                   "countdown_s": countdown_s}),
+            json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": summary, "countdown_s": countdown_s}),
         );
     }
 
@@ -200,6 +218,8 @@ impl Chat {
     }
 }
 
+/// The words in the box, so the other texts may change.
+const ASKS: &str = "press #1 (button \"Send\") to Sarah: \"I am running late\"";
 const NOT_YES: &str = "bad_command: the person did not say yes to this";
 
 #[test]
@@ -209,7 +229,7 @@ fn a_yes_after_forty_screens_sends_the_one_command_once() {
         s.ask("c1");
         let q = s.c.question().cloned().unwrap();
         assert_eq!((q.id.as_str(), q.seconds, q.kind), ("kc1", 55, Kind::Other));
-        assert_eq!(s.lines(), ["ask kc1 55 press #1 (button \"Send\")"]);
+        assert_eq!(s.lines(), [format!("ask kc1 55 {ASKS}")]);
         // The session goes on: screens go out and nothing is answered yet.
         for i in 0..40 {
             // A changing app gets a new table with every screen.
@@ -528,11 +548,86 @@ fn a_busy_window_hides_no_box_and_no_row_from_the_second_look() {
     }
     // More than can be read: nobody can say what is missing.
     let mut s = start(Mode::Background);
-    let many = (0..3000).map(|_| node("group", "", [0, 0, 1, 1])).collect();
-    *s.h.tree.borrow_mut() = many;
+    *s.h.cut.borrow_mut() = true;
     s.ask("c1");
     assert_eq!(s.c.question(), None);
     assert_eq!(s.replies(), [("kc1".to_string(), false)]);
+    // The person hears why nothing happens.
+    let told = |step| format!("told Freefall cannot check this window well enough to ask you. Please {step} yourself.");
+    assert_eq!(s.lines(), [told("do this step")]);
+    assert!(
+        s.c.log.iter().any(|l| l.contains("only a part was read")),
+        "{:?}",
+        s.c.log
+    );
+    s.ask_as("c2", json!({"about": "send"}));
+    assert_eq!(s.lines(), [told("press Send")]);
+}
+
+#[test]
+fn a_send_the_user_asked_for_goes_ahead_only_where_the_launcher_shows_it() {
+    let goes = json!({"about": "send", "goes_ahead_s": 3.0});
+    let on = |cfg: &mut ClientConfig| cfg.sends_as_asked = true;
+    let mut s = start_with(Mode::Background, on);
+    s.ask_as("c1", goes.clone());
+    assert_eq!(s.lines(), [format!("goes kc1 55 3 {ASKS}")]);
+    // Nothing goes ahead here: the launcher answers after it was seen.
+    assert_eq!((s.replies(), s.done()), (vec![], 0));
+    s.c.answer("kc1", true).unwrap();
+    assert_eq!(s.run("c1", "press #1"), "ok");
+    // Another text in the box by then: nothing is sent.
+    s.ask_as("c2", goes.clone());
+    s.c.answer("kc2", true).unwrap();
+    s.h.tree.borrow_mut()[1].value = Some("I quit".into());
+    let done = s.done();
+    assert_eq!((s.run("c2", "press #1").as_str(), s.done()), ("stale_target", done));
+    // The brain may ask once more, for a real answer. The first yes is gone.
+    *s.h.tree.borrow_mut() = chat();
+    s.ask_as("c4", goes.clone());
+    s.c.answer("kc4", true).unwrap();
+    s.lines();
+    s.ask_as("c4", goes.clone());
+    assert_eq!(s.c.question(), None, "not to go ahead a second time");
+    s.ask_as("c5", goes.clone());
+    s.c.answer("kc5", true).unwrap();
+    s.lines();
+    s.ask_as("c5", json!({"about": "send"}));
+    assert_eq!(s.lines(), [format!("ask kc5 55 {ASKS}")]);
+    assert_eq!((s.run("c5", "press #1").as_str(), s.done()), (NOT_YES, done));
+    s.c.answer("kc5", true).unwrap();
+    s.ask_as("c5", json!({"about": "send"}));
+    assert_eq!(s.c.question(), None, "and not a third time");
+    s.ask_as("c6", goes.clone());
+    s.c.answer("kc6", false).unwrap();
+    s.ask_as("c6", json!({"about": "send"}));
+    assert_eq!(s.c.question(), None, "a no is a no");
+    // The question does not say the words in the box: the person has to answer.
+    s.h.tree.borrow_mut()[1].value = Some("I quit".into());
+    s.lines();
+    s.ask_as("c3", goes.clone());
+    assert_eq!(s.lines(), [format!("ask kc3 55 {ASKS}")]);
+    // A launcher that did not say it shows this.
+    let mut s = start(Mode::Background);
+    s.ask_as("c1", goes);
+    assert_eq!(s.lines(), [format!("ask kc1 55 {ASKS}")]);
+}
+
+#[test]
+fn the_brain_hears_of_it_only_from_a_background_session_that_asks() {
+    let caps = |mode, set: fn(&mut ClientConfig)| {
+        let s = start_with(mode, set);
+        s.created["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("send.asked"))
+    };
+    assert!(caps(Mode::Background, |c| c.sends_as_asked = true));
+    assert!(!caps(Mode::Background, |_| {}));
+    assert!(!caps(Mode::DryRun, |c| c.sends_as_asked = true));
+    assert!(!caps(Mode::Background, |c| {
+        c.sends_as_asked = true;
+        c.confirm = ConfirmPolicy::Deny;
+    }));
 }
 
 #[test]
@@ -550,15 +645,21 @@ fn whom_it_goes_to_is_read_from_the_title_and_without_words_in_a_box_from_all_te
     for (typed, title, heading, want) in [
         (late, "(3) Sarah - Chat", "Sarah", "ok"),
         (late, "(2) Dana - Chat", "Sarah", "stale_target"),
-        // The words in the box already tell which chat it is.
+        // The person heard the words in the box, and they are still there.
         (late, "(2) Sarah - Chat", "typing", "ok"),
+        // The words of another box, such as a search, tell nothing.
+        (Some("Sarah"), "(2) Sarah - Chat", "Dana", "stale_target"),
         (None, "(2) Sarah - Chat", "Sarah", "ok"),
         (None, "(2) Sarah - Chat", "Dana", "stale_target"),
         (Some(" "), "(2) Sarah - Chat", "Dana", "stale_target"),
     ] {
         let mut s = start(Mode::Background);
         *s.h.tree.borrow_mut() = app("(2) Sarah - Chat", "Sarah", typed);
-        s.ask("c1");
+        s.ask_that("c1", "press #1 (button \"Send\") to Sarah: \"I am late\"", 60.0);
+        assert_eq!(
+            s.c.question().unwrap().text,
+            "In \"Sarah - Chat\": press #1 (button \"Send\") to Sarah: \"I am late\""
+        );
         s.c.answer("kc1", true).unwrap();
         *s.h.tree.borrow_mut() = app(title, heading, typed);
         assert_eq!(s.run("c1", "press #1"), want, "{typed:?} {title} {heading}");

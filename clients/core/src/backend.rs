@@ -47,9 +47,9 @@ pub trait Accessibility {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
     /// The whole text of every box the last `tree` found, in its order: the
     /// table cuts a long text and names no document's. Never a password's.
-    /// None: not known.
-    fn typed(&mut self) -> Option<Vec<String>> {
-        None
+    /// An error says why: not known, or that `tree` left something out.
+    fn typed(&mut self) -> Result<Vec<String>, String> {
+        Err("its text cannot be read here".into())
     }
     /// Which element in the control `Input::focus` named gets the keys, in
     /// words that stay the same while it does: a browser draws every box and
