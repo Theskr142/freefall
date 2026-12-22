@@ -261,10 +261,10 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
 # Words that turn a button's name into its opposite: "Don't Save" is not Save,
 # "Ne pas enregistrer" not Enregistrer. "No" and "Undo" do it only in front.
 NOT = set(
-    words("dont not never without ne pas sans jamais nicht ohne nie não nao sem sin nunca non senza niet zonder")
+    words("dont not never without ne pas jamais nicht ohne nie não nao sem sin nunca non senza niet zonder")
     + words("inte utan ikke uden uten nie bez не без ei ilman 안 не")
 )
-_NOT = re.compile(r"\w\wn['’]t\b|しない\b")
+_NOT = re.compile(r"\w\wn['’]t\b|\bsans\b|しない\b|않음\b")
 
 
 def refuses(text: str) -> bool:
@@ -275,7 +275,10 @@ def refuses(text: str) -> bool:
 def opposite(target: str, c: dict) -> bool:
     """Named the opposite of what was asked: "Don't Save" for "save", or
     "Save" for "don't save"."""
-    return refuses(str(c.get("title") or c.get("label") or "")) != refuses(target)
+    name = str(c.get("title") or c.get("label") or "")
+    if words(target)[:1] != ["no"]:
+        name = re.sub(r"^\s*no\s*[^\w\s]", "", name, flags=re.IGNORECASE)  # "No, keep it" keeps it
+    return refuses(name) != refuses(target)
 
 
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
@@ -284,7 +287,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     # A button that does the opposite is no match, not even when it is the only
     # one. A link or a row may just have such a word in its title.
     buttons = ("AXButton", "AXMenuItem")
-    candidates = [c for c in candidates if fits(toks, c) and not (role_of(c) in buttons and opposite(target, c))]
+    candidates = [c for c in candidates if fits(toks, c)]
+    turned = [c for c in candidates if role_of(c) in buttons and opposite(target, c)]
+    candidates = [c for c in candidates if c not in turned]
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
     for t in toks:
@@ -295,7 +300,11 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         candidates = _full_name_matches(target, roles, candidates) or candidates
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
     if not content and not roles:
-        return None  # No candidate can score above zero. Other tiers may still understand the target.
+        # No candidate can score above zero, but a filler word can be a whole
+        # name too: the button "Open", the field "To".
+        called = [c for c in candidates if named_in(target, c) == 3 and c.get("w", 1) > 0 and c.get("h", 1) > 0]
+        called = [c for c in called if role_of(c) != "AXStaticText"] or called
+        return (called[0], 1.0) if len(called) == 1 else None
 
     if ordinal is None:
         # Scores cannot exceed one, so once a perfect match is in, a later
@@ -325,8 +334,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if not scored:
         return None
     best = max(s for s, _ in scored)
-    if best < threshold:
-        return None
+    against = max((score_candidate(content, roles, c) for c in turned), default=0.0)
+    if best < threshold or best <= against and best < 1.0:
+        return None  # nothing close, or what is as close says the opposite: then not a half match
     if ordinal is None:
         # A control called just what was asked wins: the button "Close tab", not
         # a tab "Closed". Then the best match. Between equal ones it is the one
