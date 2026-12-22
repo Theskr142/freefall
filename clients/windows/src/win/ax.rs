@@ -278,7 +278,7 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
-    fn typed(&mut self) -> Option<Vec<String>> {
+    fn typed(&mut self) -> Result<Vec<String>, String> {
         fn walk(ax: &WinAx, e: &UiaElement, out: &mut Vec<String>) -> Option<()> {
             if e.is_password {
                 return Some(()); // and nothing under it
@@ -288,12 +288,19 @@ impl Accessibility for WinAx {
             }
             e.children.iter().try_for_each(|c| walk(ax, c, out))
         }
+        fn levels(e: &UiaElement) -> usize {
+            1 + e.children.iter().map(levels).max().unwrap_or(0)
+        }
         if self.cut {
-            return None;
+            let levels = self.last.iter().map(levels).max().unwrap_or(0);
+            return Err(format!(
+                "only a part of the app was read: {} elements, {levels} levels",
+                self.store.len()
+            ));
         }
         let mut out = Vec::new();
-        self.last.iter().try_for_each(|e| walk(self, e, &mut out))?;
-        Some(out)
+        let read = self.last.iter().try_for_each(|e| walk(self, e, &mut out));
+        read.map(|()| out).ok_or_else(|| "a text box cannot be read".into())
     }
 
     fn focused(&mut self, target: TargetBinding, control: i64) -> Option<String> {

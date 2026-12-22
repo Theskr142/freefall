@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::ask::{self, AskEvent, Asks, Look, Outcome, Question};
+use crate::ask::{self, AskEvent, Asks, Kind, Look, Outcome, Question};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -34,6 +34,9 @@ pub struct ClientConfig {
     /// The brain listens for the answer to a question too, and then closes the
     /// question itself: the command that follows is its yes.
     pub voice_answers: bool,
+    /// The launcher shows what goes ahead by itself (`ask::Question::goes_ahead`):
+    /// a send the user asked for in so many words then needs no yes.
+    pub sends_as_asked: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -56,6 +59,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             voice_answers: false,
+            sends_as_asked: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             live: false,
@@ -351,6 +355,10 @@ impl<T: Transport> Client<T> {
             if self.cfg.voice_out {
                 capabilities.push(CAP_VOICE_OUT.to_string());
             }
+        }
+        let asks = self.cfg.confirm == ConfirmPolicy::Ask && self.cfg.mode == Mode::Background;
+        if self.cfg.sends_as_asked && asks && target_app.is_some() {
+            capabilities.push("send.asked".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -750,11 +758,25 @@ impl<T: Transport> Client<T> {
             Asks::question(r).map_err(str::to_string)
         };
         let asked = asked.and_then(|(mut q, cmd_id)| {
-            if self.asks.knows(&cmd_id) {
+            if self.asks.knows(&cmd_id) && !self.asks.ask_again(&cmd_id, &q) {
                 return Err("this command was asked about before".into());
             }
-            let mut look = self.look()?;
-            q.text = look.question(&q.text).ok_or("it cannot be shown in full")?;
+            let look = self.look().and_then(|mut look| {
+                q.text = look.question(&q.line).ok_or("it cannot be shown in full")?;
+                Ok(look)
+            });
+            let look = look.inspect_err(|_| {
+                let step = if q.kind == Kind::Send {
+                    "press Send"
+                } else {
+                    "do this step"
+                };
+                self.asks.tell(&format!(
+                    "Freefall cannot check this window well enough to ask you. Please {step} yourself."
+                ));
+            })?;
+            // Only words the person can see go ahead without a yes.
+            q.goes_ahead = q.goes_ahead.filter(|_| look.words_asked && self.cfg.sends_as_asked);
             Ok((q, cmd_id, look))
         });
         match asked {
@@ -844,7 +866,7 @@ impl<T: Transport> Client<T> {
         let plan = privacy::plan_capture(&self.cfg.scope, bounds.ok_or("unknown display")?, &windows)
             .map_err(|_| "the app has no window")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let typed = self.b.ax.typed().ok_or("the app's text cannot be read")?;
+        let typed = self.b.ax.typed()?;
         let control = self.b.input.focus(target);
         let focus = control.and_then(|c| Some((c, self.b.ax.focused(target, c)?)));
         let elements = privacy::every_element(&tree, target, m.frame);

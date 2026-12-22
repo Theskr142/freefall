@@ -89,7 +89,7 @@ pub struct FakeAccessibility {
 }
 
 impl Accessibility for FakeAccessibility {
-    fn typed(&mut self) -> Option<Vec<String>> {
+    fn typed(&mut self) -> Result<Vec<String>, String> {
         fn walk(nodes: &[AxNode], out: &mut Vec<String>) {
             for n in nodes.iter().filter(|n| !n.secure) {
                 if matches!(n.role.as_str(), "field" | "combobox" | "document") {
@@ -99,12 +99,12 @@ impl Accessibility for FakeAccessibility {
             }
         }
         if *self.cut.borrow() {
-            return None;
+            return Err("only a part was read".into());
         }
         let mut out = Vec::new();
         walk(&self.tree.borrow(), &mut out);
         out.push(self.more_text.borrow().clone());
-        Some(out)
+        Ok(out)
     }
     fn focused(&mut self, _target: TargetBinding, _control: i64) -> Option<String> {
         self.focused.borrow().clone()

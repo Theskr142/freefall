@@ -406,6 +406,10 @@ pub struct ConfirmRequest {
     /// What it is about: send, delete, pay or other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// The user asked for exactly this: it needs no yes, only this many seconds
+    /// in which the user can see or hear it and say no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_ahead_s: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

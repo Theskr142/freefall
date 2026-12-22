@@ -378,8 +378,6 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }
 
-/// Drive mode is not reachable from the binary yet (runner.rs refuses it);
-/// this drives the real input backend directly on the runner's desktop.
 #[test]
 fn the_look_before_an_approved_command_reads_whole_texts_and_who_gets_the_keys() {
     if !enabled() {
@@ -403,13 +401,13 @@ fn the_look_before_an_approved_command_reads_whole_texts_and_who_gets_the_keys()
 
     // One text: the Name box, all of it. The password box is not even named.
     let tree = b.ax.tree(target, region, size).unwrap();
-    assert_eq!(b.ax.typed(), Some(vec![String::new()]));
+    assert_eq!(b.ax.typed(), Ok(vec![String::new()]));
     let (table, _) = privacy::element_table(&tree, target, size);
     let field = table.iter().find(|e| e.role == "field").unwrap();
     let long = "late ".repeat(100) + "end";
     b.ax.act(target, field, &AxAction::Insert(long.clone())).unwrap();
     b.ax.tree(target, region, size).unwrap();
-    assert_eq!(b.ax.typed(), Some(vec![long]));
+    assert_eq!(b.ax.typed(), Ok(vec![long]));
 
     // Each classic control answers for itself, also in the background.
     // SAFETY: window lookups only.
@@ -431,6 +429,8 @@ fn the_look_before_an_approved_command_reads_whole_texts_and_who_gets_the_keys()
     assert_eq!(b.ax.focused(other, name), None);
 }
 
+/// Drive mode is not reachable from the binary yet (runner.rs refuses it);
+/// this drives the real input backend directly on the runner's desktop.
 #[test]
 fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     if !enabled() {
