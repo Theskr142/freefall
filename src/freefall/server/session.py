@@ -25,7 +25,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, second_try, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
+from ..brain.loop import MIXED_STUCK, ONE_APP, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, NO_REPLACE_HINTS, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import from_tray, split_spec
@@ -1229,6 +1229,8 @@ class Session:
             b.hints.append(WINDOWS_BACKGROUND_HINT)
         if not self.replaces_text:
             b.hints[:] = [NO_REPLACE_HINTS.get(h, h) for h in b.hints]
+        if planning and self.private_capture:
+            b.hints.append(f"{ONE_APP} Open it once; when that was the task, write done.")
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
