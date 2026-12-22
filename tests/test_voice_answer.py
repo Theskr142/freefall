@@ -249,7 +249,7 @@ def test_no_hosted_service_hears_an_answer(monkeypatch):
             work = asyncio.create_task(s.call("act", lines=[DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.listen", confirm_id=q["confirm_id"])
-            assert "Type the answer" in (await until(ws, "say"))["text"]
+            assert "Type the answer" in (await until(ws, "error", code="voice_answer"))["message"]
             await speak(ws)
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await asyncio.wait_for(work, 5))[-1]

@@ -63,7 +63,8 @@ on one side and not here fails the tests.
   send `confirm.listen`, then the audio. The brain finds a clear yes, no or
   stop and closes the question itself. A `say` meanwhile: read it out with the
   microphone closed (`input.audio.end`), then listen again. Close the
-  microphone when the question closes.
+  microphone when the question closes, and for good after the error
+  `voice_answer`: there is no speech model here, so the answer is typed.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 

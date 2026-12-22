@@ -636,7 +636,10 @@ class Session:
         local = voice_stays_local(self.cfg) or split_spec(self.cfg.stt)[0] == "fake"
         spec = self.cfg.stt if local else local_speech.downloaded()
         if spec is None:
-            await self.emit("say", text="There is no speech model on this computer. Type the answer.")
+            # Not a say: the client would read it out and ask to be heard again.
+            await self.emit(
+                "error", code="voice_answer", message="There is no speech model on this computer. Type the answer."
+            )
             return
 
         async def transcribe(pcm):
