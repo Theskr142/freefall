@@ -141,6 +141,12 @@ pub struct ConfirmReply {
     pub approved: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmListen {
+    pub confirm_id: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
@@ -375,6 +381,7 @@ pub enum ClientEvent {
     TaskDismiss(TaskAction),
     TaskFinish(TaskAction),
     ConfirmReply(ConfirmReply),
+    ConfirmListen(ConfirmListen),
     ClientState(ClientState),
     FrameMeta(FrameMeta),
     LiveStart(LiveStart),
@@ -413,6 +420,7 @@ impl ClientEvent {
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
+            ev::CONFIRM_LISTEN => ClientEvent::ConfirmListen(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
             ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
@@ -440,6 +448,7 @@ impl ClientEvent {
             ClientEvent::TaskDismiss(_) => ev::TASK_DISMISS,
             ClientEvent::TaskFinish(_) => ev::TASK_FINISH,
             ClientEvent::ConfirmReply(_) => ev::CONFIRM_REPLY,
+            ClientEvent::ConfirmListen(_) => ev::CONFIRM_LISTEN,
             ClientEvent::ClientState(_) => ev::CLIENT_STATE,
             ClientEvent::FrameMeta(_) => ev::FRAME_META,
             ClientEvent::LiveStart(_) => ev::LIVE_START,
