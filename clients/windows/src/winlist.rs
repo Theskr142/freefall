@@ -279,6 +279,14 @@ pub fn control_for_keys(
     Some(known.filter(|h| *h != 0).find(|h| belongs(*h)).unwrap_or(window))
 }
 
+/// A Tab in this control moves the keyboard to another one: it is a stop of the
+/// Tab key, or a text box, and does not ask for the Tab itself, as an editor
+/// does. `code` is its answer to WM_GETDLGCODE. Word and Excel are no stops.
+pub fn tab_leaves(class: &str, tab_stop: bool, code: isize) -> bool {
+    const WANTS_TAB: isize = 0x2 | 0x4; // DLGC_WANTTAB, DLGC_WANTALLKEYS
+    (tab_stop || class.to_ascii_lowercase().contains("edit")) && code & WANTS_TAB == 0
+}
+
 /// Windows of apps that draw their own text fields and drop text that comes
 /// while they do not have the keyboard: WPF, Java, Tk, Chromium and Electron,
 /// File Explorer, Store apps.
@@ -539,6 +547,23 @@ mod tests {
             visible: true,
             bounds,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_tab_leaves_a_box_but_not_an_editor() {
+        for (class, stop, code, leaves) in [
+            ("Edit", true, 0x89, true),  // a box with one line
+            ("Edit", false, 0x89, true), // the one inside a drop-down
+            ("Edit", true, 0x8D, false), // several lines, Notepad
+            ("Button", true, 0x2000, true),
+            ("WindowsForms10.EDIT.app.0.1", true, 0x89, true),
+            ("RICHEDIT50W", true, 0x8E, false),
+            ("Scintilla", true, 0x5, false),
+            ("EXCEL7", false, 0, false),
+            ("_WwG", false, 0, false),
+        ] {
+            assert_eq!(tab_leaves(class, stop, code), leaves, "{class} {stop} {code:#x}");
         }
     }
 

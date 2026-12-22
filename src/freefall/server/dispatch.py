@@ -559,6 +559,11 @@ def in_parts(cmd):
     )
 
 
+def cut_short(error):
+    """The Windows app typed a text up to a Tab that left the field."""
+    return isinstance(error, str) and error.split(":")[0] == "text_cut_short"
+
+
 def covered(error, cmd, session):
     """The feedback for a Background line the Windows app refused because
     another window is in front there, or got the keyboard during a text with a
@@ -572,6 +577,11 @@ def covered(error, cmd, session):
             "The text may be partly typed, so look at the new screenshot and type only what is missing. If that "
             "window is the one you need, click in it first. Otherwise use type #N and press #N, which do not need "
             "the keyboard."
+        )
+    if cut_short(error):
+        return (
+            f"{cmd.raw} stopped at a Tab: after it no text field of this app has the keyboard. What stands before "
+            "the Tab is typed, so look at the new screenshot and type only what is missing, each field with type #N."
         )
     if error != "off_target_window":
         return None
@@ -598,7 +608,7 @@ def held_back(error, session, frame):
 
 def posted_nothing(error, cmd, session):
     """A refusal after which the app has surely done nothing."""
-    if error in ("off_target_window", "other_window") and in_parts(cmd):
+    if cut_short(error) or (error in ("off_target_window", "other_window") and in_parts(cmd)):
         return False
     return (
         held_back(error, session, None)
