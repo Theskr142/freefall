@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// The rate the brain transcribes and Live streams at.
 pub const RATE: u32 = 24_000;
-/// A push to talk longer than this is cut here (the brain's MAX_TALK_S is 120).
+/// A push to talk that is not sent by now is dropped (the brain's MAX_TALK_S is 120).
 pub const MAX_TALK: Duration = Duration::from_secs(110);
 
 /// Samples captured since the last read, and whether the source has ended (a
@@ -163,9 +163,12 @@ pub fn file_source(samples: Vec<i16>) -> AudioSource {
     paced(samples, move || start.elapsed())
 }
 
+/// The line that stands for the end of the input: the launcher is gone. It ends
+/// Live, and a talk without sending it.
+pub const END: &str = "\u{4}";
+
 /// Lines from stdin, read on a thread of their own so a session never blocks
-/// on them. End of input reads as an empty line once (a launcher that closes
-/// the pipe ends the talk too), then nothing.
+/// on them. The end of the input reads as [`END`] once, then nothing.
 pub struct Control {
     lines: Receiver<String>,
 }
@@ -181,7 +184,7 @@ impl Control {
                     return;
                 }
             }
-            let _ = tx.send(String::new());
+            let _ = tx.send(END.into());
         });
         Control { lines: rx }
     }
@@ -287,7 +290,8 @@ mod tests {
     fn levels_and_answers() {
         assert_eq!(level(&[]), 0.0);
         assert!(level(&[16384, -16384]) > 0.49);
-        assert!(approves(" Yes\n") && approves("y") && !approves("") && !approves("no") && !approves("yess"));
+        assert!(approves(" Yes\n") && approves("y"));
+        assert!(!approves("") && !approves(END) && !approves("no") && !approves("yess"));
         let (tx, rx) = channel();
         let c = Control::from(rx);
         assert_eq!(c.try_line(), None);
