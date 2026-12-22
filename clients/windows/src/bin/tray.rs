@@ -145,16 +145,21 @@ mod app {
         child: Child,
         /// Enter ends a talk or Live, yes/no answers a confirmation.
         input: Option<ChildStdin>,
+        /// Ended here, so the exit code Windows was given says nothing.
+        killed: bool,
     }
 
     impl Client for Process {
         fn kill(&mut self) {
-            let _ = self.child.kill();
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.killed = true;
+                let _ = self.child.kill();
+            }
         }
         fn ended(&mut self) -> Option<Option<i32>> {
             match self.child.try_wait() {
                 Ok(None) => None,
-                Ok(Some(status)) => Some(status.code()),
+                Ok(Some(status)) => Some(status.code().filter(|code| !self.killed || *code == 0)),
                 Err(_) => Some(None),
             }
         }
@@ -634,7 +639,10 @@ mod app {
         let mut child = cmd.spawn()?;
         let input = child.stdin.take().filter(|_| keep_input);
         match (child.stdout.take(), child.stderr.take()) {
-            (Some(out), Some(err)) => Ok((Process { child, input }, out, err)),
+            (Some(out), Some(err)) => {
+                let killed = false;
+                Ok((Process { child, input, killed }, out, err))
+            }
             _ => {
                 let _ = child.kill();
                 Err(io::Error::other("its output cannot be read"))
@@ -2301,8 +2309,15 @@ mod app {
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert_eq!(runs.tell(|p| p.ended()), Some(None), "it waits for its input");
             assert!(runs.stop());
-            assert_eq!(runs.wait(n), Some(1), "ended by Stop, not by itself");
+            assert_eq!(runs.wait(n), None, "ended by Stop, not by itself");
             assert!(!runs.busy());
+            // One that failed by itself keeps its code, also when Stop comes late.
+            let (mut failed, _, _) = spawn(&mut cmd("exit 1"), true).unwrap();
+            while failed.ended().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            failed.kill();
+            assert_eq!(failed.ended(), Some(Some(1)));
         }
     }
 }
