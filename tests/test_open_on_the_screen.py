@@ -13,6 +13,7 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 from test_instant import ack, frame, send, until
 
 from freefall.config import Config
+from freefall.decide.fake import FakeDecider
 from freefall.server import Hub
 
 DONE = 'done "Opened"'
@@ -63,6 +64,7 @@ def say(monkeypatch, text, answer=MAC, key="test-key", mode="background", model=
     as_brain_host(monkeypatch, "windows")
     planner = model or Planner()
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: planner)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0, "step_done": 0.9}))
     if key:
         monkeypatch.setenv("OPENAI_API_KEY", key)
     else:
