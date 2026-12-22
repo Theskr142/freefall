@@ -815,7 +815,9 @@ mod app {
 
     fn show(hwnd: HWND) {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            // SW_SHOW leaves a minimized window minimized.
+            let minimized = IsIconic(hwnd).as_bool();
+            let _ = ShowWindow(hwnd, if minimized { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -1135,10 +1137,11 @@ mod app {
         }
     }
 
-    /// A notice from the icon, only while the task window is closed: then
-    /// nobody sees its log. Without a sound, as the microphone may be on.
+    /// A notice from the icon, only while the task window is closed or
+    /// minimized: then nobody sees its log. Without a sound, as the microphone
+    /// may be on.
     fn notice(app: &App, text: &str) {
-        if unsafe { IsWindowVisible(app.task) }.as_bool() {
+        if unsafe { IsWindowVisible(app.task).as_bool() && !IsIconic(app.task).as_bool() } {
             return;
         }
         let mut nid = icon_data(app.tray);
@@ -1421,6 +1424,10 @@ mod app {
             // Looked at again after the answer: a Stop, Quit or save may have
             // come meanwhile, and then no answer starts anything.
             if !yes || app.runs.stopped(c.number) {
+                // Closed because the brain stopped, not by the user.
+                if app.runs.stopped(c.number) && app.stopped != c.number {
+                    notice(app, t::end_notice(t::End::NotStarted));
+                }
                 app.runs.give_up(c.number);
                 return append_log(app.task, "Not started: nothing was shared.");
             }
@@ -2017,6 +2024,65 @@ mod app {
                     unsafe { SendMessageW(task, WM_TRAY, Some(WPARAM(1)), click) };
                 });
                 assert!(open);
+            }
+
+            /// A minimized window shows no log either, and a click brings it back.
+            #[test]
+            fn a_minimized_window_counts_as_closed_and_a_click_restores_it() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|task| {
+                    let minimized = || unsafe { IsIconic(task) }.as_bool();
+                    unsafe {
+                        let _ = ShowWindow(task, SW_SHOWMINNOACTIVE);
+                    }
+                    assert!(minimized());
+                    let key = Some(WPARAM(HOTKEY_TALK as usize));
+                    unsafe { SendMessageW(task, WM_HOTKEY, key, Some(LPARAM(0))) };
+                    assert_eq!(notices(), ["The brain is not ready yet."]);
+                    let click = Some(LPARAM(NIN_BALLOONUSERCLICK as isize));
+                    unsafe { SendMessageW(task, WM_TRAY, Some(WPARAM(1)), click) };
+                    assert!(!minimized());
+                });
+            }
+
+            /// The brain stopped before the question got a yes: that is told.
+            /// The user's own Stop is not.
+            #[test]
+            fn a_question_that_closes_by_itself_is_told_with_the_window_closed() {
+                if !given_desktop() {
+                    return;
+                }
+                for by_the_user in [false, true] {
+                    with_a_closed_window(|_| {
+                        let number = with_app(|a| {
+                            a.request = a.runs.begin().unwrap();
+                            if by_the_user {
+                                user_stop(a)
+                            } else {
+                                stop_task(a)
+                            }
+                            a.request
+                        })
+                        .unwrap();
+                        // Stopped already, so no box opens.
+                        ask_consent(Consent {
+                            number,
+                            question: "Synthetic question".into(),
+                            url: String::new(),
+                            token: None,
+                            args: Vec::new(),
+                            kind: t::Kind::Text,
+                        });
+                        let told = notices();
+                        if by_the_user {
+                            assert!(told.is_empty(), "{told:?}");
+                        } else {
+                            assert_eq!(told, [t::end_notice(t::End::NotStarted)]);
+                        }
+                    });
+                }
             }
 
             /// Passes without the notices too: this always opened the window.
