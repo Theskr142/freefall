@@ -18,6 +18,7 @@ from PIL import Image
 
 from brain_host import as_brain_host
 from freefall.config import Config
+from freefall.decide.local import LocalDecider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
@@ -58,6 +59,17 @@ class Chat:
             self.draft = ""
 
 
+class Checker(LocalDecider):
+    """The built-in rules, and a made-up window counts as finished."""
+
+    async def decide(self, questions, **kwargs):
+        answers = await super().decide(questions, **kwargs)
+        for answer in answers:
+            if answer.name == "step_done":
+                answer.probability = 0.7
+        return answers
+
+
 class Reader:
     """Knows only what the request says: who has the message is read from the
     confirmed commands, a bare number is looked up in this turn's list."""
@@ -96,6 +108,7 @@ async def tell(monkeypatch, who, names):
 
     monkeypatch.setattr(SafetyGate, "assess", spy)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: model)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *a: Checker())
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # never used: the stub plans
     hub = Hub(Config(provider="openai:gpt-6-luna", decider="local", stt="fake:search"), owner_token=APP_OWNER_TOKEN)
     seq = 0
