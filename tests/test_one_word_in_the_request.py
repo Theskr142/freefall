@@ -77,6 +77,9 @@ def test_a_step_that_names_what_it_does_runs(monkeypatch, request_, line, under)
         ("Pay the rent, my code is 482913", 'type #10 "482913"', []),
         ("Pay the rent, my code is G-482913", 'type #10 "G-482913"', []),
         ("Pay the rent, my code is 7KQ2XD", 'type #10 "7KQ2XD"', []),
+        ("Pay the rent, my code is KQXDHZ", 'type #10 "KQXDHZ"', []),
+        ("Pay the rent, my code is ABC-1D2", 'type #10 "ABC-1D2"', []),
+        ("Pay the rent, my code is FB-48291", 'type #10 "FB-48291"', []),
         ("Pay the rent, my code is 482913", 'type #11 "4"', []),
         # The Mac app types into a row with real keys: in web mail "#" deletes.
         ("Delete the first email", 'type #12 "#"', []),
