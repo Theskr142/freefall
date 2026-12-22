@@ -85,3 +85,14 @@ confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.
+
+`app.open` says the client can open an app in Guide mode after asking the
+person. The brain then sends at most one `open "App Name"` line with mode
+`guide` per request, and only when the person typed or said that request and
+named the app in it. The line holds a plain app name: no path, link, command
+or option. The client decides: it looks the name up among the apps it opens,
+asks the person with the app's name, and opens it only on their yes, once per
+request. It answers within 60 seconds, with `open_not_found`, `open_refused`
+or `open_declined` when nothing opened. A client without this capability gets
+no `open` line in Guide mode, and a client may refuse any it does get. Guide
+still never clicks or types.

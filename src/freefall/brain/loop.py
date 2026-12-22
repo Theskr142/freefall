@@ -23,7 +23,7 @@ from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
-from .. import draw
+from .. import draw, guide_open
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -200,6 +200,9 @@ class BrainConfig:
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
     guide: bool = False
+    # Guide mode: the person's own request, when this client can open an app
+    # they agree to (guide_open.py). Empty: `open` is refused like any acting line.
+    guide_open: str = ""
     # The client's OS from session.create: macos, windows or linux. The
     # planner prompt names ctrl shortcuts instead of cmd off macOS.
     platform: str | None = None  # None: the brain's own OS (platforms.py)
@@ -506,7 +509,8 @@ class Brain:
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
         self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
         self.last_point = None  # PointResult of the last `point` line
-        self._inspected = False  # guide: this turn asked to inspect, so another turn follows
+        self._inspected = False  # guide: this turn asked to inspect or open an app, so another turn follows
+        self._guide_opens = 0  # guide: `open` lines let through in this run
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
@@ -676,7 +680,13 @@ class Brain:
             return True
         if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
-        return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+        return self._guide_refusal(cmd) is not None
+
+    def _guide_refusal(self, cmd: Command) -> str | None:
+        """Guide mode: why this line is refused, else None."""
+        if not self.cfg.guide or cmd.verb in GUIDE_VERBS:
+            return None
+        return guide_open.refusal(cmd, self.cfg.guide_open, self._guide_opens)
 
     def _lets_go(self, cmd: Command) -> bool:
         """A release that lets go of something: any key, or the mouse while it is held."""
@@ -751,11 +761,10 @@ class Brain:
                 self._log("background_refused", line=cmd.raw)
             self._finish_timing(timing)
             return
-        self.confirmed.append(f"{cmd.as_written} (refused: guide mode never acts)")
-        self.feedback.append(
-            f"{cmd.as_written} refused: Guide mode never acts. Show it with point, circle or arrow "
-            "and let the user do it."
-        )
+        why = self._guide_refusal(cmd) or guide_open.NOT_ENABLED
+        note = "guide mode never acts" if why == guide_open.NOT_ENABLED else "guide mode"
+        self.confirmed.append(f"{cmd.as_written} (refused: {note})")
+        self.feedback.append(f"{cmd.as_written} refused: {why}")
         self.print(f"  REFUSED {cmd.raw}: guide mode")
         self._log("guide_refused", line=cmd.raw)
         self._finish_timing(timing)
@@ -1366,6 +1375,9 @@ class Brain:
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
+        if self.cfg.guide and cmd.verb == "open":
+            self._guide_opens += 1
+            self._inspected = True  # answer from the screen that shows the app
         cmd = self._snap(cmd)
         if cmd.verb == "point":
             if assessment is not None:
@@ -1803,6 +1815,7 @@ class Brain:
             pointer=self.pointer is not None and not self.cfg.guide,
             elements=bool(table),
             guide=self.cfg.guide,
+            guide_open=bool(self.cfg.guide_open),
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
@@ -2435,6 +2448,7 @@ class Brain:
             early = None
             if (
                 self._turn_mutated
+                and not self.cfg.guide  # opening an app is never the whole answer
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None

@@ -8,7 +8,7 @@ from contextlib import suppress
 from io import BytesIO
 
 from PIL import Image
-from .. import draw
+from .. import draw, guide_open
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, select_all
@@ -281,6 +281,10 @@ def scripted(spec: str | None) -> bool:
 
 
 class WireSink(Executor):
+    # Guide mode: the person's request and the `open` lines sent (guide_open.py).
+    guide_open = ""
+    guide_opens = 0
+
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
         self.s = session
@@ -298,7 +302,10 @@ class WireSink(Executor):
             return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
-            return ExecResult(cmd, error="guide_mode: Guide never acts")
+            if s.local or (why := guide_open.refusal(cmd, self.guide_open, self.guide_opens)) == guide_open.NOT_ENABLED:
+                return ExecResult(cmd, error="guide_mode: Guide never acts")
+            if why is not None:
+                return ExecResult(cmd, error=f"guide_mode: {why}")
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -349,7 +356,11 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        wait_s = 30
+        if s.mode == "guide" and cmd.verb == "open":
+            self.guide_opens += 1
+            wait_s = guide_open.ACK_TIMEOUT_S
+        reply = await s.request(s.cmd_id, "computer.commands", wait_s, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
@@ -673,6 +684,10 @@ class SessionBrain(Brain):
                 if not getattr(s, "replaces_text", True):
                     hint = NO_REPLACE_RECOVERY_HINTS.get(code, hint)
                 self.feedback.append(f"{cmd.raw} did not run ({code}): {hint}")
+            elif error and s.mode == "guide" and cmd.verb == "open":
+                # Not found, not an app Freefall opens, or the person said no:
+                # nothing opened. Guide goes on and tells them.
+                self.feedback.append(f"{cmd.raw} did not run: {guide_open.FAILED}")
             else:
                 self.killswitch.trigger("command failed or denied")
         elif cmd.verb == "note":
