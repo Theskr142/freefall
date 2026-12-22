@@ -2672,6 +2672,19 @@ fn a_held_select_all_ends_with_the_task_and_serves_only_type_by_element() {
     assert_eq!(acted(), add());
     assert_eq!(acted(), None);
 
+    // An empty text empties the field right after it, and nowhere else.
+    let r = command(&mut brain, &mut c, json!([line("press ctrl+a"), line("type #1 \"\"")]));
+    assert_eq!(r[1]["observed"]["via"], "ax-value", "{}", r[1]);
+    assert_eq!(acted(), Some(AxAction::Replace(String::new())));
+    for alone in [
+        json!([line("type #1 \"\"")]),
+        json!([line("press ctrl+a"), line("press tab"), line("type #1 \"\"")]),
+    ] {
+        let r = command(&mut brain, &mut c, alone);
+        assert_eq!(r[r.len() - 1]["error"], "bad_command: type needs text", "{r:?}");
+        assert_eq!(acted(), None);
+    }
+
     // Lines that cannot use it are refused, post nothing and end it.
     for next in ["press delete", "press backspace", "type \"new\""] {
         let r = command(

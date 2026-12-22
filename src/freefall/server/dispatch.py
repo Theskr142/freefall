@@ -24,6 +24,7 @@ from ..commands import (
     Command,
     describe_command,
     element_text,
+    empties_field,
     parse_line,
     quote,
 )
@@ -206,7 +207,10 @@ class WireGate(SafetyGate):
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if self.replacing:
-            what = f"replace the text in {target or element_text(cmd)} with {quote(cmd.args['text'])}"
+            field = target or element_text(cmd)
+            what = f"replace the text in {field} with {quote(cmd.args['text'])}"
+            if empties_field(cmd):
+                what = f"empty {field}"
         approved = await s.request(
             key,
             "confirm.request",
@@ -509,7 +513,8 @@ RECOVERY_HINTS = {
     # Windows Background mode posts messages, which carry no modifier state.
     "background_modifiers": "shortcuts with ctrl, alt, shift or win cannot be sent in Background mode on "
     "Windows. To replace a field's text when you can see all of it, "
-    'press ctrl+a then type #N "the whole new text". Otherwise use single '
+    'press ctrl+a then type #N "the whole new text". To empty a field with one line, press ctrl+a then type #N "" '
+    "(not press backspace). Otherwise use single "
     "keys (arrows to move, backspace or delete to remove, then type) or the listed elements; if only a shortcut "
     "will do, say so with say.",
     # Windows, Background mode: refused before anything was sent to the app.
@@ -524,6 +529,10 @@ RECOVERY_HINTS = {
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
     "background_click": "this app does not take that click or scroll by position in Background mode, so nothing "
     "changed. Use press #N or type #N with an element listed this turn, or say so with say.",
+    # Windows: type #N "" empties a field its app says has one line, no other.
+    "field_not_emptied": "only a field that its app says has one line can be emptied in one step, so nothing was "
+    "changed. If this is a search box or another short field, click in it and press backspace once for each "
+    "letter. If it holds a longer text, leave it and say so with say.",
     # The client will not set a whole text the planner cannot have seen.
     "replace_too_long": "that field holds more text than the screen shows, so it was not replaced and nothing "
     "changed. Click where the change belongs, then use single keys (arrows, backspace, delete) and type, or say "
@@ -565,6 +574,7 @@ RELEASED_REFUSALS = {
         "bad_command: the field is read-only": "element_read_only",
         "bad_command: could not read the current field value": "element_read_only",
         "bad_command: no point for the click": "background_drag",
+        "bad_command: type needs text": "field_not_emptied",
         "bad_command: dragging with a button held": "background_drag",
     },
     "linux": {
@@ -1060,6 +1070,17 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
+    def may_empty(self, before) -> bool:
+        """`type #N ""` right after the select-all the Windows client keeps."""
+        s = self.executor.s
+        kept = self._selected_all if before is None else select_all(before)
+        return (
+            kept
+            and s.mode == "background"
+            and resolve_platform(s.platform) == "windows"
+            and getattr(s, "replaces_text", True)
+        )
+
     def refuses_lone_select_all(self, cmd, timing) -> bool:
         """Direct commands: `press ctrl+a` as the last line of a call. In
         Background mode on Windows and Linux the client only remembers it for
@@ -1089,6 +1110,8 @@ class SessionBrain(Brain):
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
+            raise ValueError("invalid command batch")
+        if any(empties_field(c) and not (i and self.may_empty(commands[i - 1])) for i, c in enumerate(commands)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
         # Keys an earlier act holds down turn these lines into chords, as in a turn.

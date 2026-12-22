@@ -1305,6 +1305,13 @@ impl<T: Transport> Client<T> {
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line, mode: Mode, select_all: bool) -> Result<Value, String> {
+        // Nothing to type, unless it replaces a field's text right after
+        // `press ctrl+a`; which fields can be emptied is the backend's to say.
+        if matches!(line, Line::TypeElement { text, .. } if text.is_empty())
+            && !(select_all && self.cfg.platform.as_deref() == Some("windows"))
+        {
+            return Err("bad_command: type needs text".into());
+        }
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {

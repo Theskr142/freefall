@@ -388,10 +388,7 @@ fn element_line(
         if !quoted(tail) {
             return bad("type #N needs quoted text: type #N \"text\"".into());
         }
-        let t = unquote(tail);
-        if t.is_empty() {
-            return bad("type needs text".into());
-        }
+        let t = unquote(tail); // "" empties the field, right after press ctrl+a
         if len(&t) > MAX_TYPE_CHARS {
             return bad(format!("type text longer than {MAX_TYPE_CHARS} chars"));
         }

@@ -120,6 +120,12 @@ MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
 
+def empties_field(cmd: Parsed | None) -> bool:
+    """`type #N ""`: only right after press ctrl+a, where the client replaces a
+    field's text, and refused as "type needs text" everywhere else."""
+    return isinstance(cmd, Command) and cmd.verb == "el_type" and not cmd.args["text"]
+
+
 def quote(text: str) -> str:
     """Double-quoted, with the escapes `_unquote` (and the Swift parser) read."""
     s = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
@@ -338,9 +344,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
             tail = tail[1:].strip()
         if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
             return bad('type #N needs quoted text: type #N "text"')
-        text = _unquote(tail)
-        if not text:
-            return bad("type needs text")
+        text = _unquote(tail)  # "" empties the field, see empties_field
         if len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         kind = "el_type"

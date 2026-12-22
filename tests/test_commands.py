@@ -1,4 +1,4 @@
-from freefall.commands import Command, LineParser, Rejected, parse_all, parse_line
+from freefall.commands import Command, LineParser, Rejected, empties_field, parse_all, parse_line
 
 
 def cmd(line, **kw):
@@ -72,6 +72,15 @@ def test_rejections():
     assert isinstance(parse_line("click 1 2 sideways"), Rejected)
     assert isinstance(parse_line("task activate abc"), Rejected)
     assert isinstance(parse_line('type ""'), Rejected)
+
+
+def test_an_empty_text_is_a_line_only_for_a_numbered_field():
+    field = {5: dict(n=5, role="field", title="Search", x=4, y=10, w=80, h=16)}
+    cmd = parse_line('type #5 ""', elements=field)
+    assert isinstance(cmd, Command) and (cmd.raw, cmd.args["text"], empties_field(cmd)) == ('type #5 ""', "", True)
+    assert not empties_field(parse_line('type #5 " "', elements=field)) and not empties_field(None)
+    for line in ('type ""', "type #5", 'type #6 ""'):
+        assert isinstance(parse_line(line, elements=field), Rejected), line
 
 
 def test_incremental_parser_emits_only_complete_lines():

@@ -42,6 +42,7 @@ from ..commands import (
     element_name,
     element_describe,
     element_text,
+    empties_field,
     parse_line,
     quote,
 )
@@ -907,6 +908,11 @@ class Brain:
         self.print(f"target -> {answers[0].choice}{where}")
 
     # ---------------------------------------------------------------- dispatch
+    def may_empty(self, before: Command | None) -> bool:
+        """Whether `type #N ""` empties the field when it follows `before`, the
+        line in front of it in this reply. Only the Windows app does that."""
+        return False
+
     def refuses(self, cmd: Command) -> bool:
         """Guide mode never acts: True for every line it does not allow.
         Background mode: True for global shortcuts and the rest of their turn,
@@ -2345,6 +2351,7 @@ class Brain:
         # `press return` submits what the field already held). They are
         # skipped like lines after `done`; the turn goes on.
         rejected = False
+        before: Command | None = None  # the line of this reply in front of the next one
         skipped: list[str] = []
         # A mouse button down, from an earlier turn or a `hold mouse` line
         # queued in this reply: a `move` then drags. From an earlier turn, it
@@ -2357,7 +2364,7 @@ class Brain:
         )
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected, mouse_held
+            nonlocal n_cmds, done_queued, rejected, mouse_held, before
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -2371,12 +2378,15 @@ class Brain:
                     self._log("after_rejected", turn=turn, raw=p.raw)
                     skipped.append(p.raw)
                     continue
+                if empties_field(p) and not self.may_empty(before):
+                    p = Rejected(raw=p.raw, reason="type needs text", index=p.index)
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
                     continue
+                before = p
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 t = ActionTiming(

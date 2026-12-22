@@ -22,6 +22,7 @@ import pytest
 from freefall.brain.prompt import (
     BACKGROUND_HINT,
     EDIT_TEXT_HINT,
+    EMPTY_FIELD_HINT,
     LINUX_BACKGROUND_HINT,
     NO_REPLACE_HINT,
     WINDOWS_BACKGROUND_HINT,
@@ -1013,6 +1014,110 @@ def test_a_text_too_long_to_replace_is_advice_and_the_task_goes_on(monkeypatch):
     assert "did not run (replace_too_long)" in seen[1][1]
     assert RECOVERY_HINTS["replace_too_long"] in seen[1][1]
     assert "press ctrl+a" not in RECOVERY_HINTS["replace_too_long"]
+
+
+EMPTY = ["press ctrl+a", 'type #5 ""']
+
+
+def empties(monkeypatch, platform, turns, refusal=None):
+    """The lines that reached the client, the task's state and what the planner was sent."""
+    as_brain_host(monkeypatch, platform)
+    seen = []
+    planner(monkeypatch, turns, seen)
+
+    async def run():
+        async with client("background", platform=platform, target_app="FixtureApp", capabilities=["ax.elements"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[NAME_FIELD])
+            await send(ws, "input.text.append", text="clear the name")
+            sent = []
+            async with asyncio.timeout(10):
+                while True:
+                    event = json.loads(await ws.recv())
+                    data = event["data"]
+                    if event["type"] == "task.updated" and data.get("state") in ("done", "stopped"):
+                        return sent, data["state"]
+                    for c in data["cmds"] if event["type"] == "computer.commands" else []:
+                        sent.append(c["line"])
+                        if c["line"] == EMPTY[1] and refusal:
+                            await refuse(ws, c, refusal)
+                        else:
+                            await ack(ws, c)
+
+    return *asyncio.run(run()), seen
+
+
+def test_a_field_is_emptied_right_after_the_select_all_on_windows(monkeypatch):
+    sent, state, seen = empties(monkeypatch, "windows", [EMPTY, ['done "cleared"']])
+    assert (sent, state) == ([*EMPTY, 'done "cleared"'], "done")
+    assert EMPTY_FIELD_HINT in seen[0][1]
+    assert EMPTY_FIELD_HINT not in LINUX_BACKGROUND_HINT
+    assert 'press ctrl+a then type #N ""' in RECOVERY_HINTS["background_modifiers"]
+
+
+@pytest.mark.parametrize(
+    ("platform", "lines"),
+    [
+        ("windows", EMPTY[1:]),
+        ("windows", ["press down", EMPTY[1]]),
+        ("windows", ["press ctrl+a", 'say "Now"', EMPTY[1]]),
+        ("windows", ["press ctrl+a", 'type ""']),
+        ("linux", EMPTY),
+        ("macos", ["press cmd+a", EMPTY[1]]),
+    ],
+)
+def test_an_empty_text_anywhere_else_is_refused_as_before(monkeypatch, platform, lines):
+    sent, state, seen = empties(monkeypatch, platform, [lines, ['done "no"']])
+    assert (sent, state) == ([line for line in lines if '""' not in line] + ['done "no"'], "done")
+    assert "type needs text" in seen[1][1]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "field_not_emptied: this field can have several lines",
+        # An older Windows app does not know the line.
+        "bad_command: type needs text",
+    ],
+)
+def test_a_field_with_several_lines_is_not_emptied_and_the_task_goes_on(monkeypatch, refusal):
+    sent, state, seen = empties(monkeypatch, "windows", [EMPTY, ['done "It holds a longer text."']], refusal)
+    assert (sent[:2], state) == (EMPTY, "done")
+    assert f"did not run (field_not_emptied): {RECOVERY_HINTS['field_not_emptied']}" in seen[1][1]
+
+
+def test_emptying_a_field_is_checked_like_any_other_replace(monkeypatch):
+    # "Delete reason" is a risky name: the same question as for other words.
+    as_brain_host(monkeypatch, "windows")
+    planner(monkeypatch, [['done "x"']], [])
+    field = {**NAME_FIELD, "title": "Delete reason", "id": "reason"}
+
+    async def run():
+        async with client("background", platform="windows", target_app="FixtureApp", capabilities=["ax.elements"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "ax.elements", table="t1", frame_seq=17, frame=[128, 96], elements=[field])
+            while not s.elements.received:
+                await asyncio.sleep(0)
+            for alone in (EMPTY[1:], ["press down", EMPTY[1]]):
+                with pytest.raises(ValueError):
+                    await s.call("act", lines=alone)
+            work = asyncio.create_task(s.call("act", lines=EMPTY))
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            return q["summary"], c["line"], (await work)[-1]
+
+    question, line, result = asyncio.run(run())
+    assert question == 'empty edit "Delete reason"'
+    assert line == EMPTY[1] and result.endswith("(ok)")
 
 
 @pytest.mark.parametrize("refusal", ["stale_target", "off_target_window"])

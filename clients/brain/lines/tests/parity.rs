@@ -302,3 +302,16 @@ fn tables_come_from_the_fixture_python() {
     let f = fixture();
     assert_eq!(f["unidata"], freefall_pycompat::pyclass::UNIDATA);
 }
+
+/// Newer than the recorded cases: `type #N ""` is a line, `type ""` is not.
+#[test]
+fn an_empty_text_is_a_line_only_for_a_numbered_field() {
+    let e = elements(&json!({"table": "t1", "items": {"5": {"n": 5, "role": "field", "title": "Search"}}}));
+    let parse = |line: &str| parse_line(line, None, None, 0, Some(&e), true).unwrap().to_json();
+    let empty = parse(r#"type #5 """#);
+    assert_eq!(
+        (&empty["raw"], &empty["args"]["text"]),
+        (&json!(r#"type #5 """#), &json!(""))
+    );
+    assert_eq!(parse(r#"type """#)["reason"], "type needs text");
+}

@@ -348,10 +348,10 @@ fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
         if !is_quoted(tail) {
             return Err("type #N needs quoted text".into());
         }
-        return Ok(Line::TypeElement {
-            n,
-            text: typed(unquote(tail)?)?,
-        });
+        // "" empties the field; the session takes it only after press ctrl+a.
+        let text = unquote(tail)?;
+        let text = if text.is_empty() { text } else { typed(text)? };
+        return Ok(Line::TypeElement { n, text });
     }
     if right || !tail.is_empty() {
         return Err(format!("{verb} #N takes no options"));
@@ -400,6 +400,14 @@ mod tests {
                 text: "Jev".into()
             }
         );
+        assert_eq!(
+            parse(r#"type #2 """#).unwrap(),
+            Line::TypeElement {
+                n: 2,
+                text: String::new()
+            }
+        );
+        assert_eq!(parse(r#"type """#).unwrap_err(), "type needs text");
         assert_eq!(parse("focus #9").unwrap(), Line::FocusElement { n: 9 });
         assert_eq!(
             parse(r#"say "This is a dry run.""#).unwrap(),

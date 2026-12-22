@@ -179,6 +179,13 @@ pub fn is_edit(h: HWND) -> bool {
     }
 }
 
+/// The style bits of a window, such as ES_MULTILINE of an edit box.
+pub fn style(h: HWND) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
+    // SAFETY: a read-only query on a window handle; a stale handle gives 0.
+    unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 }
+}
+
 /// Where a window is on the screen.
 pub fn rect(h: HWND) -> Option<RECT> {
     let mut r = RECT::default();

@@ -715,6 +715,24 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
+/// Whether a field that holds `text` has one line, as its app says: a classic
+/// edit box by its window `style` (0: the window is gone), a web page by its
+/// `aria` properties, else a drop-down. Most newer apps say nothing, so their
+/// fields are never emptied in one step: a field with several lines can be
+/// somebody's letter. A page can also say it wrongly, but not of a text with a
+/// line break in it.
+pub fn has_one_line(text: &str, control_type: i32, style: Option<u32>, aria: &str) -> bool {
+    const ES_MULTILINE: u32 = 0x0004;
+    if text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return false;
+    }
+    if let Some(style) = style {
+        return style != 0 && style & ES_MULTILINE == 0;
+    }
+    let said = |s: &str| aria.split(';').any(|p| p.trim().eq_ignore_ascii_case(s));
+    said("multiline=false") || control_type == control::COMBO_BOX && !said("multiline=true")
+}
+
 /// A classic text box shows a line break only for CR LF.
 fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -724,6 +742,35 @@ fn crlf(text: &str) -> String {
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn only_a_field_with_one_line_can_be_emptied() {
+        let (edit, list, page) = (control::EDIT, control::COMBO_BOX, control::DOCUMENT);
+        // Classic boxes: ES_AUTOHSCROLL (0x80) alone, and with ES_MULTILINE.
+        let has_one_line = |control, style, aria| super::has_one_line("old", control, style, aria);
+        assert!(has_one_line(edit, Some(0x5001_0080), ""));
+        assert!(!has_one_line(edit, Some(0x5001_0084), ""));
+        assert!(!has_one_line(edit, Some(0), ""), "the window is gone");
+        // A web page says it, and it goes before the kind of control.
+        assert!(has_one_line(
+            edit,
+            None,
+            "readonly=false;multiline=false;required=false"
+        ));
+        assert!(!has_one_line(edit, None, "readonly=false;multiline=true"));
+        assert!(!has_one_line(list, None, "multiline=true"));
+        assert!(has_one_line(list, None, ""));
+        // Nothing said: not emptied.
+        assert!(!has_one_line(edit, None, "") && !has_one_line(page, None, "readonly=false"));
+        // A page that says one line of a letter, and a letter called a drop-down.
+        for letter in ["Dear Ann,\nhello", "Dear Ann,\rhello", "a\u{2028}b", "a\u{2029}b"] {
+            assert!(
+                !super::has_one_line(letter, edit, None, "multiline=false"),
+                "{letter:?}"
+            );
+            assert!(!super::has_one_line(letter, list, None, ""), "{letter:?}");
+        }
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

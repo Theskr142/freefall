@@ -164,6 +164,12 @@ EDIT_TEXT_HINT = (
     "can see all of the field's text; if it goes on out of view, say so with say instead."
 )
 
+# Windows: the client empties only a field its app says has one line.
+EMPTY_FIELD_HINT = (
+    'To empty a search box or another field with one line, write press ctrl+a, then type #N "" (never press '
+    "backspace right after press ctrl+a)."
+)
+
 # A client of an earlier release refuses that select-all in Background mode
 # (it has no replace), so after its first refusal the planner is told this
 # instead: a `type #N` there would only add to the field's text.
@@ -191,7 +197,11 @@ WINDOWS_BACKGROUND_HINT = (
     "Mode: background on Windows. You act inside this app while the user keeps their own pointer and keyboard "
     'focus. Use the listed elements (press #N, type #N "text"), or keys: type "..." and single keys such as '
     "enter, tab, backspace, delete, home, end and the arrows reach the app. Shortcuts with ctrl, alt, shift or "
-    "win are refused here, except press ctrl+a just before type #N. " + EDIT_TEXT_HINT + " Write a key once per "
+    "win are refused here, except press ctrl+a just before type #N. "
+    + EDIT_TEXT_HINT
+    + " "
+    + EMPTY_FIELD_HINT
+    + " Write a key once per "
     "press (press backspace, press backspace): xN repeats clicks only. Pressing an element can bring the app to "
     "the front, typed keys never do. So in a calculator never press its buttons: type the whole sum as keys in "
     'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks and scrolls '
@@ -204,7 +214,7 @@ WINDOWS_BACKGROUND_HINT = (
 NO_REPLACE_HINTS = {
     LINUX_BACKGROUND_HINT: LINUX_BACKGROUND_HINT.replace(EDIT_TEXT_HINT, NO_REPLACE_HINT),
     WINDOWS_BACKGROUND_HINT: WINDOWS_BACKGROUND_HINT.replace(
-        ", except press ctrl+a just before type #N. " + EDIT_TEXT_HINT, ". " + NO_REPLACE_HINT
+        ", except press ctrl+a just before type #N. " + EDIT_TEXT_HINT + " " + EMPTY_FIELD_HINT, ". " + NO_REPLACE_HINT
     ),
 }
 

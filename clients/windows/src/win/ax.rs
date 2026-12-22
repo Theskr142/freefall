@@ -349,6 +349,16 @@ unsafe fn edit_box(e: &IUIAutomationElement, target: TargetBinding) -> Option<HW
     }
 }
 
+/// Whether this field, which holds `text`, has one line ([`uia::has_one_line`]).
+/// `field`: its classic edit box, when it has one.
+unsafe fn one_line(e: &IUIAutomationElement, text: &str, field: Option<HWND>, control_type: i32) -> bool {
+    // SAFETY: a property read on a live element.
+    unsafe {
+        let aria = e.CurrentAriaProperties().map(|a| a.to_string()).unwrap_or_default();
+        uia::has_one_line(text, control_type, field.map(probe::style), &aria)
+    }
+}
+
 /// Puts a text into a classic edit box the way typing does. A text set through
 /// UI Automation shows up, but some boxes do not tell their program: a drop-down
 /// and a box with several lines. The program then goes on with the old text.
@@ -695,10 +705,17 @@ impl Accessibility for WinAx {
         }
         // SAFETY: a live element, and an edit box checked to be the target's.
         unsafe {
-            if let UiaAct::SetValue(text) = &act
-                && let Some(field) = edit_box(&live, target).filter(|h| probe::pid_of(*h) == target.pid)
-            {
-                return replace_text(field, text).map(|()| act.via());
+            if let UiaAct::SetValue(text) = &act {
+                let field = edit_box(&live, target).filter(|h| probe::pid_of(*h) == target.pid);
+                if text.is_empty()
+                    && let Some(old) = current.as_deref().filter(|t| !t.is_empty())
+                    && !one_line(&live, old, field, e.control_type)
+                {
+                    return Err("field_not_emptied: this field can have several lines".into());
+                }
+                if let Some(field) = field {
+                    return replace_text(field, text).map(|()| act.via());
+                }
             }
         }
         let adds = matches!(action, AxAction::Insert(_));

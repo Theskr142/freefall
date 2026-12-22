@@ -856,6 +856,62 @@ fn a_program_hears_of_the_text_typed_by_number() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Only a box whose window says it has one line is emptied. The program hears
+/// of it, and the text in a box with several lines stays.
+#[test]
+fn a_box_with_one_line_is_emptied_and_no_other() {
+    if !enabled() {
+        return;
+    }
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text) }; \
+        foreach ($n in 'Line','Lines','Drop') { \
+            $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
+                else { New-Object Windows.Forms.TextBox }; \
+            if ($n -eq 'Lines') { $c.Multiline = $true }; $c.Text = 'old'; $c.Height = 40; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+        $f.Height = 320; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    while out.recv_timeout(Duration::from_secs(120)).expect("the form is open") != "ready" {}
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let mut wrong = Vec::new();
+    let no = "field_not_emptied: this field can have several lines";
+    for (name, says, hears) in [
+        ("Line", Ok("ax-value"), Some("Line: ")),
+        ("Lines", Err(no), None),
+        ("Drop", Ok("ax-value"), Some("Drop: ")),
+    ] {
+        let tree = b.ax.tree(target, screen, size).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, size);
+        let types = |e: &&AxElement| matches!(e.role.as_str(), "field" | "combobox");
+        let Some(e) = table.iter().filter(types).find(|e| e.title.as_deref() == Some(name)) else {
+            wrong.push(format!("{name} is not listed: {table:?}"));
+            continue;
+        };
+        let said = b.ax.act(target, e, &AxAction::Replace(String::new()));
+        let heard = out.recv_timeout(Duration::from_secs(3)).ok();
+        if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
+            wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// "Save this as ..." went over the old file: the dialog showed the new name
 /// and saved under the one it had. The box for the name is listed twice, as a
 /// drop-down and as a field.
