@@ -1948,6 +1948,8 @@ mod tests {
             || clock.next().unwrap_or(budget),
             &mut |line| lines.push(line),
             false,
+            None,
+            None,
         );
         // What `run_with_output` prints as "say: ".
         let mut said: Vec<String> = lines
