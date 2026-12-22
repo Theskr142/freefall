@@ -660,7 +660,7 @@ fn an_app_opens_from_the_start_menu() {
 
     assert!(win::find_target("notepad").is_err(), "Notepad already runs");
     // The runner's account is an administrator: with `win::apps::elevated()` nothing would open.
-    let pid = win::apps::open("notepad", &[], false).unwrap();
+    let pid = win::apps::open("notepad", &[], false, &Default::default()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let target = loop {
         match win::find_target("notepad") {
@@ -683,7 +683,7 @@ fn a_packaged_app_opens_from_the_start_menu() {
     }
     win::init().unwrap();
     let added = ["Settings".to_string()];
-    let pid = win::apps::open("Settings", &added, false).unwrap().expect("a process id");
+    let pid = win::apps::open("Settings", &added, false, &Default::default()).unwrap().expect("a process id");
     let listed = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()

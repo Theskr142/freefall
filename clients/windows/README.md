@@ -85,7 +85,7 @@ It knows everyday apps such as Calculator, Notepad, Edge, Chrome, Word and
 Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. To add an
 app, write its Start menu name on a line of its own in
 `%USERPROFILE%\.freefall\open-apps.txt`. Command lines, system tools and File
-Explorer do not open, also when they are in that file. Nothing opens while
+Explorer do not open, even when they are in that file. Nothing opens while
 Freefall runs as administrator, because the app would get the same rights.
 
 Command results and replies go to stdout. The exit status is 0 when the task
