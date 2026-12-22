@@ -6,19 +6,21 @@
 //! (IDCANCEL) as WM_COMMAND, the close button as WM_CLOSE and `TIMER`.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     DEFAULT_GUI_FONT, GetDC, GetMonitorInfoW, GetStockObject, GetTextMetricsW, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PtInRect, ReleaseDC, SelectObject,
     TEXTMETRICW,
 };
+use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::UI::Controls::ShowScrollBar;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Shell::{QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{GUID, PCWSTR, w};
 
 use crate::question::{Question, Sight, TICK};
 
@@ -33,6 +35,11 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 /// Edit control messages (winuser.h), as in the tray.
 const EM_GETLINECOUNT: u32 = 0x00BA;
+
+/// GUID_SESSION_DISPLAY_STATUS (winnt.h): the display is off, on or dimmed.
+const DISPLAY_STATUS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
+/// Windows said that the display is off. It asleep is not a locked PC.
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
 
 const WIDTH: i32 = 440;
 const EDGE: i32 = 12;
@@ -94,7 +101,21 @@ pub fn create(class: PCWSTR) -> windows::core::Result<HWND> {
             let font = GetStockObject(DEFAULT_GUI_FONT);
             SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
+        // `power` hears it at once and at every change.
+        let _ = RegisterPowerSettingNotification(HANDLE(window.0), &DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         Ok(window)
+    }
+}
+
+/// A WM_POWERBROADCAST.
+pub fn power(wp: WPARAM, lp: LPARAM) {
+    if wp.0 as u32 != PBT_POWERSETTINGCHANGE || lp.0 == 0 {
+        return;
+    }
+    // SAFETY: for this message `lp` is the setting, for as long as it is handled.
+    let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
+    if setting.PowerSetting == DISPLAY_STATUS {
+        DISPLAY_OFF.store(setting.Data[0] == 0, Ordering::Relaxed);
     }
 }
 
@@ -225,6 +246,7 @@ pub fn sight(window: HWND) -> Sight {
                 && known
                 && cloaked == 0
                 && !away
+                && !DISPLAY_OFF.load(Ordering::Relaxed)
                 && along(at.top, at.bottom).all(|y| along(at.left, at.right).all(|x| ours(x, y))),
             touched: PtInRect(&at, pointer).as_bool() || GetForegroundWindow() == window,
         }

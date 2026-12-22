@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ask::{CHANGED, Kind, Outcome};
+use freefall_client_core::ask::{CHANGED, Kind, OVER, Outcome};
 use freefall_client_core::backend::{AxAction, Capture, Frame};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::privacy::{AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
@@ -249,10 +249,12 @@ fn a_yes_after_forty_screens_sends_the_one_command_once() {
         assert_eq!(s.run("c1", line), "ok", "{line}");
         let done = s.done();
         assert!(done > 0);
+        assert_eq!(s.lines(), [OVER], "nothing is left to stop");
         assert_eq!(s.run("c1", line), NOT_YES, "{line}: the yes is used up");
         assert_eq!(s.done(), done);
         // A command nobody was asked about runs as before.
         assert_eq!(s.run("c2", line), "ok");
+        assert_eq!(s.lines(), [""; 0]);
     }
 }
 
@@ -397,7 +399,11 @@ fn a_question_the_brain_closed_is_a_yes_only_where_the_brain_listens() {
                 assert_eq!(s.run("c1", "press #1"), NOT_YES);
                 assert_eq!(s.done(), usize::from(want == "ok"));
                 if listens || label {
-                    let told: &[&str] = if want == "stale_target" { &[CHANGED] } else { &[] };
+                    let told: &[&str] = match want {
+                        "ok" => &[OVER],
+                        "stale_target" => &[CHANGED],
+                        _ => &[],
+                    };
                     assert_eq!(s.lines()[1..], [&["asked kc1 gone"][..], told].concat());
                 }
             }

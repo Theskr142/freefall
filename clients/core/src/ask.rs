@@ -95,10 +95,14 @@ pub enum AskEvent {
     Told(String),
     /// There was a yes, but the app is not as it was then: nothing was sent.
     Changed,
+    /// The command with the yes ran, or could not: nothing of it comes later.
+    Over,
 }
 
 /// The line for [`AskEvent::Changed`].
 pub const CHANGED: &str = "changed The app changed after the yes, so nothing was done. Freefall looks at it again.";
+/// The line for [`AskEvent::Over`].
+pub const OVER: &str = "over The step with the yes is over.";
 
 /// The line a launcher reads.
 impl fmt::Display for AskEvent {
@@ -106,6 +110,7 @@ impl fmt::Display for AskEvent {
         match self {
             AskEvent::Told(text) => write!(f, "told {text}"),
             AskEvent::Changed => f.write_str(CHANGED),
+            AskEvent::Over => f.write_str(OVER),
             AskEvent::Opened(q) => match q.goes_ahead {
                 Some(wait) => write!(f, "goes {} {} {wait} {}", q.id, q.seconds, q.text),
                 None => write!(f, "ask {} {} {}", q.id, q.seconds, q.text),
@@ -485,12 +490,13 @@ impl Asks {
         Some(look)
     }
 
-    /// The app changed before this command was sent. Without a yes for it the
-    /// person knows nothing of it, so only after one they are told.
-    pub(crate) fn changed(&mut self, cmd_id: &str) {
-        if self.used.as_deref() == Some(cmd_id) {
-            self.used = None;
-            self.events.push(AskEvent::Changed);
+    /// This command ran, or could not; `changed`: the app changed before it
+    /// was sent. Without a yes for it the person knows nothing of it, so only
+    /// after one they are told.
+    pub(crate) fn ran(&mut self, cmd_id: &str, changed: bool) {
+        if self.used.take().as_deref() == Some(cmd_id) {
+            self.events
+                .push(if changed { AskEvent::Changed } else { AskEvent::Over });
         }
     }
 

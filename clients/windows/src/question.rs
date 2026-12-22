@@ -10,14 +10,17 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ask::CHANGED;
+use freefall_client_core::ask::{CHANGED, OVER};
 use freefall_client_core::spoken::{LISTENING, NOT_READ};
 
 /// A yes on the button counts once the window was in sight this long, so a
 /// click meant for what was there before is none.
 const BEFORE_YES: Duration = Duration::from_millis(700);
-/// After its yes a send can still be stopped here for this long.
+/// After its yes a send can still be stopped here for this long, or until it
+/// is over: the brain may have to look at a slow app again first.
 const AFTER_YES: Duration = Duration::from_millis(1500);
+/// Nothing said that it is over.
+const LONGEST_SENDING: Duration = Duration::from_secs(30);
 /// Covered for this long, the window says why its yes does not work.
 const COVERED: Duration = Duration::from_secs(1);
 /// How often [`Question::tick`] is called. A longer gap (the PC slept) counts
@@ -47,6 +50,8 @@ pub enum Line<'a> {
     Told(&'a str),
     /// After a yes: the app changed first, so nothing was sent.
     Changed(&'a str),
+    /// After a yes: the step ran, or could not.
+    Over,
 }
 
 pub fn read(line: &str) -> Option<Line<'_>> {
@@ -57,6 +62,7 @@ pub fn read(line: &str) -> Option<Line<'_>> {
         "answer:" => Some(Line::Off),
         "told" => Some(Line::Told(rest)),
         "changed" if line == CHANGED => Some(Line::Changed(rest)),
+        "over" if line == OVER => Some(Line::Over),
         "asked" => {
             let (id, how) = rest.split_once(' ')?;
             let yes = match how {
@@ -92,6 +98,7 @@ pub fn log(line: &str) -> String {
         Some(Line::Closed { yes: None, .. }) => "The question is closed.".into(),
         Some(Line::Listening) => "The microphone is on for your answer.".into(),
         Some(Line::Told(text) | Line::Changed(text)) => text.into(),
+        Some(Line::Over) => "That step is over.".into(),
         _ => line.into(),
     }
 }
@@ -132,6 +139,8 @@ pub struct Question {
     last: Instant,
     /// When its yes was given.
     yes: Option<Instant>,
+    /// The step with that yes ran, or could not.
+    over: bool,
 }
 
 impl Question {
@@ -148,7 +157,13 @@ impl Question {
             counted: Duration::ZERO,
             last: now,
             yes: None,
+            over: false,
         }
+    }
+
+    /// The client said that the step with the yes is over.
+    pub fn over(&mut self) {
+        self.over = self.yes.is_some();
     }
 
     /// What the client said about its voice and its microphone.
@@ -174,8 +189,9 @@ impl Question {
         let passed = now.saturating_duration_since(self.last).min(2 * TICK);
         self.last = now;
         if let Some(at) = self.yes {
-            let over = now.saturating_duration_since(at) >= AFTER_YES;
-            return if over { Act::Close } else { Act::Nothing };
+            let since = now.saturating_duration_since(at);
+            let gone = since >= if self.over { AFTER_YES } else { LONGEST_SENDING };
+            return if gone { Act::Close } else { Act::Nothing };
         }
         (self.in_sight, self.out_of_sight) = if sight.seen {
             (self.in_sight + passed, Duration::ZERO)
@@ -219,16 +235,17 @@ impl Question {
     /// The line above the text, and the names of the two buttons.
     pub fn words(&self) -> (String, &'static str, &'static str) {
         let covered = self.out_of_sight >= COVERED;
-        let move_it = |yes| format!("Another window covers a part of this one. Move it away to press \"{yes}\".");
+        const COVERS: &str = "Another window covers a part of this one.";
         let Some(wait) = self.wait else {
             let yes = "Yes, do it";
             let say = "Freefall asks. Say yes or no, or press a button. No ends the task.";
-            return (if covered { move_it(yes) } else { say.into() }, yes, "No");
+            let covered = covered.then(|| format!("{COVERS} Say yes or no, or move it away to press \"{yes}\"."));
+            return (covered.unwrap_or_else(|| say.into()), yes, "No");
         };
         let head = if self.yes.is_some() {
             "Sending.".into()
         } else if covered && !self.heard() {
-            move_it("Send now")
+            format!("{COVERS} Move it away to press \"Send now\".")
         } else {
             let left = wait.saturating_sub(self.counted).as_secs_f32().ceil() as u64;
             format!("Freefall sends this in {left} s, as you asked. Say no or press Cancel to stop it.")
@@ -309,9 +326,11 @@ mod tests {
             Some(Line::Told("Press Send yourself."))
         );
         assert!(matches!(read(CHANGED), Some(Line::Changed(text)) if text.starts_with("The app changed")));
+        assert_eq!(read(OVER), Some(Line::Over));
         for line in [
             "say: ask k_1 55 press #1",
             "changed the file",
+            "over it",
             "ask k_1 soon press #1",
             "goes k_1 55 now Hi",
             "goes k_1 55 3",
@@ -346,9 +365,23 @@ mod tests {
         let mut goes = Clock::new(Some(3));
         goes.0.voice(&Line::Listening);
         assert_eq!(goes.run(SEEN, 1000), Some((30, yes())));
-        // Once, and the window stays a moment to stop it.
+        // Once, and the window stays to stop it: until it is over, and not
+        // for good when nobody says so.
         assert_eq!(goes.0.press(false, goes.1), Act::Stop);
-        assert_eq!(goes.run(SEEN, 1000), Some((15, Act::Close)));
+        assert_eq!(goes.run(SEEN, 1000), Some((300, Act::Close)));
+        let mut goes = Clock::new(Some(3));
+        goes.0.over();
+        goes.0.voice(&Line::Listening);
+        assert_eq!(goes.run(SEEN, 1000), Some((30, yes())));
+        assert_eq!(goes.run(SEEN, 100), None, "the one before was over, not this");
+        goes.0.over();
+        assert_eq!(goes.run(SEEN, 100), Some((1, Act::Close)));
+        // A moment at least, also when the app is fast.
+        let mut goes = Clock::new(Some(3));
+        goes.0.voice(&Line::Listening);
+        goes.run(SEEN, 1000);
+        goes.0.over();
+        assert_eq!(goes.run(SEEN, 100), Some((15, Act::Close)));
     }
 
     #[test]
@@ -426,6 +459,7 @@ mod tests {
             "it can still be stopped"
         );
         assert_eq!(goes.0.words().0, "Sending.");
+        goes.0.over();
         assert_eq!(goes.run(SEEN, 1000), Some((15, Act::Close)));
     }
 
@@ -445,11 +479,11 @@ mod tests {
             let mut covered = Clock::new(wait);
             covered.0.voice(&Line::Off);
             covered.run(HIDDEN, 5);
-            assert!(!covered.0.words().0.contains("Move it away"));
+            assert!(!covered.0.words().0.contains("covers a part"));
             covered.run(HIDDEN, 6);
-            assert!(covered.0.words().0.contains("Move it away"));
+            assert!(covered.0.words().0.contains("covers a part"));
             covered.run(SEEN, 1);
-            assert!(!covered.0.words().0.contains("Move it away"));
+            assert!(!covered.0.words().0.contains("covers a part"));
         }
     }
 }

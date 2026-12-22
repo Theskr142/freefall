@@ -1380,6 +1380,10 @@ mod app {
                 close_question(app);
                 return set_status(app, t::CHANGED_STATUS);
             }
+            (Some(Line::Over), Some(q)) => {
+                q.over();
+                Act::Nothing
+            }
             (Some(Line::Closed { id, yes }), Some(q)) => q.closed(id, yes == Some(true), now),
             (Some(voice), Some(q)) => {
                 q.voice(&voice);
@@ -1794,6 +1798,10 @@ mod app {
                     a.follow_ups.expire(Instant::now());
                 });
                 LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                ask_window::power(wp, lp);
+                LRESULT(1)
             }
             WM_TIMER if wp.0 == ask_window::TIMER => {
                 with_app(on_tick);
