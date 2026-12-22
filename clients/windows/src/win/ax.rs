@@ -20,16 +20,18 @@ use freefall_client_core::protocol::AxElement;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    TreeScope_Children, TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_E_TIMEOUT,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -670,6 +672,52 @@ unsafe fn perform(live: &IUIAutomationElement, act: &UiaAct, slider: bool, adds:
     })
 }
 
+/// Choose an entry of an open WPF drop-down and close the list, as a click does.
+/// None: `shown` is no such entry. The pop-up window with the list has an element
+/// of its own for each entry. All it offers is "Double Click", which says it
+/// worked and chooses nothing; the entry under the drop-down can be chosen.
+unsafe fn choose_from_open_list(uia: &IUIAutomation, shown: &IUIAutomationElement) -> Option<Result<(), String>> {
+    // SAFETY: reads and two pattern calls on live elements of `shown`'s app.
+    unsafe {
+        let is = |e: &IUIAutomationElement, kind: i32| e.CurrentControlType().is_ok_and(|c| c.0 == kind);
+        if !is(shown, uia::control::LIST_ITEM) || !shown.CurrentFrameworkId().is_ok_and(|f| f == "WPF") {
+            return None;
+        }
+        let walker = uia.ControlViewWalker().ok()?;
+        let parent = |e: &IUIAutomationElement| walker.GetParentElement(e).ok();
+        let mut around = std::iter::successors(parent(shown), parent).take(uia::MAX_DEPTH);
+        around.find(|e| e.CurrentClassName().is_ok_and(|c| c == "Popup"))?;
+        let window = around.find(|e| is(e, uia::control::WINDOW))?;
+        let has = |id, value: i32| uia.CreatePropertyCondition(id, &VARIANT::from(value));
+        let find = || {
+            let open = uia.CreateAndCondition(
+                &has(UIA_ControlTypePropertyId, uia::control::COMBO_BOX)?,
+                &has(
+                    UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                    ExpandCollapseState_Expanded.0,
+                )?,
+            )?;
+            let list = window.FindFirst(TreeScope_Descendants, &open)?;
+            let row = has(UIA_ControlTypePropertyId, uia::control::LIST_ITEM)?;
+            let entries = list.FindAll(TreeScope_Children, &row)?;
+            let place = shown.CurrentBoundingRectangle()?;
+            let mut entries = (0..entries.Length()?).filter_map(|i| entries.GetElement(i).ok());
+            let entry = entries.find(|e| e.CurrentBoundingRectangle().is_ok_and(|r| r == place));
+            Ok::<_, windows::core::Error>(entry.map(|entry| (entry, list)))
+        };
+        let choose = || {
+            let found = find().ok().flatten();
+            let (entry, list) = found.ok_or("bad_command: element has no press action")?;
+            perform(&entry, &UiaAct::Select, false, false)?;
+            let _ = list
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.Collapse());
+            Ok(())
+        };
+        Some(choose())
+    }
+}
+
 fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     let r = e.rect;
     e.rect = uia::frame_rect([r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64], region, frame);
@@ -826,6 +874,12 @@ impl Accessibility for WinAx {
             && let Some(clicked) = click_forms_button(&live)
         {
             return clicked.map(|()| act.via());
+        }
+        if act == UiaAct::DefaultAction
+            // SAFETY: a live element of the bound target.
+            && let Some(chosen) = unsafe { choose_from_open_list(&self.uia, &live) }
+        {
+            return chosen.map(|()| act.via());
         }
         // SAFETY: a live element, and an edit box checked to be the target's.
         unsafe {
@@ -1015,6 +1069,11 @@ impl AtPoint {
                 .and_then(|p| p.CurrentExpandCollapseState())
                 .is_ok_and(|s| s == ExpandCollapseState_Expanded);
             let act = surface::click(&found, expanded)?;
+            if act == UiaAct::DefaultAction
+                && let Some(chosen) = choose_from_open_list(&self.uia, e)
+            {
+                return chosen.map(|()| Some(act.via()));
+            }
             perform(e, &act, false, false).map_err(cannot_now)?;
             Ok(Some(act.via()))
         }
