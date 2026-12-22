@@ -845,11 +845,11 @@ class Session:
             case "confirm.listen":
                 await self.hear_answer(d["confirm_id"])
             case "input.audio.end":
-                self.order = None
                 if self.ear_open:
                     self.ear_open = False
                     self.close_ear()
                     return
+                self.order = None
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
