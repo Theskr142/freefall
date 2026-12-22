@@ -959,13 +959,13 @@ mod moved_display {
 
     #[test]
     fn every_kept_frame_keeps_its_own_bounds_as_older_ones_drop_out() {
-        // 20 frames, the last 16 kept: 5 to 10 from before the move, 11 to 20 after.
+        // 132 frames, the last 128 kept: 5 to 10 from before the move, 11 to 132 after.
         let mut s = session(Mode::Drive, false);
         for _ in 0..10 {
             s.frame();
         }
         s.os.set(AFTER);
-        for _ in 0..10 {
+        for _ in 0..122 {
             s.frame();
         }
         // The refusal, or the first event the click posted.
@@ -981,7 +981,7 @@ mod moved_display {
         for seq in [5, 10] {
             assert_eq!(click(&mut s, seq), refused("stale_target"), "frame {seq}");
         }
-        for seq in [11, 20] {
+        for seq in [11, 132] {
             assert_eq!(click(&mut s, seq), lands("400.5"), "frame {seq}");
         }
         // Back where frames 5 to 10 saw it: their own bounds, not the newest frame's.
@@ -989,7 +989,7 @@ mod moved_display {
         for seq in [5, 10] {
             assert_eq!(click(&mut s, seq), lands("556.5"), "frame {seq}");
         }
-        for seq in [11, 20] {
+        for seq in [11, 132] {
             assert_eq!(click(&mut s, seq), refused("stale_target"), "frame {seq}");
         }
     }
@@ -1045,6 +1045,21 @@ mod moved_display {
         *s.windows.borrow_mut() = vec![WINDOW];
         assert_eq!(s.run(first, &["click 640 400"])[0]["ok"], true);
         assert_eq!(s.run(after, &["click 640 400"])[0]["error"], "stale_target");
+    }
+
+    #[test]
+    fn a_line_planned_40_frames_ago_still_runs_once() {
+        // A frame goes out every second, so that is a model that took 40 s.
+        for line in ["click 640 400", "press tab"] {
+            let mut s = session(Mode::Background, true);
+            let seq = s.frame();
+            for _ in 0..40 {
+                s.frame();
+            }
+            assert_eq!(s.run(seq, &[line])[0]["ok"], true, "{line}");
+            let once = if line == "press tab" { 2 } else { 3 };
+            assert_eq!(s.posted().len(), once, "{line}");
+        }
     }
 
     #[test]
