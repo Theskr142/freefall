@@ -627,7 +627,8 @@ def test_any_other_tool_stops_the_step_and_interrupts_codex(item):
         await asyncio.sleep(0.05)  # let the fire-and-forget interrupt go out
 
     _, t = run_memory(turn, consume)
-    assert {"method": "turn/interrupt", "id": t.sent[-1]["id"], "params": {"threadId": "T", "turnId": "U"}} in t.sent
+    interrupts = [m["params"] for m in t.sent if m.get("method") == "turn/interrupt"]
+    assert interrupts == [{"threadId": "T", "turnId": "U"}]
 
 
 def test_approval_requests_are_cancelled():

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import json
 import os
 import re
@@ -929,17 +930,26 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
             client.unsubscribe(thread_id)
-            if turn_id and not finished and not client.closed:
-                # Stopped (Esc twice, a new utterance, an error): stop Codex too.
+            if not client.closed:
                 # Fire and forget, so cancellation is never held up.
                 try:
-                    task = asyncio.ensure_future(
-                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
-                    )
+                    task = asyncio.ensure_future(self._let_go(client, thread_id, "" if finished else turn_id))
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()
+
+    @staticmethod
+    async def _let_go(client: CodexClient, thread_id: str, running_turn: str) -> None:
+        """Stop a turn that still runs (Esc twice, a new utterance, an error),
+        then unsubscribe: Codex keeps every thread this connection follows in
+        memory, with its screenshot, and the connection lasts as long as the
+        brain. A Codex that does not know the request refuses it, and nothing
+        changes."""
+        if running_turn:
+            with contextlib.suppress(ProviderError):
+                await client.request("turn/interrupt", {"threadId": thread_id, "turnId": running_turn}, timeout=5)
+        await client.request("thread/unsubscribe", {"threadId": thread_id}, timeout=5)
 
     @staticmethod
     async def _deny(client: CodexClient, msg: dict) -> None:
