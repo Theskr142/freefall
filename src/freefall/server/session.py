@@ -1571,6 +1571,7 @@ class Session:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
                             b = self.planning = self.brain(planning=True)
+                            b.acted_before = True
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)

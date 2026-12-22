@@ -666,6 +666,8 @@ class Brain:
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
+        self.acted_before = False  # a saved routine already acted for this request (server/routines.py)
+        self._acted = False  # an action line other than a scroll went to the computer in this run
         self.draw_budget = draw.DrawBudget()
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
@@ -1795,6 +1797,7 @@ class Brain:
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
             self._dispatched_this_turn = True
+            self._acted = self._acted or cmd.verb != "scroll"
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.posted_client_t is not None:
@@ -2707,6 +2710,18 @@ class Brain:
         right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
         return (right - left) * (bottom - top) < limit
 
+    def _only_said(self, told: bool) -> bool:
+        """This run changed nothing on the computer (a scroll only looks), and
+        this turn only said something and wrote done: most likely the answer
+        to a question, which no screenshot can show. `told`: an earlier turn
+        was such a turn, and the model was asked not to say it again."""
+        return (
+            not self._acted
+            and not self._refused_turn
+            and self._turn_verbs <= {"say", "note", "task", "done"}
+            and ("say" in self._turn_verbs or told)
+        )
+
     async def _replan_watch(self, base: Frame) -> None:
         """Check for unexpected changes since the frame shown to the planner."""
         checked: Frame | None = base
@@ -3126,6 +3141,8 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        self._acted = self.acted_before
+        said_told = False  # the model only said something and wrote done, and was asked if that was an answer
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -3347,6 +3364,28 @@ class Brain:
                     self._turn_mutated = False
                     continue
                 result.verified_p = p
+                unsure = (
+                    self.cfg.verify_done
+                    and not self.cfg.dry_run
+                    and (p is None or p == 0.5 or p < self.cfg.done_threshold)
+                )
+                if unsure and not self._verify_held and self._only_said(said_told):
+                    if said_told or turn >= self.cfg.max_turns:
+                        # The user heard it. Another turn would only say it
+                        # again, so this ends like a turn that said something
+                        # without done: no failure, and no claim that
+                        # something was done.
+                        result.status, result.summary = "asked", self.said[-1]
+                        self._log("asked", turn=turn, said=self.said[-1])
+                        break
+                    said_told = True
+                    self.feedback.append(
+                        "You wrote done, but nothing was changed on the computer for this task and the screen does "
+                        "not confirm it. If the user only asked something and you answered it, write done alone and "
+                        "do not say it again. Otherwise do the task now."
+                    )
+                    self._done_summary = None
+                    continue
                 if self.cfg.verify_done and not self.cfg.dry_run and (p is None or p == 0.5):
                     # The action may have succeeded. Don't repeat it just because the decider can't tell.
                     result.status, result.summary = "unverified", summary
