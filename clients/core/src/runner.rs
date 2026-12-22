@@ -681,12 +681,18 @@ fn wait_for_task<T: Transport>(
     output: &mut impl FnMut(String),
     spoken: bool,
 ) -> Result<(), String> {
+    // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
+    const REPAINT: Duration = Duration::from_millis(250);
+    const PERIOD: Duration = Duration::from_secs(1);
+    let mut response: Option<Duration> = None;
     // After talking a fresh frame goes out at once, not a second later.
+    let mut regular = if spoken { Duration::ZERO } else { PERIOD };
     let mut last_frame = (!spoken).then_some(Duration::ZERO);
     let mut title = String::new();
     let mut label = String::new();
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -694,7 +700,16 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        // Coalesce a burst after its latest action. Let the regular check wait
+        // at most one repaint, and never capture two frames back to back.
+        let due = |response: Option<Duration>| {
+            response
+                .unwrap_or(regular)
+                .min(regular.saturating_add(REPAINT))
+                .max(last_frame.map_or(Duration::ZERO, |t| t.saturating_add(REPAINT)))
+        };
+        let timeout = remaining.min(due(response).saturating_sub(now));
+        let event = c.pump(timeout.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -732,9 +747,30 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if last_frame.is_none_or(|t| now.saturating_sub(t) >= Duration::from_secs(1)) {
+        let actions = c.take_background_actions();
+        if actions != 0 {
+            // In a burst the first visible change can belong to the preceding
+            // command. Give the last one a second frame interval to show up.
+            let delay = if actions > 1 || response.is_some() {
+                REPAINT * 2
+            } else {
+                REPAINT
+            };
+            response = Some(now.saturating_add(delay));
+        }
+        if now >= due(response) {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
             c.capture_once()?;
-            last_frame = Some(elapsed());
+            // A regular capture may have preceded the last action's repaint.
+            response = response.filter(|at| *at > now);
+            let sent = elapsed();
+            last_frame = Some(sent);
+            if now >= regular {
+                regular = sent.saturating_add(PERIOD);
+            }
         }
     }
     Err(TASK_TIMEOUT.into())
@@ -743,6 +779,7 @@ fn wait_for_task<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::{UserEvent, UserEventKind};
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
@@ -1204,6 +1241,178 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    fn frame_times(mode: Mode, batches: &[(u64, &[&str])], done: u64) -> Vec<u128> {
+        frame_times_with(mode, batches, done, &[])
+    }
+
+    // A transport on the runner's clock. A read advances to the next event
+    // or its timeout, so a second of idle time needs no wall-clock sleep.
+    // The user monitor reports each scripted input once the clock reaches it.
+    fn frame_times_with(mode: Mode, batches: &[(u64, &[&str])], done: u64, user: &[(u64, UserEventKind)]) -> Vec<u128> {
+        use crate::privacy::AxNode;
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+
+        struct Script<'a> {
+            now: Rc<Cell<Duration>>,
+            events: VecDeque<(Duration, String)>,
+            frames: &'a mut Vec<u128>,
+        }
+        impl Transport for Script<'_> {
+            fn send_text(&mut self, _: String) -> Result<(), String> {
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.push(self.now.get().as_millis());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                let until = self.now.get() + timeout;
+                if self.events.front().is_some_and(|(at, _)| *at <= until) {
+                    let (at, event) = self.events.pop_front().unwrap();
+                    self.now.set(at);
+                    return Ok(Some(Incoming::Text(event)));
+                }
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let mut frames = Vec::new();
+        let mut events = VecDeque::new();
+        let mut queue = |ms, kind, data| {
+            let event = encode(kind, Some("s_1"), 0.0, events.len() as u64 + 1, &data);
+            events.push_back((Duration::from_millis(ms), event));
+        };
+        queue(0, ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"}));
+        for (ms, lines) in batches {
+            let cmds: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let mut cmd = json!({"cmd_id":format!("c_{ms}_{i}"), "line":line, "frame_seq":1});
+                    if *line == "press #1" {
+                        cmd["element"] = json!({"table":"t1", "n":1});
+                    }
+                    cmd
+                })
+                .collect();
+            queue(*ms, ev::COMMANDS, json!({"cmds":cmds}));
+        }
+        queue(
+            done,
+            ev::TASK_UPDATED,
+            json!({"task_id":1, "state":"done", "title":"test"}),
+        );
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        h.tree.borrow_mut().push(AxNode {
+            role: "button".into(),
+            title: Some("Test".into()),
+            owner: Some(FAKE_TARGET),
+            rect: [30, 30, 100, 50],
+            enabled: true,
+            ..Default::default()
+        });
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = mode;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let t = Script {
+            now: now.clone(),
+            events,
+            frames: &mut frames,
+        };
+        let mut c = Client::new(cfg, t, backends);
+        let (clock, mut inputs) = (now.clone(), user.to_vec());
+        c.set_user_monitor(Box::new(move || {
+            let reached = inputs
+                .iter()
+                .take_while(|(ms, _)| clock.get() >= Duration::from_millis(*ms))
+                .count();
+            let event = |(ms, kind): (u64, UserEventKind)| UserEvent {
+                kind,
+                tag: 0,
+                t: ms as f64 / 1000.0,
+            };
+            inputs.drain(..reached).map(event).collect()
+        }));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false).unwrap();
+        drop(c);
+        frames
+    }
+
+    #[test]
+    fn background_refresh_follows_the_last_action_and_keeps_the_regular_check() {
+        let run = |batches: &[(u64, &[&str])]| frame_times(Mode::Background, batches, 1150);
+        assert_eq!(run(&[(50, &["click 44 44", "done", "invalid"])]), [0, 300, 1000]);
+        assert_eq!(run(&[(50, &["press #1"])]), [0, 300, 1000]);
+        assert_eq!(run(&[(0, &["press tab"]), (50, &["press #1"])]), [0, 550, 1000]);
+        assert_eq!(run(&[(50, &["press #1", "press tab"])]), [0, 550, 1000]);
+        assert_eq!(run(&[(850, &["press tab"])]), [0, 1100]);
+        // A sustained burst cannot starve the regular check. Its last post
+        // still gets a chance to repaint if that check fires a millisecond later.
+        let burst: &[(u64, &[&str])] = &[(990, &["press x"]), (1190, &["press y"]), (1249, &["press z"])];
+        assert_eq!(frame_times(Mode::Background, burst, 1800), [0, 1250, 1749]);
+    }
+
+    #[test]
+    fn esc_twice_before_the_early_frame_stops_without_capturing_it() {
+        // The click at 50 ms asks for a frame at 300 ms. The last poll before
+        // that read is at 250 ms, so only the check before the capture sees
+        // Esc twice at 260 and 270 ms.
+        let click: &[(u64, &[&str])] = &[(50, &["click 44 44"])];
+        let esc = UserEventKind::KeyDown { escape: true };
+        assert_eq!(
+            frame_times_with(Mode::Background, click, 1150, &[(260, esc), (270, esc)]),
+            [0]
+        );
+        // Background never hands control to the user, so a click of theirs in
+        // the same window keeps the frame. Without input the run is unchanged.
+        let own = [(260, UserEventKind::MouseDown), (270, UserEventKind::MouseUp)];
+        assert_eq!(frame_times_with(Mode::Background, click, 1150, &own), [0, 300, 1000]);
+        assert_eq!(frame_times(Mode::Background, click, 1150), [0, 300, 1000]);
+    }
+
+    #[test]
+    fn an_action_after_a_late_regular_check_still_waits_one_repaint() {
+        // Actions 100 ms apart ask for a frame at 1400 ms, past the regular
+        // check's last chance at 1250 ms. That check runs first, and the next
+        // frame keeps one repaint after it.
+        let pair: &[(u64, &[&str])] = &[(800, &["press x"]), (900, &["press y"])];
+        let frames = frame_times(Mode::Background, pair, 1600);
+        assert_eq!(frames, [0, 1250, 1500]);
+        assert!(frames.windows(2).all(|w| w[1] - w[0] >= 250), "{frames:?}");
+    }
+
+    #[test]
+    fn no_extra_frame_for_finished_refused_or_simulated_actions() {
+        let click = &[(0, &["click 44 44"][..])];
+        assert_eq!(frame_times(Mode::Background, click, 250), [0]);
+        for mode in [Mode::DryRun, Mode::Guide] {
+            assert_eq!(frame_times(mode, click, 1100), [0, 1000]);
+        }
+        let lines = &[
+            "invalid",
+            "click -1 -1",
+            "move 5 5",
+            "scroll 5 5 0 0",
+            "release all",
+            "wait 5",
+            "done",
+        ];
+        assert_eq!(frame_times(Mode::Background, &[(0, lines)], 1100), [0, 1000]);
     }
 
     #[test]
