@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import sys
+import time
 from datetime import datetime
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
@@ -404,7 +406,21 @@ _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Su
 
 def local_now() -> datetime:
     """The date and time on the computer that runs the brain, usually the user's own PC."""
+    read_time_zone()
     return datetime.now()
+
+
+def read_time_zone() -> None:
+    """Python reads the time zone once and keeps it. A brain that started
+    before a trip would go on telling the time at home."""
+    if sys.platform == "win32":
+        import ctypes
+
+        # PyDLL holds the interpreter lock, so no other Python thread reads the
+        # clock meanwhile. It takes a few microseconds.
+        ctypes.PyDLL("ucrtbase")._tzset()
+    else:
+        time.tzset()
 
 
 def build_context(
