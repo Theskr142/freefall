@@ -58,6 +58,28 @@ on one side and not here fails the tests.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
+- A client may take a spoken answer to `confirm.request` (capability
+  `voice.answer`): read the question out, wait 300 ms, open the microphone and
+  send `confirm.listen`, then the audio. The brain finds a clear yes, no or
+  stop and closes the question itself. A `say` meanwhile: read it out with the
+  microphone closed (`input.audio.end`), then listen again. Close the
+  microphone when the question closes, and for good after the error
+  `voice_answer`: there is no speech model here, so the answer is typed.
+- `confirm.request` says in `about` what the question is about. `other` is
+  anything not known to be one of the rest.
+- With the capability `send.asked` (only from the app that started the brain,
+  on Windows, in Background in one app) a request that is itself the order,
+  such as "text Sarah that I am late", needs no yes for that one send. Its
+  `confirm.request` has `goes_ahead_s`: once the user can see it, or has heard
+  it, the client counts these seconds down, shows how to stop it, and then
+  answers yes by itself. A client that cannot show it does not answer.
+  When the user typed or said anything else meanwhile, or the app changed, the
+  brain asks once more about the same command, without `goes_ahead_s`. What does
+  not match the request word for word is asked about as always
+  (src/freefall/safety/order.py).
+- A question about a send ends with the text that would go out, in quotes after
+  a colon, where the app shows it. A client that runs the line after a yes
+  first checks that the box still holds those words.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 

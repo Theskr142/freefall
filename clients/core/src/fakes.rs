@@ -86,9 +86,35 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// The element that gets the keys.
+    pub focused: Rc<RefCell<Option<String>>>,
+    /// Text the tree has no room for, after the boxes' values.
+    pub more_text: Rc<RefCell<String>>,
+    /// The app shows more than can be read.
+    pub cut: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn typed(&mut self) -> Result<Vec<String>, String> {
+        fn walk(nodes: &[AxNode], out: &mut Vec<String>) {
+            for n in nodes.iter().filter(|n| !n.secure) {
+                if matches!(n.role.as_str(), "field" | "combobox" | "document") {
+                    out.push(n.value.clone().unwrap_or_default());
+                }
+                walk(&n.children, out);
+            }
+        }
+        if *self.cut.borrow() {
+            return Err("only a part was read".into());
+        }
+        let mut out = Vec::new();
+        walk(&self.tree.borrow(), &mut out);
+        out.push(self.more_text.borrow().clone());
+        Ok(out)
+    }
+    fn focused(&mut self, _target: TargetBinding, _control: i64) -> Option<String> {
+        self.focused.borrow().clone()
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         Ok(self.tree.borrow().clone())
@@ -117,6 +143,8 @@ pub struct FakeInput {
     pub fail_after: Rc<RefCell<Option<usize>>>,
     /// The windows numbered lines acted in.
     pub acted_in: Rc<RefCell<Vec<i64>>>,
+    /// What `focus` reports.
+    pub focus: Rc<RefCell<Option<i64>>>,
 }
 
 impl Input for FakeInput {
@@ -125,6 +153,9 @@ impl Input for FakeInput {
     }
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn focus(&self, _target: TargetBinding) -> Option<i64> {
+        *self.focus.borrow()
     }
     fn post(
         &mut self,
@@ -198,6 +229,10 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub acted_in: Rc<RefCell<Vec<i64>>>,
+    pub focus: Rc<RefCell<Option<i64>>>,
+    pub focused: Rc<RefCell<Option<String>>>,
+    pub more_text: Rc<RefCell<String>>,
+    pub cut: Rc<RefCell<bool>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -228,6 +263,10 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         acted_in: input.acted_in.clone(),
+        focus: input.focus.clone(),
+        focused: ax.focused.clone(),
+        more_text: ax.more_text.clone(),
+        cut: ax.cut.clone(),
         alive: probe.alive.clone(),
     };
     (

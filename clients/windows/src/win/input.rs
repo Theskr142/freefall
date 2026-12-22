@@ -338,6 +338,11 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+fn works_in(used: &mut Vec<isize>, main: isize) {
+    used.retain(|w| *w != main);
+    used.push(main);
+}
+
 impl WinInput {
     pub fn new(target: Option<TargetBinding>) -> Self {
         let mut input = Self::default();
@@ -349,27 +354,29 @@ impl WinInput {
         input
     }
 
-    /// The control the next keys go to. A window that opened since the last
-    /// action and took the keyboard belongs to the task now.
-    fn keys_go_to(&mut self, target: TargetBinding) -> Result<HWND, String> {
+    /// `used`, with each window that opened since the last action and took the
+    /// keyboard: it belongs to the task now.
+    fn task_windows(&self, target: TargetBinding) -> Vec<isize> {
+        let mut used = self.used.clone();
         let mut titled = on_screen(target);
         titled.retain(|(h, _)| has_title_bar(*h) && is_active(*h));
         for main in winlist::opened(&titled, &self.seen) {
-            self.works_in(main);
+            works_in(&mut used, main);
         }
-        self.before_action(target);
-        focus_window(target, &self.used, self.clicked)
+        used
     }
 
-    fn works_in(&mut self, main: isize) {
-        self.used.retain(|w| *w != main);
-        self.used.push(main);
+    /// The control the next keys go to.
+    fn keys_go_to(&mut self, target: TargetBinding) -> Result<HWND, String> {
+        self.used = self.task_windows(target);
+        self.before_action(target);
+        focus_window(target, &self.used, self.clicked)
     }
 
     /// Freefall clicked or typed in this control: the next keys go there.
     fn uses(&mut self, h: HWND) {
         self.clicked = h.0 as isize;
-        self.works_in(main_window(self.clicked));
+        works_in(&mut self.used, main_window(self.clicked));
     }
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
@@ -438,6 +445,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn focus(&self, target: TargetBinding) -> Option<i64> {
+        let used = self.task_windows(target);
+        focus_window(target, &used, self.clicked).ok().map(|h| h.0 as i64)
+    }
     fn name(&self) -> &'static str {
         "win32"
     }

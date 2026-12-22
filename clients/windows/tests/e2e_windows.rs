@@ -1180,6 +1180,57 @@ fn background_keys_reach_a_window_the_task_opened() {
     }
 }
 
+#[test]
+fn the_look_before_an_approved_command_reads_whole_texts_and_who_gets_the_keys() {
+    if !enabled() {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
+    use windows::core::w;
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let (region, size) = ([120.0, 120.0, 440.0, 200.0], [440, 200]);
+
+    // One text: the Name box, all of it. The password box is not even named.
+    let tree = b.ax.tree(target, region, size).unwrap();
+    assert_eq!(b.ax.typed(), Ok(vec![String::new()]));
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let field = table.iter().find(|e| e.role == "field").unwrap();
+    let long = "late ".repeat(100) + "end";
+    b.ax.act(target, field, &AxAction::Insert(long.clone())).unwrap();
+    b.ax.tree(target, region, size).unwrap();
+    assert_eq!(b.ax.typed(), Ok(vec![long]));
+
+    // Each classic control answers for itself, also in the background.
+    // SAFETY: window lookups only.
+    let (name, button) = unsafe {
+        let top = FindWindowW(w!("FreefallFixture"), None).unwrap();
+        let child = |class| FindWindowExW(Some(top), None, class, None).unwrap().0 as i64;
+        (child(w!("EDIT")), child(w!("BUTTON")))
+    };
+    let on_name = b.ax.focused(target, name).expect("the Name box");
+    assert_eq!(b.ax.focused(target, name), Some(on_name.clone()));
+    let on_button = b.ax.focused(target, button).expect("the button");
+    assert!(on_button.contains("Press me"), "{on_button}");
+    assert_ne!(on_name, on_button);
+    // Another process is never asked.
+    let other = TargetBinding {
+        pid: std::process::id(),
+        start_time: 1,
+    };
+    assert_eq!(b.ax.focused(other, name), None);
+}
+
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);
 /// this drives the real input backend directly on the runner's desktop.
 #[test]
@@ -1262,6 +1313,43 @@ fn the_microphone_delivers_24_khz_mono_in_real_time() {
     eprintln!("mic e2e: {samples} samples in {:?}", start.elapsed());
     // About one second's worth, give or take the device period.
     assert!((18_000..=33_000).contains(&samples), "{samples}");
+}
+
+/// Windows' voice reads a line and says when it is done, or why it cannot.
+/// The run opens the microphone only after that.
+#[test]
+fn the_voice_reads_a_line_and_ends() {
+    use freefall_client_core::spoken::Reader;
+
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut voice = win::speak::Voice::default();
+    assert_eq!(voice.reading(), Ok(false), "nothing to say yet");
+    for text in ["Okay?", "<b>Okay?"] {
+        let start = Instant::now();
+        let mut ended = voice.read(text).map(|()| true);
+        while ended == Ok(true) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the voice did not end");
+            std::thread::sleep(Duration::from_millis(20));
+            ended = voice.reading();
+        }
+        // A runner without a speaker or a voice: it has to say so.
+        eprintln!("voice e2e: {ended:?} after {:?}", start.elapsed());
+    }
+    let long = "This line is stopped long before its end. ".repeat(20);
+    if voice.read(&long).is_ok() {
+        // Still speaking, or it says that nobody can hear it: with `false` here
+        // the microphone would open into the question.
+        assert_ne!(voice.reading(), Ok(false), "it has only just begun");
+        voice.hush();
+        let start = Instant::now();
+        while voice.reading() == Ok(true) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the voice did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// The default speaker takes the Live model's voice (a near-silent tone here).

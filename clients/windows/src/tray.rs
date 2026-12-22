@@ -49,7 +49,15 @@ pub struct Request {
     /// Live only: the Live model (empty: the brain's default) and whether it speaks.
     pub live_provider: String,
     pub speak: bool,
+    /// The user turned the question window on, and the brain is the tray's own.
+    pub asks: bool,
 }
+
+/// The client's own flag for the tray's question window (`crate::question`).
+pub const TRAY_ASKS: &str = "--tray-asks";
+
+/// The check box in Settings. Off until the user turns it on.
+pub const ASKS_LABEL: &str = "Background: send what I asked it to send, and ask me about other steps that need a yes";
 
 /// How long a run may last: a typed or spoken task, or a Live session.
 pub const TASK_SECONDS: u32 = 300;
@@ -228,7 +236,8 @@ pub fn check_provider(spec: &str) -> Result<String, String> {
 /// The client's arguments for one request, once the user said yes to the
 /// recipients in the tray's dialog: `--yes` carries that answer. Drive is
 /// refused in this build. Confirmations are denied, as in the headless
-/// client.
+/// client, unless the user turned the question window on: then a Background
+/// task asks there.
 pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
     if r.mode == "drive" {
         return Err("Drive is off in this build.".into());
@@ -269,6 +278,9 @@ pub fn client_args(brain: &str, r: &Request) -> Result<Vec<String>, String> {
         args.extend(["--private".into(), private.trim_end_matches(".exe").into()]);
     }
     args.extend(["--seconds".into(), seconds.to_string(), "--yes".into()]);
+    if r.asks && r.mode == "background" && r.kind != Kind::Live {
+        args.push(TRAY_ASKS.into());
+    }
     Ok(args)
 }
 
@@ -289,13 +301,18 @@ const SHARED_WITH: &str = "with the brain on this computer while it runs.";
 
 /// The question the tray asks before a run sends anything. `unverified`:
 /// the tray did not start the brain, so nothing proves who receives it.
-pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool) -> String {
+/// `asks`: the task may ask in the question window, which listens too.
+pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool, asks: bool) -> String {
     let screen = if private.trim().is_empty() {
         "your full screen (display 1)".to_string()
     } else {
         format!("only the windows of {} (Private mode)", private.trim())
     };
     let what = match kind {
+        Kind::Text if asks => format!("{screen}, your microphone while it waits for your answer to a question,"),
+        Kind::Talk if asks => format!(
+            "{screen}, your microphone until you press Talk again and while it waits for your answer to a question,"
+        ),
         Kind::Text => screen,
         Kind::Talk => format!("{screen}, your microphone until you press Talk again,"),
         Kind::Live => format!("{screen}, your microphone until you stop Live,"),
@@ -316,6 +333,18 @@ pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified:
 pub fn also_earlier(question: &str) -> String {
     question.replacen(SHARED_WITH, &format!("{SHARED_WITH} {}", crate::follow_up::NOTICE), 1)
 }
+
+/// The status while the question window is open.
+pub const ASKS_STATUS: &str = "Freefall asks you something: answer in its window, or say it.";
+
+/// The status when the app changed after the yes.
+pub const CHANGED_STATUS: &str = "The app changed, so nothing was done yet. Freefall looks again.";
+
+/// The status when the step did not finish after the yes.
+pub const FAILED_STATUS: &str = "That step did not finish.";
+
+/// The notice about a step only the person can do. The log says which.
+pub const DO_IT_YOURSELF: &str = "Freefall needs you to do a step yourself. Click to read which.";
 
 /// The status once the user said yes. The client still connects and opens the
 /// microphone, and hears nothing before that.
@@ -359,6 +388,17 @@ pub fn live_path(app_data: &Path) -> PathBuf {
 pub fn stt_path(app_data: &Path) -> PathBuf {
     app_data.join("Freefall").join("tray-stt.txt")
 }
+
+/// "on" once the user turned the question window on; anything else is off.
+pub fn asks_path(app_data: &Path) -> PathBuf {
+    app_data.join("Freefall").join("tray-questions.txt")
+}
+
+pub const ASKS_ON: &str = "on";
+
+/// The log when the question window is on and the brain is not the tray's own.
+pub const ASKS_NOT_HERE: &str = "This task cannot ask you anything: Freefall did not start the brain it runs on. \
+     A step that needs your yes is not done.";
 
 /// The saved Settings a brain this tray starts is given: the planner and the
 /// push-to-talk speech-to-text, as its arguments (the keys go in its
@@ -882,6 +922,7 @@ mod tests {
             private: private.into(),
             live_provider: String::new(),
             speak: false,
+            asks: false,
         }
     }
 
@@ -910,6 +951,27 @@ mod tests {
                 .unwrap_err()
                 .contains("one app")
         );
+    }
+
+    #[test]
+    fn only_a_background_task_asks_and_only_once_it_was_turned_on() {
+        let asks = |kind, mode, on| {
+            let mut r = req(kind, "t", mode, "notepad");
+            r.asks = on;
+            client_args("ws://b", &r).unwrap().iter().any(|a| a == TRAY_ASKS)
+        };
+        for kind in [Kind::Text, Kind::Talk] {
+            assert!(asks(kind, "background", true), "{kind:?}");
+            assert!(!asks(kind, "background", false), "{kind:?}");
+            assert!(!asks(kind, "guide", true) && !asks(kind, "dry-run", true), "{kind:?}");
+        }
+        assert!(!asks(Kind::Live, "background", true));
+        // The client takes what the tray gives it.
+        let mut r = req(Kind::Text, "t", "background", "notepad");
+        r.asks = true;
+        let args = freefall_client_core::runner::parse_args(&client_args("ws://b", &r).unwrap()).unwrap();
+        assert!(args.sends_as_asked && args.ask_aloud);
+        assert!(asks_path(Path::new("C:/A")).ends_with("Freefall/tray-questions.txt"));
     }
 
     #[test]
@@ -948,13 +1010,22 @@ mod tests {
         let r = recipients(out).unwrap();
         assert!(r.contains("Anthropic"));
         assert_eq!(recipients("connected"), None);
-        let q = consent_question(&r, "", Kind::Text, false);
+        let q = consent_question(&r, "", Kind::Text, false, false);
         assert!(q.contains("full screen") && q.contains("Anthropic") && q.contains("Esc twice"));
-        assert!(consent_question(&r, "notepad", Kind::Text, false).contains("only the windows of notepad"));
-        assert!(consent_question(&r, "", Kind::Talk, false).contains("your microphone until you press Talk again"));
-        assert!(consent_question(&r, "", Kind::Live, false).contains("your microphone until you stop Live"));
+        assert!(consent_question(&r, "notepad", Kind::Text, false, false).contains("only the windows of notepad"));
+        assert!(
+            consent_question(&r, "", Kind::Talk, false, false).contains("your microphone until you press Talk again")
+        );
+        assert!(consent_question(&r, "", Kind::Live, false, false).contains("your microphone until you stop Live"));
         assert!(!q.contains(UNVERIFIED_BRAIN));
-        assert!(consent_question(&r, "", Kind::Text, true).starts_with(UNVERIFIED_BRAIN));
+        for (kind, both) in [(Kind::Text, ""), (Kind::Talk, "until you press Talk again and ")] {
+            let q = consent_question(&r, "notepad", kind, false, true);
+            assert!(
+                q.contains(&format!("your microphone {both}while it waits for your answer")),
+                "{q}"
+            );
+        }
+        assert!(consent_question(&r, "", Kind::Text, true, false).starts_with(UNVERIFIED_BRAIN));
         let more = also_earlier(&q);
         let at = |text: &str| more.find(text).unwrap();
         assert!(at("while it runs.") < at(crate::follow_up::NOTICE) && at(crate::follow_up::NOTICE) < at("Anthropic"));

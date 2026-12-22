@@ -51,10 +51,11 @@ mod app {
     use freefall_windows::brain::{self, StartedBrain};
     use freefall_windows::follow_up::{Conversation, FollowUps};
     use freefall_windows::open_app as opener;
+    use freefall_windows::question::{self, Act, Line, Question};
     use freefall_windows::runs::{Client, Runs, Start};
     use freefall_windows::starts::Brains;
     use freefall_windows::tray as t;
-    use freefall_windows::win::{apps, question};
+    use freefall_windows::win::{self, apps, ask_window};
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
@@ -99,6 +100,7 @@ mod app {
     /// The first app in "Open an app"; the others follow. The menu gives these
     /// back to `WM_TRAY`; as a WM_COMMAND from elsewhere they open nothing.
     const ID_APPS: usize = 300;
+    const ID_ANSWER: usize = 8;
     const ID_TEXT: usize = 101;
     const ID_MODE: usize = 102;
     const ID_PRIVATE: usize = 103;
@@ -111,10 +113,12 @@ mod app {
     const ID_LIVE_PROVIDER: usize = 204;
     const ID_LIVE_KEY: usize = 205;
     const ID_STT: usize = 206;
+    const ID_ASKS: usize = 207;
     /// t::TALK_KEY: Talk (press once to talk, again to send).
     const HOTKEY_TALK: i32 = 1;
     const TALK_KEYS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
     const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
     const ID_PROVIDER: usize = 201;
     const ID_KEY: usize = 202;
     const ID_SAVE: usize = 203;
@@ -126,6 +130,8 @@ mod app {
         /// What the brain start with this number came to.
         Brain(u64, Result<Ready, String>),
         Line(String),
+        /// A line about a question from the client of the request with this number.
+        Question(u64, String),
         Consent(Consent),
         /// The request with this number is over: its check got no answer.
         NoAnswer(u64),
@@ -189,6 +195,9 @@ mod app {
         tray: HWND,
         task: HWND,
         settings: HWND,
+        ask_window: HWND,
+        /// What the ask window shows.
+        question: Option<Question>,
         events: Receiver<Event>,
         send: Sender<Event>,
         brains: Brains<StartedBrain>,
@@ -530,6 +539,7 @@ mod app {
     /// the saved Settings is ready: a client must not find or start another in
     /// its place.
     fn brain_lost(app: &mut App, lost: t::Lost) {
+        close_question(app);
         stop_task(app);
         match app.brains.with(|b| b.recent(20)) {
             Some(lines) => {
@@ -726,7 +736,7 @@ mod app {
                             number,
                             conversation: Conversation::of(&mode, &planner, &who, &private, live, token.is_some()),
                             request,
-                            question: t::consent_question(&who, &private, kind, token.is_none()),
+                            question: t::consent_question(&who, &private, kind, token.is_none(), asks(&args)),
                             url,
                             token,
                             args,
@@ -748,6 +758,11 @@ mod app {
             runs.give_up(number);
             post(hwnd, Event::Done(number, t::End::NotStarted, done), &send);
         });
+    }
+
+    /// The client with these arguments has questions for the ask window.
+    fn asks(args: &[String]) -> bool {
+        args.iter().any(|a| a == t::TRAY_ASKS)
     }
 
     /// `before`: what the client may tell the brain about earlier requests.
@@ -776,8 +791,17 @@ mod app {
                             post(hwnd, Event::Line(l), &s2);
                         }
                     });
+                    // Only its own output has questions: what other programs
+                    // print may end up among the errors.
+                    let asks = asks(&c.args);
                     for l in BufReader::new(out).lines().map_while(Result::ok) {
-                        post(hwnd, Event::Line(l), &send);
+                        let about = asks && question::read(&l).is_some();
+                        let ev = if about {
+                            Event::Question(c.number, l)
+                        } else {
+                            Event::Line(l)
+                        };
+                        post(hwnd, ev, &send);
                     }
                     let _ = errs.join();
                     // Stop reaches the client until it has ended.
@@ -1160,10 +1184,23 @@ mod app {
             control(
                 hwnd,
                 w!("BUTTON"),
+                t::ASKS_LABEL,
+                WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                12,
+                282,
+                520,
+                20,
+                ID_ASKS,
+            );
+            let on = usize::from(asks_on());
+            SendMessageW(item(hwnd, ID_ASKS), BM_SETCHECK, Some(WPARAM(on)), Some(LPARAM(0)));
+            control(
+                hwnd,
+                w!("BUTTON"),
                 "Save and restart the brain",
                 WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
                 12,
-                286,
+                312,
                 220,
                 28,
                 ID_SAVE,
@@ -1171,12 +1208,15 @@ mod app {
         }
     }
 
-    fn menu(status: &str, talk: &str, running: bool, sign_in: bool, apps: &[String]) -> Option<HMENU> {
+    fn menu(status: &str, talk: &str, running: bool, asked: bool, sign_in: bool, apps: &[String]) -> Option<HMENU> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             let s = wide(status);
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, PCWSTR(s.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            if asked {
+                let _ = AppendMenuW(menu, MF_STRING, ID_ANSWER, w!("Answer the question..."));
+            }
             let _ = AppendMenuW(menu, MF_STRING, ID_TASK, w!("New task..."));
             let talk = wide(talk);
             let _ = AppendMenuW(menu, MF_STRING, ID_TALK, PCWSTR(talk.as_ptr()));
@@ -1226,7 +1266,7 @@ mod app {
         app.opening = true;
         let (hwnd, send) = (app.tray.0 as isize, app.send.clone());
         std::thread::spawn(move || {
-            let ask = |text: &str| Some(question::ask(text, &opener::Start::default()));
+            let ask = |text: &str| Some(win::question::ask(text, &opener::Start::default()));
             let said = opener::run(&name, &opener::added(), &apps::Real, ask);
             post(hwnd, Event::Opened(said), &send);
         });
@@ -1322,6 +1362,7 @@ mod app {
 
     /// The user's own Stop or Save: the end of that request needs no notice.
     fn user_stop(app: &mut App) {
+        close_question(app);
         app.stopped = app.request;
         app.follow_ups.stopped();
         stop_task(app);
@@ -1360,6 +1401,101 @@ mod app {
                 None => false,
             })
             .unwrap_or(false)
+    }
+
+    // ---- The ask window ----
+
+    fn asks_on() -> bool {
+        load(t::asks_path(&app_data())) == t::Saved::Text(t::ASKS_ON.into())
+    }
+
+    fn close_question(app: &mut App) {
+        if app.question.take().is_some() {
+            ask_window::hide(app.ask_window);
+        }
+    }
+
+    /// A line of the running client about a question.
+    fn on_question(app: &mut App, line: &str) {
+        append_log(app.task, &question::log(line));
+        let now = Instant::now();
+        let act = match (question::read(line), &mut app.question) {
+            (Some(Line::Opened { id, wait, text }), open) => {
+                let new = open.insert(Question::new(id, wait, text, now));
+                ask_window::show(app.ask_window, new);
+                return set_status(app, t::ASKS_STATUS);
+            }
+            (Some(Line::Told(_)), _) => return notice(app, t::DO_IT_YOURSELF),
+            // Nothing is on its way that Cancel could still stop.
+            (Some(Line::Changed(_)), _) => {
+                close_question(app);
+                return set_status(app, t::CHANGED_STATUS);
+            }
+            (Some(Line::Failed(_)), _) => {
+                close_question(app);
+                return set_status(app, t::FAILED_STATUS);
+            }
+            (Some(Line::Over), Some(q)) => {
+                q.over();
+                Act::Nothing
+            }
+            (Some(Line::Closed { id, yes }), Some(q)) => q.closed(id, yes == Some(true), now),
+            (Some(voice), Some(q)) => {
+                q.voice(&voice);
+                Act::Nothing
+            }
+            _ => return,
+        };
+        follow(app, act);
+    }
+
+    /// Every `question::TICK` while a question is open.
+    fn on_tick(app: &mut App) {
+        let sight = ask_window::sight(app.ask_window);
+        if let Some(act) = app.question.as_mut().map(|q| q.tick(sight, Instant::now())) {
+            follow(app, act);
+        }
+    }
+
+    /// One of its buttons; closing the window is a no.
+    fn on_answer(app: &mut App, yes: bool) {
+        if let Some(act) = app.question.as_mut().map(|q| q.press(yes, Instant::now())) {
+            follow(app, act);
+            if !yes {
+                question_over(app);
+            }
+        }
+    }
+
+    fn question_over(app: &mut App) {
+        if app.question.is_some() {
+            close_question(app);
+            set_status(app, t::started_status(t::Kind::Text));
+        }
+    }
+
+    fn follow(app: &mut App, act: Act) {
+        match act {
+            Act::Nothing => {}
+            Act::Tell(line) => {
+                if !tell_client(app, &line) {
+                    append_log(
+                        app.task,
+                        "Freefall could not pass your answer on, so it stops the task.",
+                    );
+                    close_question(app);
+                    stop_task(app);
+                }
+            }
+            Act::Stop => {
+                append_log(app.task, "Stopped. It may have been sent already: look in the app.");
+                user_stop(app);
+            }
+            Act::Close => question_over(app),
+        }
+        if let Some(q) = &app.question {
+            ask_window::refresh(app.ask_window, q);
+        }
     }
 
     fn set_buttons(app: &App) {
@@ -1424,11 +1560,16 @@ mod app {
             private: private.clone(),
             live_provider: live.text(),
             speak,
+            // Never a question from a brain that is not the tray's own.
+            asks: asks_on() && app.token.is_some(),
         };
         let args = match t::client_args(&url, &request) {
             Ok(a) => a,
             Err(e) => return nothing_started(app, &e),
         };
+        if mode == "background" && kind != t::Kind::Live && asks_on() && !request.asks {
+            append_log(app.task, t::ASKS_NOT_HERE);
+        }
         let Some(number) = app.runs.begin() else { return };
         app.request = number;
         append_log(
@@ -1476,10 +1617,12 @@ mod app {
             set_text(item(app.settings, ID_LIVE_KEY), "");
         }
         let stt = text_of(item(app.settings, ID_STT)).trim().to_string();
+        let asks = unsafe { SendMessageW(item(app.settings, ID_ASKS), BM_GETCHECK, None, None) }.0 == 1;
         for (path, value) in [
             (t::settings_path(&app_data()), spec.as_str()),
             (t::live_path(&app_data()), live.as_str()),
             (t::stt_path(&app_data()), stt.as_str()),
+            (t::asks_path(&app_data()), if asks { t::ASKS_ON } else { "" }),
         ] {
             save(path, value).map_err(|e| format!("Cannot save the settings: {e}"))?;
         }
@@ -1523,7 +1666,13 @@ mod app {
                 set_status(app, "No brain: see the log, fix Settings, then Save.");
                 show(app.task);
             }
-            // Only shown: confirmations are denied in this build.
+            // One that was stopped meanwhile asks nothing more.
+            Event::Question(number, line) => {
+                if number == app.request && app.runs.tell(|_| ()).is_some() {
+                    on_question(app, &line);
+                }
+            }
+            // Only shown: these lines ask for nothing.
             Event::Line(l) => {
                 app.follow_ups.line(&l, Instant::now());
                 append_log(app.task, &l);
@@ -1538,6 +1687,7 @@ mod app {
                 append_log(app.task, &s);
                 // The next request may already have its own buttons and status.
                 if number == app.request {
+                    close_question(app);
                     if number != app.stopped {
                         notice(app, t::end_notice(end));
                     }
@@ -1631,12 +1781,18 @@ mod app {
                 if what == WM_LBUTTONUP || what == NIN_BALLOONUSERCLICK {
                     with_app(|a| show(a.task));
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
-                    let (status, talk, running, apps) = with_app(|a| {
+                    let (status, talk, running, asked, apps) = with_app(|a| {
                         let apps = if a.opening { Vec::new() } else { a.apps.clone() };
-                        (a.status.clone(), talk_item(a), a.runs.busy(), apps)
+                        (
+                            a.status.clone(),
+                            talk_item(a),
+                            a.runs.busy(),
+                            a.question.is_some(),
+                            apps,
+                        )
                     })
                     .unwrap_or_default();
-                    let menu = menu(&status, &talk, running, starts_at_sign_in(), &apps);
+                    let menu = menu(&status, &talk, running, asked, starts_at_sign_in(), &apps);
                     let picked = menu.map_or(0, |menu| pick(hwnd, menu));
                     // By the list this menu showed: `App::apps` may be newer.
                     if let Some(name) = picked.checked_sub(ID_APPS).and_then(|n| apps.get(n)) {
@@ -1665,6 +1821,20 @@ mod app {
             }
             WM_COMMAND => {
                 let id = wp.0 & 0xFFFF;
+                if with_app(|a| a.ask_window == hwnd) == Some(true) {
+                    let button = match id {
+                        ask_window::ID_YES => Some(true),
+                        // Esc comes as IDCANCEL.
+                        ask_window::ID_NO => Some(false),
+                        _ if id == IDCANCEL.0 as usize => Some(false),
+                        _ => None,
+                    };
+                    // The high word says what happened to it: 0 is a press.
+                    if let Some(yes) = button.filter(|_| wp.0 >> 16 == 0) {
+                        with_app(|a| on_answer(a, yes));
+                    }
+                    return LRESULT(0);
+                }
                 if id == ID_SAVE {
                     if let Some((settings, Err(e))) = with_app(|a| (a.settings, on_save(a))) {
                         error_box_over(Some(settings), &e);
@@ -1678,6 +1848,7 @@ mod app {
                 with_app(|a| match id {
                     ID_TASK => show(a.task),
                     ID_SETTINGS => show(a.settings),
+                    ID_ANSWER if a.question.is_some() => ask_window::bring(a.ask_window),
                     ID_BRAIN_LOG => {
                         let lines = a.brains.with(|b| b.recent(40)).unwrap_or_default();
                         append_log(a.task, "--- brain log (last lines) ---");
@@ -1708,6 +1879,14 @@ mod app {
                     check_brain(a);
                     a.follow_ups.expire(Instant::now());
                 });
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                ask_window::power(wp, lp);
+                LRESULT(1)
+            }
+            WM_TIMER if wp.0 == ask_window::TIMER => {
+                with_app(on_tick);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ICON => {
@@ -1747,6 +1926,11 @@ mod app {
             }
             // The task and settings windows hide instead of closing.
             WM_CLOSE => {
+                with_app(|a| {
+                    if a.ask_window == hwnd {
+                        on_answer(a, false);
+                    }
+                });
                 let is_tray = is_tray(hwnd);
                 if is_tray {
                     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -1838,8 +2022,9 @@ mod app {
             let task = top_window(w!("FreefallTray"), w!("Freefall task"), 780, 440).map_err(|e| e.to_string())?;
             build_task(task);
             let settings =
-                top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 370).map_err(|e| e.to_string())?;
+                top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 396).map_err(|e| e.to_string())?;
             build_settings(settings);
+            let ask_window = ask_window::create(w!("FreefallTray")).map_err(|e| e.to_string())?;
             // An update closes the tray (`session_end`). Windows Installer
             // then starts it again with this argument, so the icon comes back
             // without a window. Only after an update: "Start when I sign in"
@@ -1863,6 +2048,8 @@ mod app {
                     tray,
                     task,
                     settings,
+                    ask_window,
+                    question: None,
                     events,
                     send,
                     brains: Brains::new(),
@@ -1910,7 +2097,10 @@ mod app {
                     continue;
                 }
                 // Tab between controls and Enter on Run in the task window.
-                if IsDialogMessageW(task, &msg).as_bool() || IsDialogMessageW(settings, &msg).as_bool() {
+                if [task, settings, ask_window]
+                    .iter()
+                    .any(|w| IsDialogMessageW(*w, &msg).as_bool())
+                {
                     continue;
                 }
                 let _ = TranslateMessage(&msg);
@@ -1995,8 +2185,8 @@ mod app {
         fn the_menu_lists_the_apps_it_can_open() {
             let entry = 5;
             let apps = ["Calculator", "Paint"].map(String::from);
-            let shown = menu("Ready", "Talk", false, false, &apps).unwrap();
-            let none = menu("Ready", "Talk", false, false, &[]).unwrap();
+            let shown = menu("Ready", "Talk", false, false, false, &apps).unwrap();
+            let none = menu("Ready", "Talk", false, false, false, &[]).unwrap();
             unsafe {
                 let list = GetSubMenu(shown, entry);
                 assert_eq!(GetMenuItemCount(Some(list)), 2);
@@ -2094,7 +2284,7 @@ mod app {
             /// start at sign-in or a click on the X. `act` gets the task window.
             /// Returns the log and whether that window is open now.
             fn with_a_closed_window(act: impl FnOnce(HWND)) -> (String, bool) {
-                let (tray, task, settings) = unsafe {
+                let (tray, task, settings, ask_window) = unsafe {
                     let class = WNDCLASSW {
                         lpfnWndProc: Some(wndproc),
                         hInstance: GetModuleHandleW(None).unwrap().into(),
@@ -2105,7 +2295,8 @@ mod app {
                     let window = || top_window(w!("FreefallTrayTest"), w!("Freefall test"), 780, 440).unwrap();
                     let (tray, task, settings) = (window(), window(), window());
                     build_task(task);
-                    (tray, task, settings)
+                    let ask_window = ask_window::create(w!("FreefallTrayTest")).unwrap();
+                    (tray, task, settings, ask_window)
                 };
                 let (send, events) = channel();
                 APP.with(|a| {
@@ -2113,6 +2304,8 @@ mod app {
                         tray,
                         task,
                         settings,
+                        ask_window,
+                        question: None,
                         events,
                         send,
                         brains: Brains::new(),
@@ -2139,7 +2332,7 @@ mod app {
                 act(task);
                 let result = (log_text(task), open());
                 APP.with(|a| drop(a.borrow_mut().take()));
-                for window in [task, settings, tray] {
+                for window in [task, settings, ask_window, tray] {
                     unsafe { DestroyWindow(window) }.unwrap();
                 }
                 result
@@ -2496,6 +2689,168 @@ mod app {
                         assert!(told.ends_with("Freefall answered: March or April?"));
                     });
                 });
+            }
+
+            /// A running request whose client writes down the first line it is told.
+            fn a_client_that_repeats(a: &mut App) -> BufReader<ChildStdout> {
+                a.request = a.runs.begin().unwrap();
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/d", "/v:on", "/c", "set /p x= & echo !x!"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let mut output = None;
+                let started = a.runs.run(a.request, || {
+                    let (process, out, _) = spawn(&mut cmd, true)?;
+                    output = Some(out);
+                    Ok(process)
+                });
+                assert!(matches!(started, Start::Started));
+                BufReader::new(output.unwrap())
+            }
+
+            /// Ask, let `act` answer, and return what the client was told.
+            /// The pointer waits in the other corner.
+            fn told_after(lines: &[&str], act: impl FnOnce(HWND)) -> String {
+                let mut told = String::new();
+                with_a_closed_window(|_| {
+                    unsafe { SetCursorPos(2, 2) }.unwrap();
+                    let (window, mut client) = with_app(|a| {
+                        let client = a_client_that_repeats(a);
+                        let number = a.request;
+                        for line in lines {
+                            on_event(a, Event::Question(number, line.to_string()));
+                        }
+                        (a.ask_window, client)
+                    })
+                    .unwrap();
+                    assert!(unsafe { IsWindowVisible(window) }.as_bool());
+                    act(window);
+                    // Nothing it was told ends it too.
+                    with_app(|a| a.runs.tell(|p| p.input = None));
+                    client.read_line(&mut told).unwrap();
+                });
+                told.trim().into()
+            }
+
+            /// Let the windows work until `done`, for this long at most.
+            fn work_until(seconds: u64, done: impl Fn() -> bool) -> bool {
+                let until = Instant::now() + std::time::Duration::from_secs(seconds);
+                let mut msg = MSG::default();
+                while Instant::now() < until {
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    if done() {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                false
+            }
+
+            fn heading() -> String {
+                with_app(|a| a.question.as_ref().map(|q| q.words().0))
+                    .flatten()
+                    .unwrap_or_default()
+            }
+
+            #[test]
+            fn a_question_leaves_the_keyboard_where_it_was_and_a_click_on_yes_answers() {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+                };
+                if !given_desktop() {
+                    return;
+                }
+                let front = || unsafe { GetForegroundWindow() };
+                let told = told_after(&["ask k_1 55 In \"Notes\": press #1"], |window| {
+                    let before = front();
+                    let yes = item(window, ask_window::ID_YES);
+                    let works = || unsafe { IsWindowEnabled(yes) }.as_bool();
+                    assert!(!works(), "a click on its way there is no yes");
+                    assert!(work_until(5, works), "{:?}", ask_window::sight(window));
+                    let mut at = RECT::default();
+                    unsafe {
+                        GetWindowRect(yes, &mut at).unwrap();
+                        SetCursorPos((at.left + at.right) / 2, (at.top + at.bottom) / 2).unwrap();
+                    }
+                    let press = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flag| INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dwFlags: flag,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                    assert_eq!(unsafe { SendInput(&press, size_of::<INPUT>() as i32) }, 2);
+                    assert!(work_until(5, || !works()), "the click was taken");
+                    assert_eq!(front(), before);
+                    assert_ne!(front(), window);
+                });
+                assert_eq!(told, "answer k_1 yes");
+            }
+
+            /// The person asked for this send. It goes by itself, and only while
+            /// they can see the window.
+            #[test]
+            fn a_send_waits_while_something_lies_over_its_window() {
+                if !given_desktop() {
+                    return;
+                }
+                let lines = ["goes k_1 55 1 In \"Dana\": Hi", "answer: microphone off"];
+                let told = told_after(&lines, |window| {
+                    let cover = unsafe {
+                        let mut at = RECT::default();
+                        GetWindowRect(window, &mut at).unwrap();
+                        // Not a STATIC: Windows looks through one of the same thread.
+                        CreateWindowExW(
+                            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                            w!("FreefallTrayTest"),
+                            w!(""),
+                            WS_POPUP | WS_VISIBLE,
+                            at.left + 60,
+                            at.top + 60,
+                            200,
+                            100,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    work_until(3, || false);
+                    assert!(heading().contains("Move it away"), "{}", heading());
+                    unsafe { DestroyWindow(cover) }.unwrap();
+                    let sent = || heading() == "Sending.";
+                    assert!(work_until(5, sent), "{:?} {}", ask_window::sight(window), heading());
+                });
+                assert_eq!(told, "answer k_1 yes");
+            }
+
+            #[test]
+            fn closing_the_question_or_esc_is_a_no_and_stop_takes_it_away() {
+                if !given_desktop() {
+                    return;
+                }
+                let send = |window, message, id: usize| unsafe {
+                    SendMessageW(window, message, Some(WPARAM(id)), Some(LPARAM(0)));
+                };
+                for (message, id) in [(WM_CLOSE, 0), (WM_COMMAND, IDCANCEL.0 as usize)] {
+                    let told = told_after(&["ask k_1 55 press #1"], |window| {
+                        send(window, message, id);
+                        assert!(!unsafe { IsWindowVisible(window) }.as_bool());
+                    });
+                    assert_eq!(told, "answer k_1 no");
+                }
+                let told = told_after(&["ask k_1 55 press #1"], |window| {
+                    send(with_app(|a| a.task).unwrap(), WM_COMMAND, ID_STOP);
+                    assert!(!unsafe { IsWindowVisible(window) }.as_bool());
+                });
+                assert_eq!(told, "");
             }
 
             /// Passes without the notices too: this always opened the window.

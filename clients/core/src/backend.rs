@@ -48,6 +48,19 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// The whole text of every box the last `tree` found, in its order: the
+    /// table cuts a long text and names no document's. Never a password's.
+    /// An error says why: not known, or that `tree` left something out.
+    fn typed(&mut self) -> Result<Vec<String>, String> {
+        Err("its text cannot be read here".into())
+    }
+    /// Which element in the control `Input::focus` named gets the keys, in
+    /// words that stay the same while it does: a browser draws every box and
+    /// button in one control. None: not known.
+    fn focused(&mut self, target: TargetBinding, control: i64) -> Option<String> {
+        let _ = (target, control);
+        None
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
@@ -71,6 +84,12 @@ pub trait Input {
     /// point of the screen. A backend that posts keys to one of the app's
     /// windows sends the next ones there.
     fn acted_in(&mut self, _window: i64, _at: (f64, f64)) {}
+    /// The control of `target` that gets its keys in Background mode, as a
+    /// number that stays the same while that control does. None: not known.
+    fn focus(&self, target: TargetBinding) -> Option<i64> {
+        let _ = target;
+        None
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.
