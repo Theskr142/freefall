@@ -336,6 +336,7 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
+    #[allow(clippy::too_many_arguments)] // what a node takes from the ones around it
     fn walk<'a>(
         n: &'a AxNode,
         binding: TargetBinding,
