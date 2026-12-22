@@ -668,9 +668,15 @@ class Session:
         if answer == "hint":
             await self.emit("say", text=HINTS[ear.kind])
             return
+        if answer != "yes":
+            self.order = None  # also when the question has just gone ahead by itself
         self.resolve(key, answer == "yes")
         if answer == "stop":
             await self.stop()
+
+    def speaking(self) -> bool:
+        """Somebody has said something, or just begun to, while the question is open."""
+        return self.ear is not None and bool(self.ear.pieces or self.ear.begun)
 
     def close_ear(self):
         task, self.ear, self.ear_task = self.ear_task, None, None
@@ -923,7 +929,7 @@ class Session:
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
                         self.resolve(current, r)
             case "confirm.reply":
-                if self.ear is not None and self.ear.pieces:
+                if self.speaking():
                     self.order = None  # they were saying something while it went ahead
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)

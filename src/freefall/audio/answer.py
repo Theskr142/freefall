@@ -129,6 +129,11 @@ class AnswerEar:
                 self.quiet = self.vad._silent_samples
         self.fed.set()
 
+    @property
+    def begun(self) -> bool:
+        """A sound has begun that may still turn out to be a word."""
+        return bool(self.vad._voiced_samples and not self.vad._active)
+
     async def answer(self) -> str:
         """ "yes", "no", "stop", or "hint" for a yes that does not say enough."""
         while True:
@@ -146,9 +151,7 @@ class AnswerEar:
 
     async def _last_word(self, piece: int, end: int) -> bool:
         # A sound that has just begun may be a "no": wait until it is a piece or gone.
-        while self.pieces == piece and (
-            self.heard - end < QUIET_AFTER_YES_S * self.rate or (self.vad._voiced_samples and not self.vad._active)
-        ):
+        while self.pieces == piece and (self.heard - end < QUIET_AFTER_YES_S * self.rate or self.begun):
             await self._more()
         return self.pieces == piece
 
