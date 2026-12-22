@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
-from ..commands import POINTER, Command, parse_line
+from ..commands import POINTER, Command, element_name, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
@@ -139,6 +139,10 @@ def words(text: str) -> list[str]:
             out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
         start = i + 1
     return out
+
+
+class SeveralFields(LookupError):
+    """A request that fits more than one text field. The text names them."""
 
 
 @dataclass
@@ -267,6 +271,9 @@ NOT = set(
 _NOT = re.compile(r"\w\wn['’]t\b|\bsans\b|しない\b|않음\b")
 
 
+_FIELD_WORD = re.compile(r"\s+(?:text\s+)?(?:field|box|input|bar)$", re.IGNORECASE)
+
+
 def refuses(text: str) -> bool:
     w = words(text)
     return bool(w[:1] in (["no"], ["undo"]) or NOT.intersection(w) or _NOT.search(text.casefold()))
@@ -373,6 +380,27 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if i >= len(group) or (not content and group[i].get("role") == "button"):
         return None  # On Windows "third button" would be Close
     return group[i], best
+
+
+def pick_field(target: str, fields: list[dict]) -> tuple[dict | None, list[dict]]:
+    """The text field a request names, and all of them when it names several
+    as well: "name" is both First name and Last name."""
+
+    def one(fit: list[dict]) -> tuple[dict | None, list[dict]]:
+        return (fit[0], []) if len(fit) == 1 else (None, fit)
+
+    fields = [c for c in fields if c.get("w", 1) > 0 and c.get("h", 1) > 0]
+    bare = _FIELD_WORD.sub("", target.strip())
+    if fit := [c for c in fields if 3 in (named_in(target, c), named_in(bare, c))]:
+        return one(fit)
+    said = [w for w in words(bare) if w not in STOP]
+    names = [set(words(" ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id")))) for c in fields]
+    if said and (fit := [c for c, name in zip(fields, names) if name.issuperset(said)]):
+        return one(fit)  # also "last name", which is no count here
+    if any(w in ORDINALS for w in said):  # "second address"
+        m = match_ax(target, fields)
+        return (m[0] if m else None), []
+    return one([c for c in fields if match_ax(target, [c])])
 
 
 class ProviderGrounder:
@@ -549,7 +577,7 @@ class Resolver:
     async def find(self, target: str, *, wait_s: float = 1.5, fields: bool = False) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
         then the grounder. `fields`: text fields only, and no guess, since
-        text in the wrong field is worse than none."""
+        text in the wrong field is worse than none (SeveralFields)."""
         # Only a genuinely blank description can skip all tiers. A symbol
         # or a name outside the tokenizer's vocabulary can still be visible.
         if not target.strip():
@@ -567,7 +595,12 @@ class Resolver:
                 break
             if fields:  # not the label or the button of the same name
                 cands = [c for c in cands if c.get("role") in TEXT_INPUTS]
-            m = match_ax(target, cands)
+                c, several = pick_field(target, cands)
+                if several:
+                    raise SeveralFields(", ".join(repr(element_name(c)[:40]) for c in several[:8]))
+                m = c and (c, 1.0)
+            else:
+                m = match_ax(target, cands)
             if m:
                 c, s = m
                 self.stats["ax"] += 1
