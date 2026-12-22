@@ -86,7 +86,9 @@ fn another_freefall(error: String) -> String {
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
-const KEEP_TABLES: usize = 8;
+/// A picture a second while the model thinks, each with a new table when
+/// something in the app keeps counting. A press reads the app again anyway.
+const KEEP_TABLES: usize = 128;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -693,12 +695,12 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let live = now.into_iter().find(|e| same(&e.element)).ok_or("stale_target")?;
+        let live = now.iter().find(|e| same(&e.element)).ok_or("stale_target")?;
         // A list can reuse the same button and bounds for a different item.
-        if planned.row_id.is_some() && planned.row_id != live.row_id {
+        if privacy::other_item(planned, live, &table.entries, &now) {
             return Err("stale_target".into());
         }
-        let current = live.element;
+        let current = live.element.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,

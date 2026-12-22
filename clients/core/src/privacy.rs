@@ -224,6 +224,11 @@ const DIALOG_NODES: usize = 80;
 /// at DIALOG_LIMIT characters. A bounded walk that never reads under a
 /// secure field nor into another process's nodes.
 pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
+    text_in(d, binding, "")
+}
+
+/// The same for any node, leaving out what is under a node with the role `skip`.
+fn text_in(d: &AxNode, binding: TargetBinding, skip: &str) -> String {
     let own = d
         .title
         .as_deref()
@@ -237,7 +242,7 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
             break;
         }
         seen += 1;
-        if n.secure || n.owner != Some(binding) {
+        if n.secure || n.owner != Some(binding) || n.role == skip {
             continue; // and nothing under it
         }
         if n.role == "text"
@@ -273,16 +278,48 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (entries.into_iter().map(|e| e.element).collect(), truncated)
 }
 
-/// The nearest row with an ID identifies which item a repeated control belongs to.
-/// Keep it local even when the row itself falls outside the numbered table.
+/// A list, tree or table item: which one of many equal controls is meant.
+/// Windows gives the items of a table or data grid as "cell", its cells too.
+const ITEMS: [&str; 2] = ["row", "cell"];
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Item {
+    id: Option<String>,
+    /// Its name and the text in it, without the rows nested in it.
+    text: String,
+}
+
+/// A numbered element and the items it is in, outermost first. The items stay
+/// in the client, also when they are outside the numbered table themselves.
 #[derive(PartialEq)]
 pub(crate) struct TableEntry {
     pub element: AxElement,
-    pub row_id: Option<String>,
+    items: Vec<Item>,
+}
+
+/// Is the element `live` now in another item than `planned` was? A list can
+/// put the same button in the same place for a different item. `before` and
+/// `now` are the whole tables. What was unknown when planned does not count.
+pub(crate) fn other_item(planned: &TableEntry, live: &TableEntry, before: &[TableEntry], now: &[TableEntry]) -> bool {
+    let unknown = |i: &Item| i.id.is_none() && i.text.is_empty();
+    if planned.items == live.items || planned.items.iter().all(unknown) {
+        return false;
+    }
+    fn words(s: &str) -> impl Iterator<Item = &str> {
+        s.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty())
+    }
+    planned.items.len() != live.items.len()
+        || planned.items.iter().zip(&live.items).any(|(p, l)| {
+            (p.id.is_some() && p.id != l.id) || (!p.text.is_empty() && !words(&p.text).eq(words(&l.text)))
+        })
+        // Only numbers differ: a clock or a progress count in the same item,
+        // unless either item is seen in another place of the list.
+        || now.iter().any(|e| e.items == planned.items)
+        || before.iter().any(|e| e.items == live.items)
 }
 
 pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<TableEntry>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>)>;
+    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Vec<Item>)>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
@@ -291,7 +328,7 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         binding: TargetBinding,
         frame: [u32; 2],
         dialog: Option<&str>,
-        row_id: Option<&'a str>,
+        items: &[Item],
         out: &mut Found<'a>,
     ) {
         if n.secure || n.owner != Some(binding) {
@@ -306,22 +343,33 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         } else {
             None
         };
+        let with_own;
+        let items = if ITEMS.contains(&n.role.as_str()) {
+            let mut text = text_in(n, binding, "row");
+            if text.chars().count() == DIALOG_LIMIT {
+                // Cut there, maybe inside a word: a longer number moves the cut.
+                text.truncate(text.rfind(' ').unwrap_or(text.len()));
+            }
+            let own = Item {
+                id: n.id.clone().filter(|id| !id.is_empty()),
+                text,
+            };
+            with_own = [items, &[own]].concat();
+            &with_own
+        } else {
+            items
+        };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), row_id));
+            out.push((g, n, dialog.map(str::to_string), items.to_vec()));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
-        let row_id = if n.role == "row" {
-            n.id.as_deref().filter(|id| !id.is_empty()).or(row_id)
-        } else {
-            row_id
-        };
         for c in &n.children {
-            walk(c, binding, frame, inner, row_id, out);
+            walk(c, binding, frame, inner, items, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, None, &mut found);
+        walk(r, binding, frame, None, &[], &mut found);
     }
     found.sort_by_key(|(g, n, ..)| (*g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
@@ -329,8 +377,8 @@ pub(crate) fn table_entries(roots: &[AxNode], binding: TargetBinding, frame: [u3
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, row_id))| TableEntry {
-            row_id: row_id.map(str::to_owned),
+        .map(|(i, (_, n, dialog, items))| TableEntry {
+            items,
             element: AxElement {
                 n: Some(i as u32 + 1),
                 role: n.role.clone(),
