@@ -323,6 +323,88 @@ unsafe fn cached_state<T: for<'a> TryFrom<&'a windows::Win32::System::Variant::V
         .and_then(|v| T::try_from(&v).ok())
 }
 
+/// The classic edit box behind a field, an editable drop-down or a number box.
+unsafe fn edit_box(e: &IUIAutomationElement, target: TargetBinding) -> Option<HWND> {
+    // SAFETY: property reads on a live element and plain window queries.
+    unsafe {
+        if let Some(at) = e.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()) {
+            if probe::is_edit(at) {
+                return Some(at);
+            }
+            // A drop-down or number box is a window around its one text box.
+            let boxes: Vec<HWND> = probe::children(at).into_iter().filter(|h| probe::is_edit(*h)).collect();
+            return (boxes.len() == 1).then(|| boxes[0]);
+        }
+        // File Explorer's rename box does not name its window: it is the one
+        // in the same place.
+        let r = e.CurrentBoundingRectangle().ok()?;
+        let near = |a: i32, b: i32| (a - b).abs() <= 3;
+        probe::raw_windows()
+            .into_iter()
+            .filter(|w| w.pid == target.pid && w.on_screen())
+            .flat_map(|w| probe::children(probe::hwnd(w.hwnd)))
+            .find(|h| {
+                probe::is_edit(*h)
+                    && probe::rect(*h).is_some_and(|b| {
+                        near(b.left, r.left) && near(b.top, r.top) && near(b.right, r.right) && near(b.bottom, r.bottom)
+                    })
+            })
+    }
+}
+
+/// Puts a text into a classic edit box the way typing does. A text set through
+/// UI Automation shows up, but some boxes do not tell their program: a drop-down
+/// and a box with several lines. The program then goes on with the old text.
+unsafe fn replace_text(hwnd: HWND, text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_NORMAL, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH};
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    /// What the program does about the text may take a while; the brain gives a
+    /// command 30 s.
+    const WAIT_MS: u32 = 20_000;
+    let send = |message, w: usize, l: isize| {
+        let mut answer = 0;
+        // SAFETY: Windows copies the text of these messages between the
+        // programs; the buffers live until the call returns.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_NORMAL,
+                WAIT_MS,
+                Some(&mut answer),
+            )
+        };
+        (sent.0 != 0).then_some(answer)
+    };
+    let shown = || {
+        let mut buf = vec![0u16; send(WM_GETTEXTLENGTH, 0, 0)? + 1];
+        let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
+        Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+    };
+    let before = shown().ok_or(NOT_RESPONDING)?;
+    // Added text goes in behind the old one, as typing does. Putting in all of it
+    // again would cut a long text at the box's limit, and lose its end.
+    let (from, to, new) = match text.strip_prefix(before.as_str()) {
+        Some(new) => {
+            let end = before.encode_utf16().count();
+            (end, end as isize, new)
+        }
+        None => (0, -1, text),
+    };
+    let units: Vec<u16> = new.encode_utf16().chain([0]).collect();
+    if send(EM_SETSEL, from, to).is_none() {
+        return Err(NOT_RESPONDING.into());
+    }
+    if send(EM_REPLACESEL, 1, units.as_ptr() as isize).is_none() {
+        return Err("text sent, effect unknown: the app has not answered for 20 seconds".into());
+    }
+    uia::took_text(&before, text, &shown().unwrap_or_else(|| text.into()))
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -606,6 +688,14 @@ impl Accessibility for WinAx {
             return clicked.map(|()| act.via());
         }
         // SAFETY: a live element of the bound target.
+        // SAFETY: a live element, and an edit box checked to be the target's.
+        unsafe {
+            if let UiaAct::SetValue(text) = &act
+                && let Some(field) = edit_box(&live, target).filter(|h| probe::pid_of(*h) == target.pid)
+            {
+                return replace_text(field, text).map(|()| act.via());
+            }
+        }
         let adds = matches!(action, AxAction::Insert(_));
         unsafe { perform(&live, &act, e.control_type == uia::control::SLIDER, adds) }?;
         Ok(act.via())
