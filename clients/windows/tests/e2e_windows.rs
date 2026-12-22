@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
+use freefall_client_core::backend::{Accessibility, AxAction, Backends, Capture, Frame};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -27,6 +27,7 @@ use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
 const SECRET: &str = "fixture-secret-7f3a";
 
@@ -571,6 +572,79 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// One Private-mode picture of the fixture's window.
+fn picture(b: &mut Backends, scope: &CaptureScope) -> Frame {
+    b.capture.refresh();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(scope, bounds, &b.capture.windows()).unwrap();
+    b.capture.grab(1, &plan).unwrap()
+}
+
+/// The fixture, its Private-mode scope, a capture that already runs, and the
+/// first picture. After a change that capture must show the same as a new one.
+fn watched() -> (Fixture, TargetBinding, CaptureScope, Backends, Frame) {
+    win::init().unwrap();
+    let f = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, f.pid);
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let mut running = win::backends(Some(target), true).unwrap();
+    let first = picture(&mut running, &scope);
+    (f, target, scope, running, first)
+}
+
+#[test]
+fn the_picture_after_several_changes_shows_the_last_one() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    for _ in 0..5 {
+        let tree = running
+            .ax
+            .tree(target, [120.0, 120.0, 440.0, 200.0], [440, 200])
+            .unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [440, 200]);
+        let field = table.iter().find(|e| e.role == "field").unwrap();
+        running
+            .ax
+            .act(target, field, &AxAction::Insert("word ".into()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert!(first.jpeg != fresh.jpeg, "the typed words can be seen");
+    assert!(
+        after.jpeg == fresh.jpeg,
+        "the picture after typing shows an earlier moment"
+    );
+}
+
+#[test]
+fn a_window_that_grows_and_then_stays_still_is_captured_whole() {
+    if !enabled() {
+        return;
+    }
+    let (_f, target, scope, mut running, first) = watched();
+    let hwnd = win::probe::hwnd(win::probe::windows().iter().find(|(_, w)| w.owner == target).unwrap().0);
+    // SAFETY: the fixture's own window; no activation and no move.
+    unsafe { SetWindowPos(hwnd, None, 0, 0, 700, 420, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let after = picture(&mut running, &scope);
+    let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    assert_eq!((after.width, after.height), (fresh.width, fresh.height));
+    assert!(
+        after.width > first.width && after.jpeg == fresh.jpeg,
+        "the grown window is cut off"
+    );
 }
 
 #[test]
