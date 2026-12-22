@@ -120,6 +120,17 @@ NAMES_WAIT_S = 1.0
 # (public #1226): a refused line never reaches the client, so the screen
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
+# A repeated click whose screen changed after it only where the screen was
+# also seen changing on its own, before an action of the task (a clock, a
+# spinner, an animated badge), away from where it landed and in an area
+# smaller than replan_min_area of the frame, still counts as a repeat (public
+# #95). Pixels around each click point, the per-channel level that counts as
+# changed, the slack around an area seen changing on its own, and how many
+# recent turns' before-action looks are kept:
+REPEAT_NEAR_PX = 48
+REPEAT_CHANGE_LEVEL = 8
+REPEAT_AREA_SLACK_PX = 16
+REPEAT_QUIET_TURNS = 4
 REFUSED_STUCK = "every line was refused"
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
@@ -662,6 +673,16 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        self._turn_points: list[tuple[float, float] | None] = []  # where each action landed, None: unknown
+        # Frames kept during this turn, from the newest when it began, for the
+        # repeat check; the last one looked at, and whether any were missed.
+        self._turn_frames: list[Frame] = []
+        self._turn_anchor: Frame | None = None
+        self._turn_gap = False
+        self._turn_acted = 0  # index in _turn_frames of the first frame after the turn's first action
+        # (newest when a turn began, newest at its first action) of recent
+        # turns: what changed there changed while nothing of ours was sent.
+        self._quiet_looks: list[tuple[Frame, Frame]] = []
         self._prev_actions: list[str] = []
         # The parsed lines of this turn, and what each line of the last one
         # typed and where (_aimed_at).
@@ -1339,6 +1360,7 @@ class Brain:
             self.gate.held.update(held)
         if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
             self._turn_actions.pop()  # _repeats recorded a line that never ran
+            self._turn_points.pop()
             self._turn_cmds.pop()
         if cmd.verb in draw.ALL_DRAW_VERBS:
             self.draw_budget.release(cmd)
@@ -2405,6 +2427,14 @@ class Brain:
         its first typing line on: a click before it still runs, because other
         text may follow it and must land in the field it focuses."""
         self._turn_actions.append(cmd.as_written)
+        a = cmd.args
+        point = (
+            cmd.verb in ("click", "double")
+            and isinstance(a.get("x"), (int, float))
+            and isinstance(a.get("y"), (int, float))
+        )
+        self._turn_points.append((a["x"], a["y"]) if point else None)
+        self._watch_turn()
         self._turn_cmds.append(cmd)
         if self._repeat_streak < 1 or not self._same_so_far():
             return False
@@ -2447,6 +2477,8 @@ class Brain:
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
         same = len(acts) == len(self._prev_actions) and self._same_so_far()
+        if moved and same and self._changed_only_elsewhere():
+            moved = False
         types = any(_types(c) for c in self._turn_cmds)
         self._retyped = same and moved and types and not _moves_on(self._turn_cmds)
         if same and (not moved or self._retyped):
@@ -2478,6 +2510,134 @@ class Brain:
             and self._turn_verbs <= {"say", "note", "task", "done"}
             and ("say" in self._turn_verbs or told)
         )
+
+    def _watch_turn(self) -> None:
+        """Keep the frames the ring kept since the last look. The first look,
+        before the turn's first action, takes only the newest frame: what the
+        planner saw then. From there on every kept frame counts, and a frame
+        that left the ring before it was looked at marks the turn as not seen
+        whole."""
+        if self._turn_gap:
+            return
+        try:
+            kept = self.ring.latest(1 << 20)
+        except Exception:
+            kept = []
+        if not kept:
+            self._turn_gap = True
+            return
+        first = self._turn_anchor is None
+        if first:
+            new = kept[-1:]
+        else:
+            at = next((i for i in range(len(kept) - 1, -1, -1) if kept[i] is self._turn_anchor), None)
+            if at is None:
+                self._turn_gap = True
+                return
+            new = kept[at + 1 :]
+        self._turn_frames += [f for f in new if not any(f is g for g in self._turn_frames)]
+        self._turn_anchor = kept[-1]
+        if first:
+            self._turn_acted = len(self._turn_frames)
+            if len(self._turn_frames) == 2:
+                self._quiet_looks = (self._quiet_looks + [(self._turn_frames[0], self._turn_frames[1])])[
+                    -REPEAT_QUIET_TURNS:
+                ]
+
+    def _changed_only_elsewhere(self) -> bool:
+        """True when this turn's actions were all clicks at known points and
+        every frame kept after the first of them changed, from the frame the
+        click acted on, only where the screen was also seen changing on its own
+        (between a turn's start and its first action, in this turn or a recent
+        one), away from the clicks, in an area too small to be the page moving
+        on: an unrelated clock, spinner or badge (public #95). A wizard's Next
+        that changes a step counter, the page around it or a large area, a
+        button that acknowledges the click, even for a moment, a target that
+        changed before the click (a new item to act on) and a page that moved
+        on before the click (a load that finished late) stay progress. False whenever it cannot tell:
+        nothing seen changing on its own, an action without a point (typing, a
+        key, a scroll, an element), a kept frame it did not see, a frame that
+        does not decode, a window that opened or closed, a frame of another
+        size, or a capture that moved to another display, scale or region (the
+        same point lands elsewhere)."""
+        points = self._turn_points
+        if not points or None in points:
+            return False
+        self._watch_turn()
+        frames = self._turn_frames
+        if self._turn_gap or not frames or len(frames) <= self._turn_acted:
+            return False
+        before = frames[0]
+
+        def same_capture(f: Frame) -> bool:
+            return (
+                (f.width, f.height) == (before.width, before.height)
+                and f.display == before.display
+                and all(f.meta.get(k) == before.meta.get(k) for k in ("display", "scale", "region", "windows"))
+            )
+
+        if not all(same_capture(f) for f in frames):
+            return False
+        looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
+        if not looks:
+            return False
+        from io import BytesIO
+
+        from PIL import Image, ImageChops
+
+        def decode(f: Frame):
+            with Image.open(BytesIO(f.jpeg)) as img:
+                return img.convert("RGB")
+
+        def changed(a, b):
+            if a.size != b.size:
+                raise ValueError("frame size")
+            r, g, blue = ImageChops.difference(a, b).split()
+            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
+            return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
+
+        try:
+            base = decode(before)
+            # What the click acted on: the newest frame before the turn's first action.
+            pending = decode(frames[self._turn_acted - 1]) if self._turn_acted > 1 else base
+            own = [box for a, b in looks if (box := changed(decode(a), decode(b))) is not None]
+            limit = self.cfg.replan_min_area * base.width * base.height
+            own = [box for box in own if (box[2] - box[0]) * (box[3] - box[1]) < limit]  # small areas only
+            first = changed(base, pending) if pending is not base else None
+            after = [box for f in frames[self._turn_acted :] if (box := changed(pending, decode(f))) is not None]
+        except Exception:
+            return False
+        if not own:
+            return False  # nothing small was seen changing on its own
+        sx, sy = base.width / before.width, base.height / before.height
+        near = REPEAT_NEAR_PX * sx
+
+        def at_a_click(box) -> bool:
+            left, top, right, bottom = box
+            return any(
+                left - near <= x * sx <= right + near and top - near <= y * sy <= bottom + near for x, y in points
+            )
+
+        if first is not None and at_a_click(first):
+            return False  # the target changed before the click: a new item, not the same one
+        if first is not None and (first[2] - first[0]) * (first[3] - first[1]) >= limit:
+            return False  # the page moved on before the click (a load that finished late)
+        boxes = after + ([first] if first is not None else [])
+        if not boxes:
+            return True  # nothing visible changed
+        slack = REPEAT_AREA_SLACK_PX * sx
+        for box in after:
+            if at_a_click(box):
+                return False  # the change touched where the click landed
+            left, top, right, bottom = box
+            if not any(
+                left >= ol - slack and top >= ot - slack and right <= orr + slack and bottom <= ob + slack
+                for ol, ot, orr, ob in own
+            ):
+                return False  # something changed that was not seen changing on its own
+        left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        return (right - left) * (bottom - top) < limit
 
     async def _replan_watch(self, base: Frame) -> None:
         """Check for unexpected changes since the frame shown to the planner."""
@@ -2901,7 +3061,10 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_actions, self._turn_cmds, self._repeat_blocked = [], [], []
+            self._turn_actions, self._turn_points, self._turn_cmds, self._repeat_blocked = [], [], [], []
+            first = self.ring.newest()
+            self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
+            self._turn_acted = 0
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
