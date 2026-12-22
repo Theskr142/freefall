@@ -32,6 +32,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+from ..providers.base import ProviderError, blip_delay, parse_retry_after
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -99,6 +100,23 @@ def missing_key(stt: object) -> bool:
     return getattr(stt, "key_missing", False) is True
 
 
+def _failed(resp: httpx.Response) -> ProviderError:
+    return ProviderError(
+        f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}",
+        status=resp.status_code,
+        retry_after=parse_retry_after(resp.headers.get("retry-after")),
+    )
+
+
+def second_try(spec: str, exc: Exception) -> float | None:
+    """Seconds until the same recording is worth sending once more (a busy
+    service, a dropped connection), else None. Not after a timeout: the user
+    has waited half a minute. Not for a server on this computer: it is down."""
+    if is_local(spec) or split_spec(spec)[0] == LOCAL_VENDOR or isinstance(exc, httpx.TimeoutException):
+        return None
+    return blip_delay(exc)
+
+
 class STT(Protocol):
     name: str
 
@@ -156,7 +174,7 @@ class OpenAITranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         return (resp.json().get("text") or "").strip()
 
 
@@ -206,7 +224,7 @@ class GeminiTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         parts = [
             part.get("text", "")
             for cand in resp.json().get("candidates", [])
@@ -376,7 +394,7 @@ class DeepSeekTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise _failed(resp)
         return (resp.json().get("text") or "").strip()
 
 
