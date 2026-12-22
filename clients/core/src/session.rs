@@ -857,6 +857,7 @@ impl<T: Transport> Client<T> {
                             self.log.push(why);
                             (Vec::new(), Some(m.frame))
                         }
+                        Err(_) if self.app_closed() => (Vec::new(), Some(m.frame)),
                         Err(why) => return Err(why),
                     },
                     _ => (Vec::new(), None),
