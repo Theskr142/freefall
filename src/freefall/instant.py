@@ -54,6 +54,11 @@ _TASKY = re.compile(
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+# "Can you scroll down?" ends in the question mark of the polite form, which
+# speech services write. "type" keeps it: it may belong to the text. "open"
+# keeps it too: "Can you open bookmarks?" often means something on the screen,
+# which the model finds and an app name does not.
+_CAN_YOU = re.compile(r"\b(?:can|could) you\s", re.I)
 # "open up Chrome" is "open Chrome", and "open it up" is "open it" when nothing
 # follows: "open it up.txt" is a file. A capital Up may begin a name ("open Up
 # Next"), so it stays.
@@ -212,7 +217,12 @@ def match(
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
-    request = _POLITE.sub("", text.strip())
+    request = text.strip()
+    if polite := _POLITE.match(request):
+        asked = _CAN_YOU.search(polite[0])
+        request = request[polite.end() :]
+        if asked and not re.match(r"(?:type|open)\b", request, re.I):
+            request = request.removesuffix("?").rstrip()
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
     request = _OPEN_UP.sub(r"\1 \2", request)
