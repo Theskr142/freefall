@@ -224,10 +224,12 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
         h = child;
     }
     // The search passes by windows that let clicks through. When they lead to
-    // the web page of another program, the click would end in its frame.
+    // the web page of another program, the click would end in its frame. One
+    // that is switched off is no page: Firefox, Chrome and Edge draw through a
+    // window of a second process like that, which lies over all of theirs.
     let mut inner = h;
     for _ in 0..32 {
-        let child = child_at(inner, screen, CWP_SKIPINVISIBLE);
+        let child = child_at(inner, screen, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
         if child.is_invalid() || child == inner {
             break;
         }

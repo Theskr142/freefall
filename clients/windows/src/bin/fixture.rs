@@ -10,7 +10,10 @@
 //! `--affinity=N` then gives that dialog this `SetWindowDisplayAffinity`.
 //! With `--open-for=HWND` it shows no window of its own, only the file dialog
 //! of Windows for that window, and prints `chose PATH`: browsers open the file
-//! dialog of a page from a second process like this.
+//! dialog of a page from a second process like this. With `--draw-in=HWND` it
+//! only puts a window into that one, which lets clicks through and is switched
+//! off, as browsers do to draw; with `--page-in=HWND` that window is on, as a web
+//! page is. With `--clicks` it prints `click` for one on the window itself.
 
 #[cfg(not(windows))]
 fn main() {
@@ -41,11 +44,12 @@ mod app {
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GA_ROOT, GetAncestor, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer,
-        LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetTimer,
-        SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_MOUSEWHEEL, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-        WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        GA_ROOT, GetAncestor, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW, HMENU, HWND_BOTTOM, IDC_ARROW,
+        KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+        WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_MOUSEWHEEL, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -80,6 +84,11 @@ mod app {
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16) as i16;
                 println!("wheel delta={delta}");
+                let _ = std::io::stdout().flush();
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if std::env::args().any(|a| a == "--clicks") => {
+                println!("click");
                 let _ = std::io::stdout().flush();
                 LRESULT(0)
             }
@@ -215,6 +224,40 @@ mod app {
         }
     }
 
+    /// A window that lets clicks through, inside `parent` of another process and
+    /// under everything else there.
+    fn window_in(parent: HWND, on: bool) -> windows::core::Result<HWND> {
+        let class = w!("FreefallFixtureInside");
+        let off = if on { WINDOW_STYLE(0) } else { WS_DISABLED };
+        // SAFETY: a window of this thread; Windows checks the parent.
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT,
+                class,
+                w!(""),
+                WS_CHILD | WS_VISIBLE | off,
+                0,
+                0,
+                2000,
+                2000,
+                Some(parent),
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, keep)?;
+            Ok(hwnd)
+        }
+    }
+
     fn choose_file(owner: HWND) -> windows::core::Result<()> {
         // SAFETY: COM on this thread, a dialog this function owns, and a
         // string that Windows allocated for it.
@@ -236,10 +279,15 @@ mod app {
     }
 
     pub fn run() -> windows::core::Result<()> {
-        if let Some(owner) = std::env::args().find_map(|a| a.strip_prefix("--open-for=")?.parse::<isize>().ok()) {
+        let given = |name: &str| std::env::args().find_map(|a| a.strip_prefix(name)?.parse::<isize>().ok());
+        if let Some(owner) = given("--open-for=") {
             return choose_file(HWND(owner as *mut _));
         }
-        let hwnd = window(w!("Freefall Fixture"), 120)?;
+        let hwnd = match (given("--draw-in="), given("--page-in=")) {
+            (Some(parent), _) => window_in(HWND(parent as *mut _), false)?,
+            (_, Some(parent)) => window_in(HWND(parent as *mut _), true)?,
+            _ => window(w!("Freefall Fixture"), 120)?,
+        };
         if std::env::args().any(|a| a == "--second") {
             let second = window(w!("Freefall Fixture 2"), 600)?;
             // SAFETY: our own windows.

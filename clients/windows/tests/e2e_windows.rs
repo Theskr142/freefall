@@ -2481,6 +2481,63 @@ fn background_mouse_and_wheel_reach_occluded_target_window() {
     );
 }
 
+/// Firefox, Chrome and Edge draw through a window of a second process, which
+/// lies in theirs and is switched off. Behind another app a click and a scroll
+/// still arrive there. A window like it that is on, such as a web page in an app,
+/// would take them, so they are refused.
+#[test]
+fn clicks_behind_another_app_pass_the_window_a_browser_draws_in() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+    win::init().unwrap();
+    let fx = fixture_with(&["--clicks"]);
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let windows = win::probe::windows();
+    let (hwnd, window) = windows.iter().find(|(_, w)| w.owner == target).unwrap();
+    // Below the labels and left of the button, where the window has no control.
+    let [left, top, width, height] = window.rect;
+    let (x, y) = (left + width * 0.05, top + height * 0.9);
+    let click = [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    let wheel = [PlannedEvent::MouseMove { x, y }, PlannedEvent::Scroll { dx: 0, dy: -1 }];
+
+    for (inside, arrives) in [("--draw-in", true), ("--page-in", false)] {
+        let _inside = fixture_with(&[&format!("{inside}={hwnd}")]);
+        let cover = fixture();
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: a plain hit test on screen coordinates.
+        while win::probe::pid_of(unsafe { WindowFromPoint(point) }) != cover.pid {
+            assert!(Instant::now() < deadline, "the second window did not cover the first");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (events, heard) in [(&click[..], "click"), (&wheel[..], "wheel delta=-40")] {
+            let said = b.input.post(events, Mode::Background, Some(target));
+            if arrives {
+                assert_eq!(said, Ok("pid-events"), "{heard}");
+                assert_eq!(fx.out.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(heard));
+            } else {
+                assert!(said.unwrap_err().starts_with("web_page: "), "{heard}");
+                assert!(fx.out.recv_timeout(Duration::from_millis(300)).is_err(), "{heard}");
+            }
+        }
+    }
+}
+
 #[test]
 fn background_clicks_are_refused_where_the_app_takes_none() {
     if !enabled() {
