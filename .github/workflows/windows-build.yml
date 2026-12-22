@@ -36,24 +36,12 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  # ci.yml's python job, Windows row, with the recorded known failures kept
-  # out of the verdict by exact test id, so that a red run means a new failure:
-  # - tests/test_msi_env_restore.py's one test (6 cases) fails on GitHub's
-  #   runners only: its powershell.exe child inherits pwsh 7's PSModulePath
-  #   and cannot find Get-FileHash. Remove it once the fix for #1319 is on
-  #   windows-rc.
-  # Every other test, the everyday-requests bench included, still decides the
-  # job.
-  # scripts/ci/gate.py allows no continue-on-error, so the known ones are not
-  # run in this job at all. Take an id out once its fix is on windows-rc.
+  # ci.yml's python job, Windows row, as it is there.
   python-windows:
     name: python-windows
     if: github.repository_owner != 'walidboulanouar'
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      KNOWN_FAILURES: |
-        tests/test_msi_env_restore.py::test_msi_build_gives_back_the_callers_pip_settings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -65,8 +53,7 @@ jobs:
       - name: Tests (Windows)
         run: |
           python -m pip install --disable-pip-version-check -e ".[dev]"
-          $known = @($env:KNOWN_FAILURES -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-          python -m pytest -p no:cacheprovider @($known | ForEach-Object { "--deselect"; $_ })
+          python -m pytest -p no:cacheprovider
 
   # ci.yml's rust job, Windows row, as it is there.
   rust-windows:
