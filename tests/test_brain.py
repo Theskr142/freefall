@@ -474,8 +474,8 @@ def test_a_done_the_local_checker_cannot_judge_stands_and_repeats_no_action():
     )
     _screen_moves_after_each_action(brain)  # The click selected the row before verification.
     result = asyncio.run(brain.run("select the row"))
-    assert result.status == "done" and result.verified_p == 0.5
-    assert result.summary == "selected" and not result.error
+    assert result.status == "unverified" and result.unchecked and result.verified_p == 0.5
+    assert result.summary == "selected" and "inconclusive" in result.error
     assert len(provider.calls) == 1 and len(clicks(backend)) == 1
 
 
@@ -497,7 +497,7 @@ def test_inconclusive_early_step_done_lets_the_planner_finish_its_turn():
         result = asyncio.run(brain.run("select the row"))
         assert sum("step_done" in call["questions"] for call in decider.calls) == 2
         assert result.turns == 2 and result.summary == "selected"
-        assert result.status == "done" and result.verified_p == 0.5
+        assert result.status == "unverified" and result.unchecked and result.verified_p == 0.5
 
 
 def test_step_done_timeout_does_not_report_success_or_repeat_an_action():
