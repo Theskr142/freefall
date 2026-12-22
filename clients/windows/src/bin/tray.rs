@@ -158,6 +158,8 @@ mod app {
         /// What was typed; None when it is still to be spoken.
         request: Option<String>,
         conversation: Option<Conversation>,
+        /// No app was named: the pictures show the whole screen.
+        whole_screen: bool,
     }
 
     /// A client process the tray started.
@@ -725,6 +727,7 @@ mod app {
                         let consent = Consent {
                             number,
                             conversation: Conversation::of(&mode, &planner, &who, &private, live, token.is_some()),
+                            whole_screen: private.trim().is_empty(),
                             request,
                             question: t::consent_question(&who, &private, kind, token.is_none()),
                             url,
@@ -887,6 +890,17 @@ mod app {
             let minimized = IsIconic(hwnd).as_bool();
             let _ = ShowWindow(hwnd, if minimized { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// While the whole screen is shared, Freefall's own windows stay out of the
+    /// pictures: they would hide what the person asks about. Not at other times,
+    /// so that people can still take a screenshot of Freefall. Where Windows
+    /// refuses this, the windows are in the pictures and the request goes on.
+    fn leave_out_of_pictures(app: &App, out: bool) {
+        let how = if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        for window in [app.task, app.settings] {
+            let _ = unsafe { SetWindowDisplayAffinity(window, how) };
         }
     }
 
@@ -1536,6 +1550,10 @@ mod app {
             Event::Done(number, end, s) => {
                 app.follow_ups.ended();
                 append_log(app.task, &s);
+                // Unless the next request already takes pictures.
+                if number == app.request || app.active.is_none() {
+                    leave_out_of_pictures(app, false);
+                }
                 // The next request may already have its own buttons and status.
                 if number == app.request {
                     if number != app.stopped {
@@ -1612,6 +1630,7 @@ mod app {
             let now = Instant::now();
             let before = app.follow_ups.before(c.conversation.as_ref(), now);
             app.follow_ups.asked(c.request.as_deref(), now);
+            leave_out_of_pictures(app, c.whole_screen);
             run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c, before);
         });
     }
@@ -2406,6 +2425,103 @@ mod app {
                 });
             }
 
+            /// Whatever ends the request, the windows are back in every picture.
+            #[test]
+            fn the_windows_are_left_out_of_the_pictures_only_while_a_request_runs() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|_| {
+                    with_app(|a| {
+                        let how = |a: &App| {
+                            [a.task, a.settings].map(|window| {
+                                let mut how = 99;
+                                unsafe { GetWindowDisplayAffinity(window, &mut how) }.unwrap();
+                                WINDOW_DISPLAY_AFFINITY(how)
+                            })
+                        };
+                        assert_eq!(how(a), [WDA_NONE; 2]);
+                        for end in [t::End::Ended, t::End::Failed, t::End::NotStarted] {
+                            a.request += 1;
+                            a.active = Some(t::Kind::Live);
+                            leave_out_of_pictures(a, true);
+                            assert_eq!(how(a), [WDA_EXCLUDEFROMCAPTURE; 2]);
+                            // The end of the request before comes late.
+                            on_event(a, Event::Done(a.request - 1, end, "Done.".into()));
+                            assert_eq!(how(a), [WDA_EXCLUDEFROMCAPTURE; 2]);
+                            on_event(a, Event::Done(a.request, end, "Done.".into()));
+                            assert_eq!(how(a), [WDA_NONE; 2]);
+                        }
+                    });
+                });
+            }
+
+            /// A real picture of the screen, cut to a black window that the
+            /// Freefall window covers in part.
+            #[test]
+            fn the_picture_shows_what_is_behind_the_freefall_window() {
+                use freefall_client_core::privacy::CapturePlan;
+
+                if !given_desktop() {
+                    return;
+                }
+                let picture = |region| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        freefall_windows::win::init().unwrap();
+                        let mut b = freefall_windows::win::backends(None, false).unwrap();
+                        let plan = CapturePlan {
+                            region,
+                            keep: None,
+                            windows: None,
+                        };
+                        b.capture.grab(1, &plan).unwrap().jpeg
+                    })
+                };
+                // The windows need their messages while the picture is taken.
+                let shown = |region| {
+                    let taken = picture(region);
+                    while !taken.is_finished() {
+                        let mut msg = MSG::default();
+                        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                            unsafe { DispatchMessageW(&msg) };
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    taken.join().unwrap()
+                };
+                const SS_BLACKRECT: u32 = 4;
+                let on_top = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                with_a_closed_window(|task| {
+                    let behind = unsafe {
+                        CreateWindowExW(
+                            WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                            w!("STATIC"),
+                            w!(""),
+                            WS_POPUP | WS_VISIBLE | WINDOW_STYLE(SS_BLACKRECT),
+                            60,
+                            60,
+                            600,
+                            400,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                    .unwrap();
+                    let region = [80.0, 80.0, 400.0, 300.0];
+                    let black = shown(region);
+                    unsafe { SetWindowPos(task, Some(HWND_TOPMOST), 100, 100, 0, 0, on_top) }.unwrap();
+                    assert!(shown(region) != black, "the window covers what is behind it");
+                    with_app(|a| leave_out_of_pictures(a, true));
+                    assert!(shown(region) == black, "only what is behind the window");
+                    with_app(|a| leave_out_of_pictures(a, false));
+                    assert!(shown(region) != black, "back in every picture");
+                    unsafe { DestroyWindow(behind) }.unwrap();
+                });
+            }
+
             #[test]
             fn a_click_on_the_notice_opens_the_window() {
                 if !given_desktop() {
@@ -2468,6 +2584,7 @@ mod app {
                             kind: t::Kind::Text,
                             request: None,
                             conversation: None,
+                            whole_screen: true,
                         });
                         let told = notices();
                         if by_the_user {
