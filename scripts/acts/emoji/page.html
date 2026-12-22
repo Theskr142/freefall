@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><body><script>
+const k=location.hash.slice(1),B=document.body,ev=[];let n=0,s='';
+const show=()=>{document.title='FX '+k+(document.hasFocus()&&document.activeElement!=B?' READY ':' ')+(typeof s=='function'?s():s)+' | '+ev.join(' ')+' |'};
+for(const t of ['keydown','keypress','keyup'])addEventListener(t,e=>{if(e.key.length>1){ev.push(t.slice(3)[0]+':'+e.key);setTimeout(show)}},true);
+const mk=(h)=>{const d=document.createElement('div');d.innerHTML=h;B.append(d);return d};
+const area=()=>{const d=mk('<textarea style="width:95vw;height:92vh"></textarea>').firstChild;d.focus();d.oninput=()=>setTimeout(show);s=()=>JSON.stringify(d.value);return d};
+if(k=='area')area();
+if(k=='chat'){const d=area(),sent=[];d.onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();if(d.value.trim()){sent.push(d.value);d.value=''}setTimeout(show)}};s=()=>'sent '+JSON.stringify(sent)+' box '+JSON.stringify(d.value)}
+if(k=='chatpress'){const d=area(),sent=[];d.onkeypress=e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();sent.push(d.value);d.value='';setTimeout(show)}};s=()=>'sent '+JSON.stringify(sent)+' box '+JSON.stringify(d.value)}
+if(k=='form'){const d=mk('<form><input name=q><button>Order</button></form>').firstChild;d.q.focus();d.onsubmit=e=>{e.preventDefault();n++;setTimeout(show)};s=()=>'orders '+n+' '+d.q.value}
+if(k=='post'){const d=mk('<form method=post action=/order><input name=q><button>Order</button></form>').firstChild;d.q.focus()}
+if(k=='steps'){let step='cart';const a=mk('<button>Next</button>').firstChild;a.focus();a.onclick=()=>{a.remove();step='pay page open';const b=mk('<button>Buy now</button>').firstChild;b.focus();b.onclick=()=>{n++;setTimeout(show)};setTimeout(show)};s=()=>step+', bought '+n}
+if(k=='ask'){const a=mk('<button>Empty the bin</button>').firstChild;a.focus();a.onclick=()=>{s='question open';const d=mk('<dialog><p>Delete 3 files for good?<form method=dialog><button autofocus>Delete</button></form></dialog>').firstChild;d.onclose=()=>{s='files deleted';show()};d.showModal();setTimeout(show)};s='nothing asked'}
+if(k=='back'){const d=area();d.value='hello';d.setSelectionRange(5,5)}
+if(k=='tick'){const d=mk('<input type=checkbox>').firstChild;d.focus();d.onchange=()=>{n++;setTimeout(show)};s=()=>'ticked '+d.checked+', changed '+n}
+show(); setInterval(()=>{if(!ev.length&&!document.title.includes('READY'))show()},100);
+</script>
