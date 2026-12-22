@@ -832,7 +832,7 @@ fn wait_for_task<T: Transport>(
                 .max(last_frame.map_or(Duration::ZERO, |t| t.saturating_add(REPAINT)))
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
-        let event = c.pump(timeout.min(Duration::from_millis(100)))?;
+        let event = c.pump_while(timeout.min(Duration::from_millis(100)), || elapsed() < budget)?;
         // An answer shows when it comes, not once the task is over.
         for text in c.said.drain(..) {
             output(format!("say: {text}"));
@@ -1453,6 +1453,52 @@ mod tests {
         assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
         assert_eq!(lines, ["task: add", "say: Press 2, plus, 2."]);
         assert!(c.said.is_empty(), "once");
+    }
+
+    #[test]
+    fn a_command_read_after_the_limit_never_runs() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        // Seconds on the run's clock at each look, the last one kept. Windows
+        // counts the time a PC sleeps, so one read can end hours later.
+        let run = |lines: &[&str], clock: &[u64]| {
+            let (transport, mut brain) = mem_pair();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Background;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "FixtureApp".into(),
+            };
+            let mut c = Client::new(cfg, transport, backends);
+            assert!(c.capture_once().unwrap());
+            let line = |line| json!({"cmd_id": line, "line": line, "frame_seq": 1, "mode": "background"});
+            let cmds: Vec<_> = lines.iter().map(line).collect();
+            brain
+                .send_text(encode(ev::COMMANDS, None, 0.0, 1, &json!({"cmds": cmds})))
+                .unwrap();
+            let mut at = clock.iter().copied();
+            let last = *clock.last().unwrap();
+            let outcome = wait_for_task(
+                &mut c,
+                Duration::from_secs(30),
+                || Duration::from_secs(at.next().unwrap_or(last)),
+                &mut |_| {},
+                false,
+            );
+            assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+            h.posted.borrow().len()
+        };
+        const SLEPT: u64 = 8 * 3600;
+        assert!(run(&["click 640 400"], &[5, 5, 30]) > 0);
+        assert_eq!(run(&["click 640 400"], &[5, SLEPT]), 0);
+        // The same for a line behind a `wait` that ends after the limit.
+        let wait = ["wait 1", "click 640 400"];
+        assert!(run(&wait, &[5, 5, 5, 5, 5, 5, 30]) > 0);
+        assert_eq!(run(&wait, &[5, 5, 5, 5, 5, SLEPT]), 0);
     }
 
     #[test]
