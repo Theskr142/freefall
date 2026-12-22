@@ -184,6 +184,8 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// The last capture found no window of the shared app.
+    hidden: bool,
     /// Background on Linux and Windows: `press ctrl+a` came last, so the
     /// next `type #N` replaces the field's text instead of adding to it.
     select_all: bool,
@@ -194,6 +196,8 @@ pub struct Client<T: Transport> {
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
+    /// The model spoke and has sent no line for the app since.
+    pub(crate) spoke_last: bool,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -238,10 +242,12 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            hidden: false,
             select_all: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
+            spoke_last: false,
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
@@ -471,6 +477,7 @@ impl<T: Transport> Client<T> {
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
+                self.hidden = why == privacy::Refusal::NoTargetWindow;
                 self.log.push(format!("no frame: {why:?}"));
                 return Ok(false);
             }
@@ -500,6 +507,7 @@ impl<T: Transport> Client<T> {
             return Ok(false);
         }
         self.hold_frames(None)?; // the window is back: said before its picture
+        self.hidden = false;
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -570,6 +578,18 @@ impl<T: Transport> Client<T> {
                 Err("off_target_window".into())
             }
         }
+    }
+
+    /// The shared app has ended.
+    pub fn app_closed(&self) -> bool {
+        self.binding()
+            .is_some_and(|t| self.b.probe.start_time(t.pid) != Some(t.start_time))
+    }
+
+    /// The shared app runs and shows no window: closed to the tray, minimized
+    /// or hidden, as the last capture found it.
+    pub fn app_hidden(&self) -> bool {
+        self.hidden && !self.app_closed()
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
@@ -742,9 +762,17 @@ impl<T: Transport> Client<T> {
                 }
                 self.labels.push(l.label.clone());
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.spoke_last = true;
+            }
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                // The brain sends what it says as a line too, behind the event.
+                self.spoke_last &= c.cmds.iter().all(|c| {
+                    let verb = c.line.split_whitespace().next();
+                    matches!(verb, Some("say" | "done" | "note" | "task"))
+                });
                 self.queue.extend(c.cmds.iter().cloned());
                 if self.wake.is_some() {
                     // A stop may already be behind this batch. Even an expired
