@@ -1,0 +1,81 @@
+# Throwaway test, only on the windows-rc-try-box-text-fm branch; never merged.
+# It opens the test's own windows on the runner's desktop. Read-only token, no
+# secrets, actions pinned by commit.
+name: Box text
+
+on:
+  push:
+    branches: ["windows-rc-try-box-text-fm"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    name: box-${{ matrix.os }}
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain and the brain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --no-self-update
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          echo "FREEFALL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Format and clippy
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo fmt --manifest-path clients/Cargo.toml --all --check
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: The tests of the change, three times
+        if: always()
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          one() { e2e --exact "$1" --test-threads=1 --nocapture; }
+          bad=0; for i in 1 2 3; do for t in a_program_hears_of_the_text_typed_by_number a_save_dialog_takes_the_name_typed_by_number background_keys_stay_in_the_window_the_task_works_in; do one $t || bad=1; done; done; exit $bad
+      - name: The box does not get the keyboard, so the test has to fail
+        if: always()
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          one() { e2e --exact "$1" --test-threads=1 --nocapture; }
+          sed -i 's/give_keyboard(&live, field)?;//' clients/windows/src/win/ax.rs
+          git diff --stat; git diff --quiet && exit 1
+          if one a_program_hears_of_the_text_typed_by_number; then echo "PASSED WITHOUT IT"; exit 1; fi
+      - name: The picture after typing, 20 times, then 20 with a blinking caret
+        if: always()
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          git checkout -- clients
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          again() { bad=0; for i in $(seq 20); do e2e --exact the_picture_after_several_changes_shows_the_last_one --test-threads=1 > one.log 2>&1 || bad=$((bad+1)); done; echo "CARET $1: bad $bad of 20"; }
+          again steady; steady=$bad
+          sed -i 's/SetCaretBlinkTime(u32::MAX)/SetCaretBlinkTime(blink)/' clients/windows/tests/e2e_windows.rs
+          git diff --quiet && exit 1
+          again blinking; [ $steady = 0 ]
+      - name: Every end-to-end test, one at a time
+        if: always()
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          one() { e2e --exact "$1" --test-threads=1 --nocapture; }
+          git checkout -- clients
+          bad=0; for t in $(e2e --list --format terse | sed -n 's/: test$//p'); do one "$t" || bad=1; done; exit $bad
