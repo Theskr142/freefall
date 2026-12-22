@@ -3,7 +3,8 @@
 //! fake model. Private mode, background mode: the client reads the fixture's
 //! UI Automation tree, the scripted planner types into the Name field and
 //! presses the button by element number, and the fixture reports the press.
-//! Also: a full-screen frame, and the hooks seeing Esc twice.
+//! Also: a press that opens a dialog, a full-screen frame, and the hooks seeing
+//! Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
 //! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once. With
@@ -211,6 +212,78 @@ fn values(nodes: &[AxNode], out: &mut Vec<String>) {
         out.extend(n.id.clone());
         values(&n.children, out);
     }
+}
+
+/// A Windows Forms button answers UI Automation only when its click code is
+/// over: one that shows a dialog held the client, and the dialog could not be
+/// read either. A slow click without a dialog is still waited for, and a button
+/// behind the dialog still refused. Another app is in front, as in Background
+/// mode.
+#[test]
+fn a_press_that_opens_a_dialog_comes_back_and_the_dialog_can_be_answered() {
+    if !enabled() {
+        return;
+    }
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+        $f = New-Object Windows.Forms.Form; $b = New-Object Windows.Forms.Button; $b.Text = 'Export'; \
+        $b.Add_Click({ [Console]::Out.WriteLine('asks'); \
+            [Console]::Out.WriteLine([Windows.Forms.MessageBox]::Show('Export now?', 'Question')) }); \
+        $s = New-Object Windows.Forms.Button; $s.Text = 'Count'; $s.Top = 40; \
+        $s.Add_Click({ [Threading.Thread]::Sleep(3000); [Console]::Out.WriteLine('counted') }); \
+        $f.Controls.AddRange(@($b, $s)); $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); \
+        [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    // The first start of PowerShell on a fresh PC takes a while.
+    assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+    let _in_front = fixture();
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let find = |b: &mut Backends, name: &str| {
+        let start = Instant::now();
+        loop {
+            let tree = b.ax.tree(target, screen, size).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, size);
+            if let Some(e) = table.iter().find(|e| e.title.as_deref() == Some(name)) {
+                break e.clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no {name} in {table:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let count = find(&mut b, "Count");
+    assert_eq!(b.ax.act(target, &count, &AxAction::Press), Ok("ax-press"));
+    let soon = Duration::from_millis(500);
+    assert_eq!(
+        out.recv_timeout(soon).as_deref(),
+        Ok("counted"),
+        "the press waited for it"
+    );
+    let start = Instant::now();
+    let export = find(&mut b, "Export");
+    assert_eq!(b.ax.act(target, &export, &AxAction::Press), Ok("ax-press"));
+    assert_eq!(out.recv_timeout(Duration::from_secs(10)).as_deref(), Ok("asks"));
+    let ok = find(&mut b, "OK");
+    let count = find(&mut b, "Count");
+    b.ax.act(target, &count, &AxAction::Press)
+        .expect_err("behind the dialog");
+    assert_eq!(b.ax.act(target, &ok, &AxAction::Press), Ok("ax-press"));
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    assert_eq!(out.recv_timeout(Duration::from_secs(10)).as_deref(), Ok("OK"));
+    assert!(out.recv_timeout(Duration::from_secs(4)).is_err(), "each pressed once");
 }
 
 #[test]
