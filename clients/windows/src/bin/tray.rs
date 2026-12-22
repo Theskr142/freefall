@@ -62,7 +62,9 @@ mod app {
         RegGetValueW, RegSetKeyValueW,
     };
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VK_SPACE,
+    };
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{PCWSTR, PWSTR, w};
@@ -101,8 +103,9 @@ mod app {
     const ID_LIVE_PROVIDER: usize = 204;
     const ID_LIVE_KEY: usize = 205;
     const ID_STT: usize = 206;
-    /// Ctrl+Alt+Space: Talk (press once to talk, again to send).
+    /// t::TALK_KEY: Talk (press once to talk, again to send).
     const HOTKEY_TALK: i32 = 1;
+    const TALK_KEYS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
     const BM_GETCHECK: u32 = 0x00F0;
     const ID_PROVIDER: usize = 201;
     const ID_KEY: usize = 202;
@@ -195,6 +198,8 @@ mod app {
         active: Option<t::Kind>,
         /// Its client said the microphone is on.
         listening: bool,
+        /// Windows gave this tray the Talk key.
+        talk_key: bool,
         /// On a brain this tray did not start, which its saved Settings miss.
         reused: bool,
         /// The last requests and answers, in memory only.
@@ -914,7 +919,7 @@ mod app {
             control(
                 hwnd,
                 w!("STATIC"),
-                "What should Freefall do? Type it and Run, or press Talk (Ctrl+Alt+Space) and say it.",
+                "What should Freefall do? Type it and Run, or press Talk (Ctrl+Shift+Space) and say it.",
                 st,
                 12,
                 12,
@@ -1150,13 +1155,15 @@ mod app {
         }
     }
 
-    fn tray_menu(hwnd: HWND, status: &str, running: bool, sign_in: bool) {
+    fn tray_menu(hwnd: HWND, status: &str, talk: &str, running: bool, sign_in: bool) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let s = wide(status);
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, PCWSTR(s.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_TASK, w!("New task..."));
+            let talk = wide(talk);
+            let _ = AppendMenuW(menu, MF_STRING, ID_TALK, PCWSTR(talk.as_ptr()));
             let stop = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, stop, ID_STOP, w!("Stop task"));
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings..."));
@@ -1211,6 +1218,27 @@ mod app {
         }
         #[cfg(test)]
         tests::NOTICES.with(|n| n.borrow_mut().push(text.to_string()));
+    }
+
+    fn take_talk_key(task: HWND, keys: HOT_KEY_MODIFIERS) -> bool {
+        unsafe { RegisterHotKey(Some(task), HOTKEY_TALK, keys, VK_SPACE.0 as u32) }.is_ok()
+    }
+
+    /// Once the icon is there: another program has the Talk key.
+    fn tell_taken_key(app: &App) {
+        if !app.talk_key {
+            notice(app, t::TALK_KEY_TAKEN);
+        }
+    }
+
+    /// Talk in the icon's menu: what its button says now, and the key.
+    fn talk_item(app: &App) -> String {
+        let button = text_of(item(app.task, ID_TALK));
+        if app.talk_key {
+            format!("{button}\t{}", t::TALK_KEY)
+        } else {
+            button
+        }
     }
 
     /// The user asked for something and nothing starts: say why.
@@ -1542,8 +1570,9 @@ mod app {
                 if what == WM_LBUTTONUP || what == NIN_BALLOONUSERCLICK {
                     with_app(|a| show(a.task));
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
-                    let (status, running) = with_app(|a| (a.status.clone(), a.runs.busy())).unwrap_or_default();
-                    tray_menu(hwnd, &status, running, starts_at_sign_in());
+                    let (status, talk, running) =
+                        with_app(|a| (a.status.clone(), talk_item(a), a.runs.busy())).unwrap_or_default();
+                    tray_menu(hwnd, &status, &talk, running, starts_at_sign_in());
                 }
                 LRESULT(0)
             }
@@ -1614,6 +1643,9 @@ mod app {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_ICON);
                     }
+                }
+                if added {
+                    with_app(|a| tell_taken_key(a));
                 }
                 if !added && !t::icon_retry(tries) {
                     with_app(|a| {
@@ -1739,7 +1771,8 @@ mod app {
             // Just after sign-in the notification area may not take the icon
             // yet: retry for a while instead of exiting (the task window opens
             // anyway, or, started at sign-in, when the retries run out).
-            if !add_icon(tray) {
+            let icon_added = add_icon(tray);
+            if !icon_added {
                 retry_icon(tray);
             }
 
@@ -1762,28 +1795,27 @@ mod app {
                     stopped: 0,
                     active: None,
                     listening: false,
+                    talk_key: false,
                     reused: false,
                     follow_ups: FollowUps::default(),
                 })
             });
             append_log(
                 task,
-                "Freefall for Windows (preview). Type a task and Run, or Talk (Ctrl+Alt+Space) and say it, or start Live. \
+                "Freefall for Windows (preview). Type a task and Run, or Talk (Ctrl+Shift+Space) and say it, or start Live. \
                  Drive (real clicks and keys) is off in this community build.",
             );
-            if RegisterHotKey(
-                Some(task),
-                HOTKEY_TALK,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                VK_SPACE.0 as u32,
-            )
-            .is_err()
-            {
-                append_log(task, "Ctrl+Alt+Space is taken by another program: use the Talk button.");
+            let talk_key = take_talk_key(task, TALK_KEYS);
+            with_app(|a| a.talk_key = talk_key);
+            if !talk_key {
+                append_log(task, t::TALK_KEY_TAKEN);
             }
             if !at_sign_in {
                 show(task);
                 let _ = UpdateWindow(task);
+            }
+            if icon_added {
+                with_app(|a| tell_taken_key(a));
             }
             with_app(start_brain);
             SetTimer(Some(tray), TIMER_BRAIN, t::BRAIN_CHECK_MS, None);
@@ -1990,6 +2022,7 @@ mod app {
                         stopped: 0,
                         active: None,
                         listening: false,
+                        talk_key: true,
                         reused: false,
                         follow_ups: FollowUps::default(),
                     })
@@ -2032,7 +2065,7 @@ mod app {
                 NOTICES.with(|n| n.borrow_mut().drain(..).collect())
             }
 
-            /// Ctrl+Alt+Space works while the window is closed.
+            /// The Talk key works while the window is closed.
             #[test]
             fn a_talk_key_that_starts_nothing_says_why_with_the_window_closed() {
                 if !given_desktop() {
@@ -2052,6 +2085,132 @@ mod app {
                     press(task);
                 });
                 assert!(notices().is_empty());
+            }
+
+            #[test]
+            fn a_taken_talk_key_is_told_with_the_window_closed() {
+                if !given_desktop() {
+                    return;
+                }
+                for (ours, open, told) in [
+                    (false, false, vec![t::TALK_KEY_TAKEN]),
+                    (false, true, vec![]), // its log has it
+                    (true, false, vec![]),
+                ] {
+                    with_a_closed_window(|task| {
+                        if open {
+                            show(task);
+                        }
+                        with_app(|a| {
+                            a.talk_key = ours;
+                            tell_taken_key(a);
+                            let key = if ours { "\tCtrl+Shift+Space" } else { "" };
+                            assert_eq!(talk_item(a), format!("Talk{key}"));
+                            a.active = Some(t::Kind::Talk);
+                            set_buttons(a);
+                            assert_eq!(talk_item(a), format!("Send{key}"));
+                        });
+                    });
+                    assert_eq!(notices(), told);
+                }
+            }
+
+            /// Real keys on the German layout, where the right Alt key is AltGr.
+            #[test]
+            fn altgr_with_space_goes_to_the_app_and_the_talk_key_talks() {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    ActivateKeyboardLayout, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+                    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KLF_ACTIVATE,
+                    LoadKeyboardLayoutW, MOD_ALT, SendInput, SetFocus, UnregisterHotKey,
+                };
+                if !given_desktop() {
+                    return;
+                }
+                const EXTENDED: u16 = 0x100;
+                const ALT_GR: &[u16] = &[0x38 | EXTENDED];
+                const CTRL_SHIFT: &[u16] = &[0x1D, 0x2A];
+                const SPACE: u16 = 0x39;
+                let send = |scan: u16, up: bool| {
+                    let mut flags = KEYEVENTF_SCANCODE;
+                    flags |= if scan & EXTENDED != 0 {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    };
+                    flags |= if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+                    let ki = KEYBDINPUT {
+                        wScan: scan & 0xFF,
+                        dwFlags: flags,
+                        ..Default::default()
+                    };
+                    let input = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 { ki },
+                    };
+                    assert_eq!(unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }, 1);
+                };
+                // What the thread gets in half a second: talks, and spaces for the app.
+                let pump = || {
+                    let (mut talks, mut spaces) = (0, 0);
+                    let until = Instant::now() + std::time::Duration::from_millis(500);
+                    let mut msg = MSG::default();
+                    while Instant::now() < until {
+                        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                            talks += usize::from(msg.message == WM_HOTKEY);
+                            let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                            spaces += usize::from(down && msg.wParam.0 == VK_SPACE.0 as usize);
+                            // Alt+Space, handed on, would open a menu and wait there.
+                            if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
+                                unsafe { DispatchMessageW(&msg) };
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    (talks, spaces)
+                };
+                let app = test_window();
+                for _ in 0..5 {
+                    show(app);
+                    let _ = unsafe { SetFocus(Some(app)) };
+                    pump();
+                    if unsafe { GetForegroundWindow() } == app {
+                        break;
+                    }
+                    // Windows gives the front to a process after a tap on Alt.
+                    [false, true].into_iter().for_each(|up| send(0x38, up));
+                }
+                assert_eq!(
+                    unsafe { GetForegroundWindow() },
+                    app,
+                    "the test's window has the keyboard"
+                );
+                let before = unsafe { GetKeyboardLayout(0) };
+                let mut seen = Vec::new();
+                for layout in [w!("00000407"), w!("00000409")] {
+                    unsafe { LoadKeyboardLayoutW(layout, KLF_ACTIVATE) }.unwrap();
+                    pump();
+                    for (keys, held) in [
+                        (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ALT_GR),
+                        (TALK_KEYS, ALT_GR),
+                        (TALK_KEYS, CTRL_SHIFT),
+                    ] {
+                        assert!(take_talk_key(app, keys));
+                        held.iter().for_each(|k| send(*k, false));
+                        send(SPACE, false);
+                        send(SPACE, true);
+                        held.iter().rev().for_each(|k| send(*k, true));
+                        seen.push(pump());
+                        unsafe { UnregisterHotKey(Some(app), HOTKEY_TALK) }.unwrap();
+                    }
+                }
+                unsafe {
+                    ActivateKeyboardLayout(before, KLF_ACTIVATE).unwrap();
+                    DestroyWindow(app).unwrap();
+                }
+                // The first is why the key has no Alt: there AltGr with Space talks.
+                let german = [(1, 0), (0, 1), (1, 0)];
+                let us = [(0, 1), (0, 1), (1, 0)];
+                assert_eq!(seen, [german, us].concat());
             }
 
             /// Started with the key: the user has to know when to speak.
