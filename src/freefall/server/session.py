@@ -632,6 +632,7 @@ class Session:
         if kind == 2 and self.live_is_connecting():
             # Kept for Live, never transcribed as push to talk. The start is
             # kept when it runs long, as in LiveAgent.feed_audio.
+            self.order = None  # the user is saying something else
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
             if len(self.live_waiting_audio) < MAX_LIVE_WAITING_CHUNKS:
@@ -1387,6 +1388,7 @@ class Session:
             and self.platform == "windows"
             and self.private_capture
             and self.live is None
+            and not self.live_is_connecting()
         )
 
     async def as_ordered(self, button):

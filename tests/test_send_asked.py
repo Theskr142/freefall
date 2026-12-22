@@ -162,6 +162,28 @@ def test_it_is_off_everywhere_else(monkeypatch, create):
     assert c.kinds == ["send"] and PRESS not in c.ran and not c.went
 
 
+def test_while_live_connects_a_send_asks_and_what_is_said_ends_the_order(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client("background", **ON) as (_, s):
+            assert s.takes_orders
+            s.order = order = object()
+            s.live_connecting = asyncio.create_task(asyncio.sleep(60))
+            try:
+                assert not s.takes_orders
+                assert s.order is order
+                s.media(HEADER.pack(2, 0.5, 0) + bytes(480))
+                assert s.live_waiting_audio == [bytes(480)] and s.order is None
+            finally:
+                s.live_connecting.cancel()
+                s.live_connecting = None
+                s.live_waiting_audio.clear()
+            assert s.takes_orders
+
+    asyncio.run(run())
+
+
 def test_a_replay_a_browser_and_other_words_ask(monkeypatch):
     assert go(monkeypatch, event=dict(replay=True)).asked == ASKED
     for app in ("Google Chrome", "Pale Moon", "Coinbase"):
