@@ -2,7 +2,7 @@
 
 A connection is kept for the next request only when the response on it was
 read to its end. The adapters stopped at the reply's last event ([DONE],
-message_stop): the response stayed unread, the connection was closed, and
+message_stop, response.completed): the response stayed unread, the connection was closed, and
 every planner turn opened a new one, with a TCP and a TLS handshake before
 each request.
 
@@ -20,10 +20,11 @@ import time
 import httpx
 import pytest
 
-from freefall.providers import _http
+from freefall.providers import _http, openai_responses
 from freefall.providers.anthropic import AnthropicProvider
 from freefall.providers.base import Message
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
+from freefall.providers.openai_responses import OpenAIResponses
 
 ASK = [Message("user", "hello")]
 
@@ -43,9 +44,17 @@ def messages(*texts: str) -> list[bytes]:
     return [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events]
 
 
+def responses(*texts: str) -> list[bytes]:
+    """An OpenAI Responses reply, ending with response.completed."""
+    events = [{"type": "response.output_text.delta", "delta": t} for t in texts]
+    events.append({"type": "response.completed", "response": {"usage": {"input_tokens": 7, "output_tokens": 3}}})
+    return [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events]
+
+
 ADAPTERS = {
     "openrouter": (lambda url: OpenAICompatibleProvider("m", "k", url, vendor="openrouter"), chat),
     "anthropic": (lambda url: AnthropicProvider("m", "k", url), messages),
+    "openai": (lambda url: OpenAIResponses("m", api_key="k", base_url=url), responses),
 }
 
 
@@ -190,7 +199,8 @@ def ask(monkeypatch, provider, replies: list[Reply], take=None, timeout=5.0) -> 
     async def run():
         transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=left.pop(0)))
         async with httpx.AsyncClient(transport=transport) as client:
-            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            for module in (_http, openai_responses):
+                monkeypatch.setattr(module, "client", lambda base_url: client)
             out = []
             for _ in replies:
                 stream, got = provider.stream(ASK), []
@@ -278,7 +288,8 @@ def test_a_stop_during_the_wait_is_not_swallowed(monkeypatch, adapter):
     async def run():
         transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
         async with httpx.AsyncClient(transport=transport) as client:
-            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            for module in (_http, openai_responses):
+                monkeypatch.setattr(module, "client", lambda base_url: client)
 
             async def turn():
                 return [s async for s in make("https://api.example.invalid/v1").stream(ASK)]
