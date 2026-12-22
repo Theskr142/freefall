@@ -771,9 +771,14 @@ class LiveAgent:
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
-        if self.last_act_t is not None:
-            # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+        if self.act_lock.locked() or self.last_act_t is not None:
+            # A backend can send act and check together. Wait for the action
+            # to finish without holding the action lock while the screen catches up.
+            def ready(f: Frame) -> bool:
+                return not self.act_lock.locked() and (self.last_act_t is None or f.t > self.last_act_t + 0.15)
+
+            if await self.s.ring.wait_for(ready, timeout=1.2) is None:
+                return {"ok": False, "error": "no fresh screen frame after the action"}
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
