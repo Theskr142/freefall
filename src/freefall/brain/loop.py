@@ -63,7 +63,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import build_context, local_now, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -2122,6 +2122,7 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app(), windows=resolve_platform(self.cfg.platform) == "windows")
             if self.app_notes
             else None,
+            now=local_now(),  # once, so the log below has the time the model got
         )
         context = build_context(**parts)
         log_turn = bool(self.telemetry)

@@ -306,7 +306,7 @@ _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Su
 
 
 def local_now() -> datetime:
-    """The date and time on the user's PC, where the brain runs."""
+    """The date and time on the computer that runs the brain, usually the user's own PC."""
     return datetime.now()
 
 
@@ -330,12 +330,15 @@ def build_context(
     elements_truncated: bool = False,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    now: datetime | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
     lines = [f"{'User asks' if guide else 'Task'}: {task}"]
-    now = local_now()
-    lines.append(f"Now: {_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}, the user's local time")
+    now = now or local_now()
+    lines.append(
+        f"Now: {_DAYS[now.weekday()]} {now:%Y-%m-%d %H:%M}, local time on the computer that runs Freefall's brain"
+    )
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
