@@ -2,6 +2,7 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 pub mod apps;
+pub mod ask_window;
 pub mod audio;
 pub mod awake;
 pub mod ax;
