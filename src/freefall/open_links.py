@@ -10,6 +10,8 @@ from .tlds import TLDS
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 # Never infer a web address from an absolute path or an application suffix.
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I | re.ASCII)
+# Apps whose name is also a web address. The site opens by its full address.
+_APPS = frozenset({"paint.net", "battle.net"})
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
 
@@ -21,6 +23,8 @@ def instant_link(name: str) -> str | None:
     top-level domain is real (IANA root zone): "budget.csv" or "Notes" stay
     names for the client to resolve as an app or folder.
     """
+    if name.lower() in _APPS:
+        return None
     host = re.split(r"[/#?]", name, maxsplit=1)[0]
     domain, _, port = host.partition(":")
     # Preserve bundle identifiers and common local names such as Notes.app.
