@@ -1272,7 +1272,9 @@ mod app {
         let running = app.runs.tell(|_| ()).is_some();
         if running && kind != t::Kind::Text && app.active == Some(kind) {
             if kind == t::Kind::Talk && !app.listening {
-                return append_log(app.task, "The microphone is not on yet: speak when it says Listening.");
+                let why = "The microphone is not on yet: speak when it says Listening.";
+                append_log(app.task, why);
+                return notice(app, why);
             }
             tell_client(app, "");
             if kind == t::Kind::Talk {
@@ -1412,6 +1414,7 @@ mod app {
                 if let Some(status) = app.active.and_then(|kind| t::listening_status(kind, &l)) {
                     app.listening = true;
                     set_status(app, status);
+                    notice(app, status);
                 }
             }
             Event::Done(number, end, s) => {
@@ -1997,6 +2000,47 @@ mod app {
                     press(task);
                 });
                 assert!(notices().is_empty());
+            }
+
+            /// Started with the key: the user has to know when to speak.
+            #[test]
+            fn a_talk_with_the_window_closed_says_when_the_microphone_is_on() {
+                if !given_desktop() {
+                    return;
+                }
+                with_a_closed_window(|task| {
+                    let press = || {
+                        let key = Some(WPARAM(HOTKEY_TALK as usize));
+                        unsafe { SendMessageW(task, WM_HOTKEY, key, Some(LPARAM(0))) };
+                    };
+                    let number = with_app(|a| {
+                        a.request = a.runs.begin().unwrap();
+                        // A client that waits for a line on its input.
+                        let mut cmd = Command::new("cmd.exe");
+                        cmd.args(["/d", "/c", "set /p x= & exit 0"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .creation_flags(CREATE_NO_WINDOW);
+                        let started = a.runs.run(a.request, || spawn(&mut cmd, true).map(|(p, _, _)| p));
+                        assert!(matches!(started, Start::Started));
+                        a.active = Some(t::Kind::Talk);
+                        a.request
+                    })
+                    .unwrap();
+                    press();
+                    let early = notices();
+                    assert!(early.len() == 1 && early[0].contains("not on yet"), "{early:?}");
+                    with_app(|a| on_event(a, Event::Line("voice: listening".into())));
+                    let on = notices();
+                    assert!(on.len() == 1 && on[0].starts_with("Listening"), "{on:?}");
+                    with_app(|a| on_event(a, Event::Line("task: voice: listening".into())));
+                    assert!(notices().is_empty(), "what was said is no status");
+                    press();
+                    with_app(|a| assert_eq!(a.active, None, "the second press sends it"));
+                    let runs = with_app(|a| a.runs.clone()).unwrap();
+                    assert_eq!(runs.wait(number), Some(0), "the client got the line");
+                });
             }
 
             #[test]
