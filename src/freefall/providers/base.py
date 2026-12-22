@@ -286,6 +286,7 @@ SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the w
 IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
 _NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
 _BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
+_NO_MODEL = re.compile(r"does not have access to model", re.I)  # OpenAI (403): the key works, for other models
 _FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
 
 
@@ -310,6 +311,8 @@ def refusal(e: BaseException) -> str | None:
         return "limit"  # OpenRouter: over in a moment
     if status == 402 or (status in (400, 429) and _NO_CREDIT.search(text)):
         return "credit"
+    if status == 403 and _NO_MODEL.search(text):
+        return "plan"
     if status in (401, 403) or (status == 400 and _BAD_KEY.search(text)):
         return "key"
     if status != 429:
