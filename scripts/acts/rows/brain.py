@@ -12,32 +12,37 @@ def texts(m):
     return c if isinstance(c, str) else "\n".join(p if isinstance(p, str) else str(getattr(p, "text", "") or "") for p in c)
 NOW = [""]
 def arrive(): open("C:/n/arrive", "w").close()
-def buttons(els, top):
-    """The Remove buttons from top to bottom, or the Close buttons of the tabs from left to right."""
-    if top == "Remove": return sorted((e for e in els if e[1] == "button" and e[2] == "Remove"), key=lambda e: e[4])
-    tabs = [e for e in els if "tab" in e[1] and e[2].startswith("Page ")]
-    y = tabs[0][4] if tabs else 20
-    row = sorted((e for e in els if e[1] == "button" and re.match(r"Close( tab)?$", e[2]) and abs(e[4] - y) < 25), key=lambda e: e[3])
-    return row if len(row) <= len(tabs) or not tabs else row[:len(tabs)]  # the last one closes the window
+FOOD = ("Milk", "Bread", "Cheese", "Butter", "Rice", "Eggs")
+def rows(els, tabs):
+    """What the list shows now: (name, its button), in order."""
+    if tabs:
+        names = sorted((e for e in els if e[1] == "tab" and e[2].startswith("Page ")), key=lambda e: e[3])
+        shut = sorted((e for e in els if e[1] == "button" and re.match(r"Close( tab)?$", e[2]) and names and abs(e[4] - names[0][4]) < 25 and e[3] < 900), key=lambda e: e[3])
+        return [(n[2].split()[1], c) for n, c in zip(names, shut)]
+    names = [e for e in els if e[1] == "text" and e[2] in FOOD]
+    got = [(n[2], min((e for e in els if e[1] == "button" and e[2] == "Remove" and abs(e[4] - n[4]) < 15), default=None, key=lambda e: abs(e[4] - n[4]))) for n in sorted(names, key=lambda e: e[4])]
+    return [g for g in got if g[1]]
 class Planner:
+    """Knows which entries have to go and presses for those still there, like a model that looks at each picture."""
     name = "openai:gpt-6-luna"; timing = None
-    def __init__(s): s.turn = {}
+    def __init__(s): s.turn = {}; s.want = {}
     async def stream(s, messages, *a, **k):
         c = texts(messages[-1]); task = re.search(r"Task: (.*)", c); task = task.group(1) if task else ""
         t = s.turn[task] = s.turn.get(task, 0) + 1
         NOW[0] = task
         els = [(int(n), r, ti or "", int(x), int(y)) for n, r, ti, x, y in re.findall(r'^#(\d+) (\w+)(?: "([^"]*)")?.*? @(-?\d+),(-?\d+)', c, re.M)]
-        b = buttons(els, "Close" if "tabs" in task else "Remove"); out = 'done "Done."\n'
-        press = lambda e: f"click {e[3]} {e[4]}\n" if "by position" in task else f"press #{e[0]}\n"
-        if t == 1: log("    LIST", [e[1:] for e in els if e[2] and e[1] != "menuitem"][:40])
-        if len(b) < 2: log("    NOT LISTED", els[:80]); out = 'done "Not listed."\n'
-        elif "in one go" in task and t == 1: out = press(b[0]) + press(b[1])
-        elif "one at a time" in task and t <= 2: out = press(b[0])
-        elif "new entry" in task and t == 1: out = press(b[0])
+        now = rows(els, "tabs" in task)
+        log("    LIST", now or [e[1:] for e in els if e[2]][:30], [e[2] for e in els if e[1] == "tab"])
+        first = False
+        if not now and task not in s.want: out = "wait 1000\n" if t <= 5 else 'done "Not listed."\n'
+        else:
+            if task not in s.want: s.want[task] = ["Milk"] if "new entry" in task else [n for n, _ in now[:2]]; first = True
+            left = [e for n, e in now if n in s.want[task]]
+            out = "".join(f"press #{e[0]}\n" for e in (left[:1] if "one at a time" in task else left)) if left and t <= 9 else 'done "Done."\n'
         log(f"[{task}] turn {t} controls {len(els)}")
         for l in c.splitlines():
             if l.startswith(("Feedback", "Confirmed", "- ")): log("   ", l[:300])
-        if "new entry while thinking" in task and t == 1: arrive()
+        if first and "new entry while thinking" in task: arrive()
         await asyncio.sleep(1.5)
         log("    writes", repr(out))
         for l in out.splitlines(True): yield l

@@ -39,27 +39,3 @@ jobs:
         run: |
           Copy-Item "scripts\acts\rows" C:\p -Recurse
           & C:\p\run.ps1
-
-  core:
-    name: Format, clippy and core tests
-    if: github.repository_owner != 'walidboulanouar'
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Both branches, both commits
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          bad=0; export CARGO_TARGET_DIR=/tmp/t
-          for c in 5c02d47c5be20c846cf9c6850988b00d77a6e033 fb7bff0a31e99b7bb3e42217d74c88838ca592c8 abf384c945cf8ec23a1f1022becbf2657a41d585 ea1204dd09d82f502debcfd1223e30acbd123e7e; do
-            git worktree add -q --detach "/tmp/$c" "$c"; cd "/tmp/$c/clients"
-            cargo fmt -p freefall-client-core -- --check && f=ok || { f=BAD; bad=1; }
-            cargo clippy -q --locked -p freefall-client-core --all-targets -- -D warnings && l=ok || { l=BAD; bad=1; }
-            cargo test -q --locked -p freefall-client-core && t=ok || { t=BAD; bad=1; }
-            echo "RESULT $c format $f clippy $l tests $t"; cd - > /dev/null
-          done
-          exit $bad

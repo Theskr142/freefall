@@ -16,14 +16,14 @@ foreach($v in $versions.Keys){ $r="C:\s-$v"; git clone -q --config core.autocrlf
   $brains[$v]=Start-Process $py -ArgumentList "$d\brain.py","C:\n\data-$v","C:\n\brain-$v.log","$port" -PassThru -WindowStyle Hidden -RedirectStandardError "C:\n\brain-$v.err" -RedirectStandardOutput "C:\n\brain-$v.out"
   for($i=0;$i -lt 60 -and -not (Test-Path "C:\n\brain-$v.log");$i++){Start-Sleep 1}; Start-Sleep 2; Get-Content "C:\n\brain-$v.log" | ForEach-Object { "RESULT brain $v $_" }; if(-not (Select-String -Path "C:\n\brain-$v.log" -SimpleMatch "s-$v" -Quiet)){ "RESULT brain $v runs the wrong files"; exit 1 } }
 Remove-Item Env:PYTHONPATH
-Set-Content C:\n\app.log 'start' -Encoding ascii
+'app','list','other' | ForEach-Object { Set-Content "C:\n\$_.log" 'start' -Encoding ascii }  # one writer each
 $web=Start-Process $py -ArgumentList "$d\web.py","C:\n\app.log","$d\page.html" -PassThru -WindowStyle Hidden
 $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; $sum=[ordered]@{}; $script:no=0
 function Wait-Win($title,$s=30){ for($i=0;$i -lt $s*10;$i++){ $h=[W]::Find('',$title); if($h -ne [IntPtr]::Zero){ return $h }; Start-Sleep -Milliseconds 100 }; [IntPtr]::Zero }
 function Case($v,$app,$words,$place,$round){
   $script:no++; $task="$words, $app, $place, round $round"; $title=if($app -eq 'rowlist'){ 'Row list' }elseif($words -match 'tabs'){ 'Page Four' }else{ 'Rows' }
-  Remove-Item C:\n\arrive -ErrorAction SilentlyContinue; $skip=@(Get-Content C:\n\app.log).Count
-  if($app -eq 'rowlist'){ Start-Process C:\n\rowlist.exe 'C:\n\app.log','Milk,Bread,Cheese,Butter,Rice' }
+  Remove-Item C:\n\arrive -ErrorAction SilentlyContinue; $heard=if($app -eq 'rowlist'){ 'C:\n\list.log' }else{ 'C:\n\app.log' }; $skip=@(Get-Content $heard).Count
+  if($app -eq 'rowlist'){ Start-Process C:\n\rowlist.exe 'C:\n\list.log','Milk,Bread,Cheese,Butter,Rice' }
   else { $urls=if($words -match 'tabs'){ 'One','Two','Three','Four','Five' | ForEach-Object { "http://127.0.0.1:8912/#$_" } }elseif($words -match 'flat'){ 'http://127.0.0.1:8912/#flat' }else{ 'http://127.0.0.1:8912/#list' }; if($words -match 'tabs'){ $title='Page' }
     Start-Process $edge (@("--user-data-dir=C:\n\prof-$($script:no)",'--hide-crash-restore-bubble','--no-first-run','--no-default-browser-check','--disable-sync','--start-maximized')+@($urls)) }
   $h=Wait-Win $title; Start-Sleep 5; $reached=[W]::Front($h)
@@ -31,7 +31,7 @@ function Case($v,$app,$words,$place,$round){
   $o='C:\n\o.txt'; Remove-Item $o,"$o.err" -ErrorAction SilentlyContinue; $before=@(Get-Content "C:\n\brain-$v.log").Count
   $c=Start-Process "C:\n\ff-$v.exe" -ArgumentList '--brain',"ws://127.0.0.1:$($ports[$v])/v1/session",'--mode','background','--private',$app,'--yes','--seconds','45','--text',"`"$task`"" -PassThru -NoNewWindow -RedirectStandardOutput $o -RedirectStandardError "$o.err"
   $null=$c.Handle; if(-not $c.WaitForExit(70000)){ 'RESULT  still running after 70 s'; $c.Kill() }; Start-Sleep 2
-  $log=@(Get-Content C:\n\app.log -Encoding utf8 | Select-Object -Skip $skip); $gone=(@($log -match '^REMOVED ') -replace '^REMOVED ','') -join ', '
+  $log=@(Get-Content $heard -Encoding utf8 | Select-Object -Skip $skip); $gone=(@($log -match '^REMOVED ') -replace '^REMOVED ','') -join ', '
   if($words -match 'tabs'){ $n=@(Get-Content C:\n\app.log).Count; Start-Sleep 4; $live=@(Get-Content C:\n\app.log | Select-Object -Skip $n | Where-Object { $_ -match '^ALIVE ' }) -replace '^ALIVE ',''; $gone=(@('One','Two','Three','Four','Five') | Where-Object { $live -notcontains $_ }) -join ', '; $want='One, Two' }
   elseif($words -match 'new entry'){ $want='Milk' }else{ $want='Milk, Bread' }
   $ok=if($gone -ceq $want){ 'RIGHT' }elseif(-not $gone -or $want.StartsWith("$gone,")){ 'TOO FEW, nothing wrong pressed' }else{ 'WRONG ROW' }
