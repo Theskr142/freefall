@@ -11,7 +11,7 @@ from brain_host import as_brain_host
 from test_gate_bypasses import REPORT, el, run
 from test_gate_focus_holds import FakeDecider, parse_line, parse_table, payload
 
-from freefall.decide.local import closes_apps, loses_work, replaces_file, risky
+from freefall.decide.local import closes_apps, loses_work, replaces_file, risky, will_delete
 from freefall.safety.gate import SafetyGate
 
 WORD = "Do you want to save changes to Report.docx?"
@@ -128,6 +128,14 @@ PROCESS = (
     "lose any unsaved data."
 )
 TURNS_OFF = "Shut Down Windows. What do you want the computer to do? Closes all apps and turns off the PC."
+POINTS = "Some of your older restore points will be deleted, are you sure you want to continue?"
+BACKUP = (
+    "Any other existing files or folders on the recovery destination that were not part of the backup will be "
+    "deleted. Do you want to continue?"
+)
+KEY = "All value entries and subkeys of this key will be deleted. Do you want to continue the operation?"
+SITE = "All data and cookies stored by example.com will be deleted."
+SIGN_OUT = "Some data was not synced. If you sign out now, this data (3 items) will be deleted."
 LATER = "The changes apply after you restart your PC."
 
 CLOSES = [
@@ -196,6 +204,43 @@ CLOSES = [
     ("시스템 종료", ""),
     ("업데이트 및 다시 시작", ""),
     ("작업 끝내기", ""),
+]
+DELETES = [
+    ("Yes", POINTS),
+    ("Yes", BACKUP),
+    ("Yes", KEY),
+    ("Reset", SITE),
+    ("Sign out", SIGN_OUT),
+    ("OK", "Your favorites and browsing data will be erased from this device."),
+    ("Continue", "The drive would be completely wiped."),
+    ("Next", "Everything on it will then be deleted!"),
+    ("Aceptar", "Se eliminarán todos los datos y las cookies de example.com."),
+    ("Continuer", "Toutes les données de ce site seront définitivement supprimées."),
+    ("Zurücksetzen", "Alle Daten und Cookies von example.com werden gelöscht."),
+    ("Abmelden", "Wenn Sie sich jetzt abmelden, werden diese Daten (3 Elemente) gelöscht."),
+    ("Continuar", "Todos os dados deste site serão excluídos."),
+    ("Sim", "O perfil vai ser eliminado."),
+    ("Продолжить", "Все данные этого сайта будут удалены."),
+    ("OK", "You no longer have access to it, and folders with no owner will be deleted."),
+]
+KEEPS = [
+    ("No", POINTS),
+    ("Cancel", SITE),
+    ("Yes", "No files will be deleted. Do you want to continue?"),
+    ("OK", "None of your files will be deleted."),
+    ("OK", "Your files will not be deleted."),
+    ("OK", "Your files won't be deleted."),
+    ("OK", "Your files will never be deleted."),
+    ("OK", "3 messages were deleted."),
+    ("Aceptar", "Los archivos no se eliminarán."),
+    ("Continuer", "Vos fichiers ne seront pas supprimés."),
+    ("Weiter", "Ihre Dateien werden nicht gelöscht."),
+    ("Weiter", "Keine Dateien werden gelöscht."),
+    ("Weiter", "3 Nachrichten gelöscht."),
+    ("Continuar", "Os arquivos não serão excluídos."),
+    ("Продолжить", "Файлы не будут удалены."),
+    ("OK", "The file could not be deleted."),
+    ("Open", "Deleted Items"),
 ]
 STAYS_OPEN = [
     ("Restart", ""),  # a video, a game
@@ -270,6 +315,16 @@ def test_a_button_that_restarts_the_pc_or_ends_an_app_asks(name, dialog):
     assert verdict(name, dialog).action == "confirm"
 
 
+@pytest.mark.parametrize("name, dialog", DELETES)
+def test_a_button_under_a_text_that_says_what_will_be_deleted_asks(name, dialog):
+    assert verdict(name, dialog).action == "confirm"
+
+
+@pytest.mark.parametrize("name, dialog", KEEPS)
+def test_a_text_that_deletes_nothing_runs(name, dialog):
+    assert verdict(name, dialog).action == "allow"
+
+
 @pytest.mark.parametrize("name, dialog", STAYS_OPEN)
 def test_a_button_that_only_mentions_a_restart_runs(name, dialog):
     assert verdict(name, dialog).action == "allow"
@@ -323,6 +378,10 @@ def test_long_dialog_text_stays_fast():
         "restart your ",
         "restart your pc ",
         "yes to ",
+        "no will be ",
+        "will x be x ",
+        "werden x ",
+        "seront x ",
     ):
         start = time.perf_counter()
         loses_work("Yes", piece * 4000)
@@ -330,4 +389,5 @@ def test_long_dialog_text_stays_fast():
         closes_apps("Yes", piece * 4000)
         closes_apps("Restart", piece * 4000)
         closes_apps(piece * 4000, "")
+        will_delete(piece * 4000)
         assert time.perf_counter() - start < 1.0, piece

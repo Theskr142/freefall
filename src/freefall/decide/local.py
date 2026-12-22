@@ -69,6 +69,18 @@ _LOSES_WORK = re.compile(
 _GOES_ON = re.compile(
     r"yes|ok|okay|continue|proceed|reload|leave(?: (?:page|site|anyway))?|(?:close|exit|quit)(?: anyway)|exit|quit"
 )
+# A dialog that says what its button does to things that are there ("Some older
+# restore points will be deleted"). RISKY leaves "deleted" out, because names
+# have it too ("Deleted Items"), so this is for the text of a dialog only.
+_WILL_DELETE = re.compile(
+    r"\b(?:(?:will|would)(?: (?!not\b|never\b)\w+)? be(?: \w+)? (?:deleted|erased|wiped)|"
+    r"(?<!\bno )se (?:eliminar|borrar)án?|"  # es
+    r"(?:sera|seront)(?: (?!pas\b|jamais\b)\w+)? (?:supprimé|effacé)e?s?|"  # fr
+    r"(?:wird|werden)\b(?:(?!\b(?:nicht|keine?|nie)\b).){0,80}\bgelöscht|"  # de
+    r"(?<!\bnão )(?:ser(?:á|ão)|v(?:ai|ão) ser)(?: \w+)? (?:excluíd|apagad|eliminad)[ao]s?|"  # pt
+    r"(?<!\bне )(?:будет|будут)(?: \w+)? (?:удал[её]н|ст[её]рт)[аоы]?)\b"  # ru
+)
+_NOTHING = re.compile(r"\s*(?:no (?!longer\b)|(?:none|nothing|keine?|aucune?|nenhuma?)\b)")
 # Writing over a file that is already there: it does not go to the trash.
 # "Replace All" alone is also a button of every find-and-replace window.
 _REPLACES = re.compile(
@@ -281,6 +293,14 @@ def risky(text: str) -> bool:
         if _match(t) or _match(t.translate(_LOOKALIKES)):
             return True
     return False
+
+
+def will_delete(dialog: str) -> bool:
+    """The dialog's text says that something will be deleted. "No files will
+    be deleted" and "will not be deleted" say the opposite."""
+    return any(
+        _WILL_DELETE.search(part) and not _NOTHING.match(part) for part in re.split(r"[.!?;:,\n]", normalize(dialog))
+    )
 
 
 def loses_work(name: str, dialog: str) -> bool:
