@@ -110,12 +110,19 @@ minutes. It does the same when its brain is there and does not answer two
 connection checks in a row. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
-characters. Talk (or Ctrl+Alt+Space) records from the moment the status
-says Listening until it is pressed again, which sends it. Nothing else
-sends it: after 110 s it is dropped. Live runs until it is pressed again;
-Drive is not offered; each confirmation the brain asks for is denied, as in
-the headless client. Settings also hold the Live model and its key, and the
-speech-to-text for Talk. The menu's "Start when
+characters. Talk (or Ctrl+Alt+Space) records from the moment the status says
+Listening until it is pressed again, which sends it. Nothing else sends it:
+after 110 s it is dropped. Live runs until it is pressed again; Drive is not
+offered; each confirmation the brain asks for is denied, as in the headless
+client. Settings also hold the Live model and its key, and the speech-to-text
+for Talk. For a follow-up ("April" after "March or April?") the tray sends
+your last three requests and Freefall's answers along with the next one, and
+the dialog says so. They are kept in its memory only, for 30 minutes at most,
+and forgotten when you change the mode or the app, save Settings or quit, and
+when the brain names other services. Requests to work in one app stay with
+that app. Only your words and Freefall's answers are kept: no picture of the
+screen, though an answer can repeat something Freefall read for you, and
+nothing of Live. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
 sign-in only the icon appears; click it for the task window. While that

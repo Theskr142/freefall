@@ -276,6 +276,8 @@ pub fn recipients(output: &str) -> Option<String> {
 pub const UNVERIFIED_BRAIN: &str = "Freefall did not start the brain at this address: it was already running \
      and cannot prove it is Freefall's. What you share goes to whatever program answers there.";
 
+const SHARED_WITH: &str = "with the brain on this computer while it runs.";
+
 /// The question the tray asks before a run sends anything. `unverified`:
 /// the tray did not start the brain, so nothing proves who receives it.
 pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified: bool) -> String {
@@ -295,9 +297,15 @@ pub fn consent_question(recipients: &str, private: &str, kind: Kind, unverified:
         String::new()
     };
     format!(
-        "{warning}This task shares {what} and the text of that app with the brain on this computer while it runs.\n\n\
+        "{warning}This task shares {what} and the text of that app {SHARED_WITH}\n\n\
          {recipients}\n\nEsc twice stops everything. Start the task?"
     )
+}
+
+/// The same question when earlier requests go along. That comes before the
+/// services, so the person reads who gets them.
+pub fn also_earlier(question: &str) -> String {
+    question.replacen(SHARED_WITH, &format!("{SHARED_WITH} {}", crate::follow_up::NOTICE), 1)
 }
 
 /// The status once the user said yes. The client still connects and opens the
@@ -922,6 +930,9 @@ mod tests {
         assert!(consent_question(&r, "", Kind::Live, false).contains("your microphone until you stop Live"));
         assert!(!q.contains(UNVERIFIED_BRAIN));
         assert!(consent_question(&r, "", Kind::Text, true).starts_with(UNVERIFIED_BRAIN));
+        let more = also_earlier(&q);
+        let at = |text: &str| more.find(text).unwrap();
+        assert!(at("while it runs.") < at(crate::follow_up::NOTICE) && at(crate::follow_up::NOTICE) < at("Anthropic"));
     }
 
     #[test]
