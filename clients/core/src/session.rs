@@ -648,6 +648,11 @@ impl<T: Transport> Client<T> {
             .is_some_and(|t| self.b.probe.start_time(t.pid) != Some(t.start_time))
     }
 
+    /// It ended in a crash.
+    pub fn app_crashed(&self) -> bool {
+        self.binding().is_some_and(|t| self.b.probe.crashed(t))
+    }
+
     /// The shared app runs and shows no window: closed to the tray, minimized
     /// or hidden, as the last capture found it.
     pub fn app_hidden(&self) -> bool {

@@ -184,6 +184,12 @@ pub fn out_of_sight(scope: &CaptureScope, display_bounds: [f64; 4], windows: &[W
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+
+    /// This process ended in a crash. False while it runs, when it closed by
+    /// itself or was closed, and when that is not known.
+    fn crashed(&self, _process: TargetBinding) -> bool {
+        false
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from
