@@ -56,7 +56,10 @@ mod app {
     use freefall_windows::tray as t;
     use freefall_windows::win::{apps, question};
     use windows::Win32::Foundation::*;
-    use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_BTNFACE, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, UpdateWindow,
+    };
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Recovery::{
@@ -884,11 +887,30 @@ mod app {
         }
     }
 
+    /// A minimized window comes back where it was, also when that screen is
+    /// gone. Windows only moves the ones that are open or hidden by then.
+    fn onto_a_screen(hwnd: HWND) {
+        let mut near = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
+                && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut near).as_bool()
+            {
+                let RECT { left, top, .. } = near.rcWork;
+                let keep = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(hwnd, None, left + 60, top + 60, 0, 0, keep);
+            }
+        }
+    }
+
     fn show(hwnd: HWND) {
         unsafe {
             // SW_SHOW leaves a minimized window minimized.
             let minimized = IsIconic(hwnd).as_bool();
             let _ = ShowWindow(hwnd, if minimized { SW_RESTORE } else { SW_SHOW });
+            onto_a_screen(hwnd);
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -2534,7 +2556,8 @@ mod app {
                 assert!(open);
             }
 
-            /// A minimized window shows no log either, and a click brings it back.
+            /// A minimized window shows no log either, and a click brings it back,
+            /// to a screen when the one it was on is gone.
             #[test]
             fn a_minimized_window_counts_as_closed_and_a_click_restores_it() {
                 if !given_desktop() {
@@ -2543,6 +2566,7 @@ mod app {
                 with_a_closed_window(|task| {
                     let minimized = || unsafe { IsIconic(task) }.as_bool();
                     unsafe {
+                        let _ = SetWindowPos(task, None, 20_000, 20_000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                         let _ = ShowWindow(task, SW_SHOWMINNOACTIVE);
                     }
                     assert!(minimized());
@@ -2552,6 +2576,8 @@ mod app {
                     let click = Some(LPARAM(NIN_BALLOONUSERCLICK as isize));
                     unsafe { SendMessageW(task, WM_TRAY, Some(WPARAM(1)), click) };
                     assert!(!minimized());
+                    let screen = unsafe { MonitorFromWindow(task, MONITOR_DEFAULTTONULL) };
+                    assert!(!screen.is_invalid(), "nobody sees it there");
                 });
             }
 
