@@ -77,6 +77,20 @@ import Testing
         #expect(t.contains("Bearer [redacted]") && t.contains("alt=sse") && t.hasPrefix("bad "))
     }
 
+    @Test func aLongerSecretIsReplacedBeforeAShorterOneItStartsWith() {
+        let short = "prefix-value-1234", long = "prefix-value-1234-and-more-5678"
+        #expect(BrainLaunch.redact("a \(long) b", secrets: [short, long]) == "a [redacted] b")
+    }
+
+    @Test func urlCredentialsAreScrubbedAndTheHostStays() {
+        let proxy = "socks5://" + "bob" + ":" + "p@ss/w0rd" + "@10.0.0.2:1080"  // built at run time for scanners
+        #expect(BrainLaunch.redact("via \(proxy) down", secrets: [])
+            == "via socks5://[redacted]@10.0.0.2:1080 down")
+        #expect(BrainLaunch.redact("see https://example.com/path@v2 ok", secrets: [])
+            == "see https://[redacted]@v2 ok", "the last @ of the token: the same rule as the brain")
+        #expect(BrainLaunch.redact("plain https://example.com/a", secrets: []) == "plain https://example.com/a")
+    }
+
     @Test func demoModelAlwaysGetsADryRun() {
         // Demo picked with Drive allowed: the scripted click and typing must stay a dry run
         // (or Guide, which never acts and refuses those lines in the executor).
@@ -116,7 +130,7 @@ import Testing
         #expect(BrainLaunch.rootNextTo(bundlePath: app) == "/src/freefall")
         let recorded = try command(.init(python: "/x/.venv/bin/python", root: "/x"), files: ["/x/.venv/bin/python", "/x/pyproject.toml"])
         #expect(recorded.executable == "/x/.venv/bin/python")
-        #expect(recorded.arguments == ["-m", "freefall.cli", "serve", "--host", "127.0.0.1", "--port", "8765", "--provider", "fake:demo"])
+        #expect(recorded.arguments == ["-m", "freefall.cli", "serve", "--host", "127.0.0.1", "--port", "8765", "--app-provider", "fake:demo"])
         let near = try command(nil, files: ["/src/freefall/pyproject.toml", "/src/freefall/.venv/bin/python"])
         #expect(near.executable == "/src/freefall/.venv/bin/python")
     }
@@ -129,7 +143,7 @@ import Testing
                               files: [bundled, "/x/.venv/bin/python", "/x/pyproject.toml", "/src/freefall/pyproject.toml"])
         #expect(cmd.executable == bundled && cmd.bundled)
         #expect(cmd.arguments == ["-I", "-B", "-u", "-m", "freefall.cli", "serve", "--host", "127.0.0.1",
-                                  "--port", "8765", "--provider", "fake:demo"])
+                                  "--port", "8765", "--app-provider", "fake:demo"])
         // Without it, the source-build order is unchanged and not marked bundled.
         let venv = try command(.init(python: "/x/.venv/bin/python", root: "/x"), files: ["/x/.venv/bin/python", "/x/pyproject.toml"])
         #expect(venv.executable == "/x/.venv/bin/python" && !venv.bundled && venv.arguments.first == "-m")
@@ -191,7 +205,7 @@ import Testing
                                         host: "127.0.0.1", port: 1, providerSpec: "fake:demo",
                                         extraArguments: BrainLaunch.Voice(local: true, model: LocalSpeechModel.all[0].id).serveArguments,
                                         exists: { $0 == "/x/py" })
-        #expect(Array(c.arguments.suffix(4)) == ["--provider", "fake:demo", "--stt", "parakeet:v3"])
+        #expect(Array(c.arguments.suffix(4)) == ["--app-provider", "fake:demo", "--stt", "parakeet:v3"])
     }
 
     @Test func fallsBackToUvThenExplains() throws {

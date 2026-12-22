@@ -43,8 +43,20 @@ def usage_from(u: dict[str, Any]) -> Usage:
     return out
 
 
+def why(resp: dict[str, Any]) -> str:
+    """Why a response did not finish, in the service's words or its code."""
+    details = resp.get("status_details")
+    details = details if isinstance(details, dict) else {}
+    err = details.get("error")
+    err = err if isinstance(err, dict) else {}
+    return str(err.get("message") or err.get("code") or details.get("reason") or "the service gave no reason")
+
+
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
+    # For about 2 s after an act, changed frames (mostly small crops) go out
+    # faster so the model sees the result; keep_images bounds what stays billed.
+    burst_fps = 2.5
     audio_rate = 24_000
     prefers_crops = True
     keep_images = 2
@@ -190,7 +202,9 @@ class OpenAIRealtimeBackend:
             try:
                 ev = json.loads(await self._ws.recv())
             except ConnectionClosed as exc:
-                yield LiveEvent("error", text=f"closed ({exc.code})")
+                close = exc.rcvd or exc.sent
+                said = f"closed ({close.code if close else 1006})"
+                yield LiveEvent("error", text=said, args={"why": close.reason if close else ""})
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
@@ -227,15 +241,16 @@ class OpenAIRealtimeBackend:
                 elif status == "cancelled":
                     yield LiveEvent("interrupted")
                 elif status in ("failed", "incomplete"):
-                    # The session stays open. Report the outcome without the
-                    # provider's free-form details, then finish this turn.
-                    yield LiveEvent("error", text=f"Realtime response: {status}")
+                    # The session stays open and this turn ends. The service's
+                    # own words (a used-up quota) are for the user only.
+                    yield LiveEvent("error", text=f"Realtime response: {status}", args={"reason": why(resp)})
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
                 yield LiveEvent("turn_complete")
             elif kind == "error":
                 err = ev.get("error") or {}
-                yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
+                code, words = err.get("code"), err.get("message")
+                yield LiveEvent("error", text=str(code or words or "error"), args={"why": str(words or code or "")})
 
     async def close(self) -> None:
         cm, self._cm, self._ws = self._cm, None, None

@@ -159,15 +159,26 @@ def run_failing(monkeypatch, provider_fails):
             raise RuntimeError("executor went away")
 
         brain._dispatch = broken
+
+    async def no_wait(s):
+        pass
+
+    brain._blip_sleep = no_wait
     return asyncio.run(brain.run("search for Jev"))
 
 
 def test_brain_names_the_model_when_its_call_fails(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=True)
     assert result.status == "error" and result.failed_model == "fake:scripted"
-    assert result.error == "ConnectError: refused, key [redacted] (llm.example)"
+    # A connection error is a blip: planned once more (a model failure says what to do next), then
+    # the error leads with the next step.
+    detail = "ConnectError: refused, key [redacted] (llm.example)"
+    assert (
+        result.error
+        == f"Check your connection or proxy, then try again. (the model call failed after one retry: {detail})"
+    )
     message = failure_message(result)
-    assert message == "Model call failed (fake:scripted): ConnectError: refused, key [redacted] (llm.example)"
+    assert message == f"Model call failed (fake:scripted): {result.error}"
     assert "verification" not in message
 
 
