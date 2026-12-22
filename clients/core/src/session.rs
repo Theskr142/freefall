@@ -144,6 +144,9 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    /// The display bounds each kept frame was captured with, by frame seq:
+    /// pushed and dropped together with `frames`.
+    frame_bounds: VecDeque<(u32, [f64; 4])>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -191,6 +194,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            frame_bounds: VecDeque::new(),
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -433,8 +437,10 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
+        self.frame_bounds.push_back((seq, bounds));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
+            self.frame_bounds.pop_front();
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
@@ -705,6 +711,24 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// A pointer line names a frame, and that frame's pixels map to the
+    /// screen through the display bounds it was captured with. A display
+    /// that moved, changed size or went away since then puts the same pixels
+    /// somewhere else, so the whole line is refused before anything is
+    /// posted: `stale_target`, the screen changed, and the brain plans again
+    /// on a newer frame. The layout is read live, as each capture cycle
+    /// reads it (#748). Only lines with a frame point come here: keys, holds
+    /// and releases carry none and never read the display.
+    fn frame_in_place(&mut self, seq: u32) -> Result<(), String> {
+        let captured = self.frame_bounds.iter().find(|(s, _)| *s == seq).map(|(_, b)| *b);
+        self.b.capture.refresh();
+        let now = self.b.capture.display_bounds(self.cfg.scope.display());
+        if captured.is_none() || captured != now {
+            return Err("stale_target".into());
+        }
+        Ok(())
+    }
+
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -740,6 +764,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if line.point().is_some() {
+            self.frame_in_place(seq)?;
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
