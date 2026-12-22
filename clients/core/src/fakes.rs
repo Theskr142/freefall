@@ -108,11 +108,16 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// What `focus` reports.
+    pub focus: Rc<RefCell<Option<i64>>>,
 }
 
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn focus(&self, _target: TargetBinding) -> Option<i64> {
+        *self.focus.borrow()
     }
     fn post(
         &mut self,
@@ -184,6 +189,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub focus: Rc<RefCell<Option<i64>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -212,6 +218,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        focus: input.focus.clone(),
         alive: probe.alive.clone(),
     };
     (

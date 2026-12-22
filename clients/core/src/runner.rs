@@ -11,8 +11,8 @@
 //! or the end of input; `--voice-file`: a WAV file) or Live (`--live`: the
 //! screen and the microphone stream to the Live model until Enter, Esc twice
 //! or `--seconds`). Drive is refused in this build.
-//! Confirmations are denied: this build refuses `--confirm ask`, which
-//! printed each one as a `confirm-request:` line and took a `yes` on stdin.
+//! Confirmations are denied: this build refuses `--confirm ask`, which prints
+//! each one as an `ask` line and takes `answer <id> yes` on stdin (`crate::ask`).
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
@@ -21,6 +21,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::ask::{self, Outcome};
 use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
@@ -28,10 +29,10 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 use crate::voice::{self, AudioSink, Control, OpenMic};
-use std::rc::Rc;
 
 /// Where a spoken task comes from.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,8 +184,6 @@ const REFUSED_REQUEST: [&str; 6] = [
     "audio_empty",
     "audio_busy",
 ];
-/// The prefix of a confirmation question on stdout (the tray looks for it).
-pub const CONFIRM_PREFIX: &str = "confirm-request:";
 /// How the line starts that says the microphone is on (the tray looks for it):
 /// words spoken before it are not heard.
 pub const TALK_LISTENING: &str = "voice: listening";
@@ -313,6 +312,8 @@ pub fn run_with_output(
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
+    // What a model, an app or the brain wrote cannot start a line of its own.
+    let mut output = |line: String| output(ask::one_line(&line));
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
@@ -332,6 +333,9 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.drive_consent = a.drive_consent;
+    if a.confirm_ask {
+        cfg.confirm = ConfirmPolicy::Ask;
+    }
     cfg.live = a.live;
     cfg.voice_out = a.live && a.speak && hooks.speaker.is_some();
     if let Some(name) = &a.private {
@@ -389,16 +393,7 @@ pub fn run_with_output(
     // Stdin lines: the end of a push to talk or of Live, and confirmation
     // answers. Read only after consent, which may read stdin itself.
     let needs_control = a.confirm_ask || a.voice == Some(Voice::Mic) || (a.live && a.voice.is_none());
-    let control = hooks
-        .control
-        .take()
-        .or_else(|| needs_control.then(Control::stdin))
-        .map(Rc::new);
-    if a.confirm_ask
-        && let Some(lines) = control.clone()
-    {
-        c.set_confirmer(Box::new(move |r| ask_confirm(&lines, r)));
-    }
+    let control = hooks.control.take().or_else(|| needs_control.then(Control::stdin));
     if a.live
         && a.speak
         && let Some(play) = hooks.speaker.take()
@@ -434,7 +429,7 @@ pub fn run_with_output(
             Some((_, samples)) => Box::new(move || Ok(voice::file_source(samples))),
             None => hooks.mic.take().ok_or(NO_MICROPHONE)?,
         };
-        live(&mut c, a, mic, control.as_deref(), &mut output)
+        live(&mut c, a, mic, control.as_ref(), &mut output)
     } else {
         // --seconds is the task's time. Talking has its own limit, MAX_TALK.
         let mut start = Instant::now();
@@ -447,7 +442,7 @@ pub fn run_with_output(
                     }
                     None => mic.ok_or(NO_MICROPHONE)?,
                 };
-                talk(&mut c, &mut source, control.as_deref(), &mut output)?;
+                talk(&mut c, &mut source, control.as_ref(), &mut output)?;
                 start = Instant::now();
             }
             None => c.send_text(a.text.as_deref().unwrap_or_default())?,
@@ -461,9 +456,13 @@ pub fn run_with_output(
                 || start.elapsed(),
                 &mut output,
                 a.voice.is_some(),
+                control.as_ref(),
             )
         }
     };
+    // Nobody can answer a question once the run is over.
+    let _ = c.close_question(Outcome::Gone);
+    show_questions(&mut c, &mut output);
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -493,24 +492,28 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.map_err(|e| ask::one_line(&e))
 }
 
-/// One confirmation: the question on stdout, the answer from the launcher
-/// (or the terminal). Only `yes` approves; silence until the brain's
-/// countdown runs out is a no.
-fn ask_confirm(lines: &Control, r: &crate::protocol::ConfirmRequest) -> bool {
-    use std::io::Write;
-    println!(
-        "{CONFIRM_PREFIX} {} (type yes and Enter within {:.0} s to allow it; anything else denies)",
-        r.summary.replace(['\r', '\n'], " "),
-        r.countdown_s
-    );
-    let _ = std::io::stdout().flush();
-    let wait = Duration::from_secs_f64((r.countdown_s - 1.0).clamp(1.0, 300.0));
-    let approved = lines.line_within(wait).is_some_and(|l| voice::approves(&l));
-    println!("confirm: {}", if approved { "allowed" } else { "denied" });
-    approved
+/// Read what the launcher typed: `answer <id> yes|no` goes to the question it
+/// names and never does anything else. Returns the first other line.
+fn typed<T: Transport>(c: &mut Client<T>, control: Option<&Control>) -> Result<Option<String>, String> {
+    while let Some(line) = control.and_then(Control::try_line) {
+        match ask::parse_answer(&line) {
+            Some((id, yes)) => {
+                c.answer(id, yes)?;
+            }
+            None => return Ok(Some(line)),
+        }
+    }
+    Ok(None)
+}
+
+/// `ask <id> <seconds> <text>` and `asked <id> yes|no|gone`, for the launcher.
+fn show_questions<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) {
+    for event in c.ask_events() {
+        output(event.to_string());
+    }
 }
 
 /// Whether the user sent the talk (Enter). One that ends any other way starts
@@ -552,7 +555,7 @@ fn talk<T: Transport>(
         if chunk.done {
             break;
         }
-        let line = control.and_then(Control::try_line);
+        let line = typed(c, control)?;
         if talk_sent(line.as_deref(), start.elapsed())? {
             send(c, &source()?)?; // what the microphone still held
             break;
@@ -621,9 +624,10 @@ fn live<T: Transport>(
     let mut ended_by_brain = false;
     loop {
         let now = start.elapsed();
-        if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
+        if now >= budget.saturating_add(c.time_asked()) || typed(c, control)?.is_some() {
             break;
         }
+        show_questions(c, output);
         // A file that played out: give the model a few seconds to answer.
         if mic_done_at.is_some_and(|t: Duration| now.saturating_sub(t) >= Duration::from_secs(8)) {
             break;
@@ -703,13 +707,15 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
-/// huge `--seconds` never overflows an `Instant`.
+/// huge `--seconds` never overflows an `Instant`. Time the person takes to
+/// answer a question is not the task's.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     output: &mut impl FnMut(String),
     spoken: bool,
+    control: Option<&Control>,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -721,8 +727,15 @@ fn wait_for_task<T: Transport>(
     let mut title = String::new();
     let mut label = String::new();
     loop {
+        // The launcher that would answer is gone: so is its question.
+        while let Some(line) = typed(c, control)? {
+            if line == voice::END {
+                c.close_question(Outcome::Gone)?;
+            }
+        }
+        show_questions(c, output);
         let now = elapsed();
-        let remaining = budget.saturating_sub(now);
+        let remaining = budget.saturating_add(c.time_asked()).saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -774,7 +787,7 @@ fn wait_for_task<T: Transport>(
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
-        if now >= budget {
+        if now >= budget.saturating_add(c.time_asked()) {
             break;
         }
         let actions = c.take_background_actions();
@@ -1028,6 +1041,109 @@ mod tests {
     }
 
     #[test]
+    fn a_question_waits_for_its_answer_line_outside_the_tasks_time() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+        // What the launcher types after the question, and the answer the brain gets.
+        for (typed, word, approved) in [
+            (vec!["answer k_1 yes"], "yes", true),
+            (
+                vec!["", "yes", "answer k_0 yes", "answer k_1 no", "answer k_1 yes"],
+                "no",
+                false,
+            ),
+            (vec![voice::END], "gone", false),
+        ] {
+            let (transport, mut brain) = mem_pair();
+            let brain_side = std::thread::spawn(move || {
+                let send = |brain: &mut crate::transport::MemTransport, kind: &str, data: Value| {
+                    brain.send_text(encode(kind, Some("s_1"), 0.0, 1, &data)).unwrap();
+                };
+                let _create = brain.recv(Duration::from_secs(5)).unwrap();
+                send(
+                    &mut brain,
+                    ev::SESSION_CREATED,
+                    json!({"session": "s_1", "brain": "test"}),
+                );
+                let mut reply = None;
+                while reply.is_none() {
+                    let Ok(Some(message)) = brain.recv(Duration::from_secs(5)) else {
+                        panic!("no confirm.reply");
+                    };
+                    let Incoming::Text(text) = message else { continue };
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    if v["type"] == ev::INPUT_TEXT_APPEND {
+                        send(
+                            &mut brain,
+                            ev::CONFIRM_REQUEST,
+                            json!({"confirm_id": "k_1", "cmd_id": "c1", "summary": "press #1\n(button \"Send\")",
+                                   "countdown_s": 60}),
+                        );
+                    } else if v["type"] == ev::CONFIRM_REPLY {
+                        reply = Some(v["data"].clone());
+                    }
+                }
+                send(
+                    &mut brain,
+                    ev::TASK_UPDATED,
+                    json!({"task_id": "t1", "title": "x", "state": "done"}),
+                );
+                (reply.unwrap(), brain)
+            });
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Background;
+            cfg.confirm = ConfirmPolicy::Ask;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+            let mut c = Client::new(cfg, transport, fakes::backends(Some(APP)).0);
+            c.start(Duration::from_secs(5)).unwrap();
+            c.capture_once().unwrap();
+            c.send_text("send it").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut lines = Vec::new();
+            let start = Instant::now();
+            // The answer takes longer than the whole task may.
+            let budget = Duration::from_millis(400);
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || start.elapsed(),
+                &mut |line| {
+                    if line.starts_with("ask ") {
+                        let (tx, typed) = (tx.clone(), typed.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(700));
+                            for line in typed {
+                                let _ = tx.send(line.to_string());
+                            }
+                        });
+                    }
+                    lines.push(line);
+                },
+                false,
+                Some(&Control::from(rx)),
+            );
+            assert_eq!(outcome, Ok(()), "{lines:?}");
+            let (reply, _brain) = brain_side.join().unwrap();
+            assert_eq!(reply, json!({"confirm_id": "k_1", "approved": approved}));
+            lines.retain(|l| l.starts_with("ask"));
+            assert_eq!(
+                lines,
+                [
+                    "ask k_1 55 press #1 (button \"Send\")".to_string(),
+                    format!("asked k_1 {word}")
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn a_brain_that_serves_another_freefall_is_named_plainly() {
         use crate::session::ANOTHER_FREEFALL;
         assert_eq!(exit_code(Err(ANOTHER_FREEFALL.into())), ANOTHER_FREEFALL_EXIT);
@@ -1237,7 +1353,14 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || clock.next().unwrap_or(budget),
+                &mut |_| {},
+                false,
+                None,
+            );
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -1273,7 +1396,14 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || clock.next().unwrap_or(budget),
+                &mut |_| {},
+                false,
+                None,
+            );
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -1389,7 +1519,7 @@ mod tests {
         }));
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false).unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get(), &mut |_| {}, false, None).unwrap();
         drop(c);
         frames
     }

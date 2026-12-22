@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::ask::{self, AskEvent, Asks, Look, Outcome, Question};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -104,7 +105,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// One frame goes out a second, and a line names the frame it was planned on:
 /// two minutes, for a slow model.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
+/// As long as the frames: an app whose table changes with every frame would
+/// otherwise lose the one a slow model or a slow answer still points to.
+const KEEP_TABLES: usize = KEEP_FRAMES;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -162,6 +165,8 @@ pub struct Client<T: Transport> {
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
     wake: Option<Instant>,
+    /// The question that waits for the person, and the answers given.
+    asks: Asks,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
@@ -209,6 +214,7 @@ impl<T: Transport> Client<T> {
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
+            asks: Asks::default(),
             finished: Vec::new(),
             stopped: false,
             monitor: None,
@@ -581,13 +587,17 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = self.asks.until().map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.pending.pop_front() {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.close_late_question()?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(frame)) => {
                 // The Live model's voice: played when this session asked for it, dropped otherwise.
                 if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
@@ -598,9 +608,13 @@ impl<T: Transport> Client<T> {
                 }
                 return Ok(None);
             }
-            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+            Some(Incoming::Closed) => {
+                self.asks.close(Outcome::Gone, Instant::now());
+                return Err(closed(self.t.close_reason()));
+            }
             Some(Incoming::Text(t)) => t,
         };
+        self.close_late_question()?;
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
         Ok(Some(event))
@@ -616,6 +630,8 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.close_question(Outcome::Gone)?;
+                    self.asks.forget_yes();
                 }
                 self.labels.push(l.label.clone());
             }
@@ -631,6 +647,7 @@ impl<T: Transport> Client<T> {
                     self.run_queue()?;
                 }
             }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask => self.ask(r)?,
             BrainEvent::ConfirmRequest(r) => {
                 let approved = !self.stopped
                     && match self.confirmer.as_mut() {
@@ -684,6 +701,125 @@ impl<T: Transport> Client<T> {
             | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// Open the brain's question, or answer no when it cannot be asked here.
+    fn ask(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        // The brain asks one thing at a time: the one before is over for it.
+        self.close_question(Outcome::Gone)?;
+        let asked = if self.stopped {
+            Err("stopped by the user".to_string())
+        } else if self.cfg.mode != Mode::Background || self.binding().is_none() {
+            Err("only Background mode in one app asks".into())
+        } else {
+            Asks::question(r).map_err(str::to_string)
+        };
+        let asked = asked.and_then(|(q, cmd_id)| {
+            if self.asks.knows(&cmd_id) {
+                return Err("this command was asked about before".into());
+            }
+            Ok((q, cmd_id, self.look()?))
+        });
+        match asked {
+            Ok((question, cmd_id, look)) => {
+                self.asks.open(question, cmd_id, look, Instant::now());
+                Ok(())
+            }
+            Err(why) => {
+                self.log
+                    .push(format!("confirm no ({why}): {}", ask::one_line(&r.summary)));
+                self.reply(&r.confirm_id, false)
+            }
+        }
+    }
+
+    fn reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// The question that waits for an answer now.
+    pub fn question(&self) -> Option<&Question> {
+        self.asks.current()
+    }
+
+    /// The person's answer to the question with this ID, spoken or typed.
+    /// False when it changed nothing: another ID, a question that is closed,
+    /// or Esc twice before the answer.
+    pub fn answer(&mut self, id: &str, yes: bool) -> Result<bool, String> {
+        self.close_late_question()?;
+        self.poll_user()?;
+        if self.question().is_none_or(|q| q.id != id) {
+            return Ok(false);
+        }
+        self.close_question(if yes { Outcome::Yes } else { Outcome::No })?;
+        Ok(true)
+    }
+
+    /// Close the open question, if there is one, and tell the brain. The run
+    /// calls it with [`Outcome::Gone`] when it ends.
+    pub fn close_question(&mut self, how: Outcome) -> Result<(), String> {
+        let Some(q) = self.asks.close(how, Instant::now()) else {
+            return Ok(());
+        };
+        let word = match how {
+            Outcome::Yes => "yes",
+            Outcome::No => "no",
+            Outcome::Gone => "gone",
+        };
+        self.log.push(format!("confirm {word}: {}", q.text));
+        self.reply(&q.id, how == Outcome::Yes)
+    }
+
+    fn close_late_question(&mut self) -> Result<(), String> {
+        if self.asks.until().is_some_and(|t| Instant::now() >= t) {
+            self.close_question(Outcome::Gone)?;
+        }
+        Ok(())
+    }
+
+    /// Questions opened and closed since the last call.
+    pub fn ask_events(&mut self) -> Vec<AskEvent> {
+        self.asks.events()
+    }
+
+    /// How long questions have waited for the person in this session. A
+    /// run's time limit leaves it out.
+    pub fn time_asked(&self) -> Duration {
+        self.asks.waited(Instant::now())
+    }
+
+    /// The target app as it is now, for the check before an approved command.
+    fn look(&mut self) -> Result<Look, String> {
+        let target = self.binding().ok_or("no_target_app")?;
+        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        self.b.capture.refresh();
+        let bounds = self.b.capture.display_bounds(self.cfg.scope.display());
+        let windows = self.b.capture.windows();
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds.ok_or("unknown display")?, &windows)
+            .map_err(|_| "the app has no window")?;
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let (elements, _) = privacy::element_table(&tree, target, m.frame);
+        let focus = self.b.input.focus(target);
+        Ok(Look::new(plan.keep.unwrap_or_default(), focus, &elements))
+    }
+
+    /// The person said yes to what they saw. Look again: other words in the
+    /// app's boxes or dialogs, or another control for a key, and nothing is
+    /// sent. `stale_target` makes the brain plan, and ask, again. A click by
+    /// position and a numbered press check their place on their own too.
+    fn as_approved(&mut self, then: Look, line: &Line) -> Result<[Look; 2], String> {
+        let now = self.look().map_err(|_| "stale_target")?;
+        let place = line.is_element() || line.point().is_some();
+        if !then.same_words(&now) || !place && (now.focus.is_none() || now.focus != then.focus) {
+            return Err("stale_target".into());
+        }
+        Ok([then, now])
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -792,8 +928,14 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // A command the person was asked about runs once, on their yes.
+        let approved = match self.asks.take(&c.cmd_id) {
+            None => None,
+            Some(None) => return Err("bad_command: the person did not say yes to this".into()),
+            Some(Some(look)) => Some(self.as_approved(look, &line)?),
+        };
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line, approved.as_ref());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -926,7 +1068,9 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    /// `approved`: the app as it looks now and as the person saw it, when they
+    /// said yes to this press.
+    fn run_element(&mut self, c: &WireCommand, line: &Line, approved: Option<&[Look; 2]>) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -961,6 +1105,16 @@ impl<T: Transport> Client<T> {
                 && (e.h - el.h).abs() <= 1
         };
         let current = now.into_iter().find(same).ok_or("stale_target")?;
+        if let Some([then, now]) = approved {
+            // A look-alike in another window, or the same button under other words.
+            let at = m.to_global(current.x + current.w / 2, current.y + current.h / 2)?;
+            let at = [at.0, at.1];
+            if current.dialog != el.dialog
+                || privacy::window_at(&then.windows, at) != privacy::window_at(&now.windows, at)
+            {
+                return Err("stale_target".into());
+            }
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1060,6 +1214,8 @@ impl<T: Transport> Client<T> {
         };
         self.send(ev::INPUT_NACK, &nack)?;
         self.send_results()?;
+        self.close_question(Outcome::Gone)?;
+        self.asks.forget_yes();
         Ok(d)
     }
 

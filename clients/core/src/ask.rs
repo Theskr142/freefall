@@ -1,0 +1,408 @@
+//! A question from the brain (`confirm.request`) that waits for the person's
+//! answer while the session goes on: frames, brain messages, Esc twice and
+//! Stop all work meanwhile. [`crate::safety::ConfirmPolicy::Ask`] turns it on,
+//! for Background mode in one app only.
+//!
+//! One question at a time, answered by its ID, once. A yes covers the one
+//! command with the question's `cmd_id`, and only while the app still looks as
+//! it did when the question opened ([`Look`]). Everything else is a no: no
+//! answer in time, Stop, the end of the task, another question.
+//!
+//! A launcher reads the question as one line, `ask <id> <seconds> <text>`, and
+//! its end as `asked <id> yes|no|gone`. It answers with `answer <id> yes` or
+//! `answer <id> no`.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::protocol::{AxElement, ConfirmRequest};
+
+/// The brain stops waiting after its countdown. The question closes this much
+/// earlier, so a late yes cannot cross the brain's own no.
+const MARGIN_S: f64 = 5.0;
+/// The longest a question stays open.
+const MAX_S: f64 = 55.0;
+/// The longest question text, in characters.
+const MAX_TEXT: usize = 1000;
+/// Answered commands remembered, so no answer is used twice.
+const KEEP_ANSWERS: usize = 32;
+
+/// What the question is about: a yes to delete or to pay may need more than
+/// the one word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Send,
+    Delete,
+    Pay,
+    /// Anything else, and a kind this client does not know.
+    Other,
+}
+
+impl Kind {
+    fn of(name: Option<&str>) -> Self {
+        match name {
+            Some("send") => Kind::Send,
+            Some("delete") => Kind::Delete,
+            Some("pay") => Kind::Pay,
+            _ => Kind::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    /// The brain's `confirm_id`.
+    pub id: String,
+    /// How long it stays open.
+    pub seconds: u64,
+    /// The brain's words on one line.
+    pub text: String,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Yes,
+    No,
+    /// Closed without an answer: out of time, Stop, or the task ended.
+    Gone,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskEvent {
+    Opened(Question),
+    Closed(String, Outcome),
+}
+
+/// The line a launcher reads.
+impl fmt::Display for AskEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AskEvent::Opened(q) => write!(f, "ask {} {} {}", q.id, q.seconds, q.text),
+            AskEvent::Closed(id, how) => write!(
+                f,
+                "asked {id} {}",
+                match how {
+                    Outcome::Yes => "yes",
+                    Outcome::No => "no",
+                    Outcome::Gone => "gone",
+                }
+            ),
+        }
+    }
+}
+
+/// `answer <id> yes` or `answer <id> no`. Any other line is no answer.
+pub fn parse_answer(line: &str) -> Option<(&str, bool)> {
+    let mut words = line.split_whitespace();
+    let (Some("answer"), Some(id), Some(word), None) = (words.next(), words.next(), words.next(), words.next()) else {
+        return None;
+    };
+    match word {
+        "yes" => Some((id, true)),
+        "no" => Some((id, false)),
+        _ => None,
+    }
+}
+
+/// Text from a model or an app on one line: line breaks and other control
+/// characters become a space. A launcher reads whole lines, so no text can
+/// pass for another line.
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// What the question says: one line without marks nobody sees. None when it
+/// cannot be shown in full: nobody can say yes to words they were not shown.
+fn question_text(summary: &str) -> Option<String> {
+    let text: String = one_line(summary)
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+        })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty() && text.chars().count() <= MAX_TEXT).then(|| text.to_string())
+}
+
+/// The target app when the question opened, read again just before the
+/// approved command: what is typed in its boxes, what its dialogs say, where
+/// its windows are and which control gets its keys.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Look {
+    /// The app's windows, topmost first, in global points.
+    pub(crate) windows: Vec<[f64; 4]>,
+    /// The control the app's keys go to; None when it cannot be told.
+    pub(crate) focus: Option<i64>,
+    boxes: Vec<[Option<String>; 5]>,
+    dialogs: Vec<String>,
+}
+
+impl Look {
+    pub(crate) fn new(windows: Vec<[f64; 4]>, focus: Option<i64>, elements: &[AxElement]) -> Self {
+        let mut dialogs: Vec<String> = Vec::new();
+        for d in elements.iter().filter_map(|e| e.dialog.as_ref()) {
+            if !dialogs.contains(d) {
+                dialogs.push(d.clone());
+            }
+        }
+        dialogs.sort();
+        Look {
+            windows,
+            focus,
+            boxes: elements
+                .iter()
+                .filter(|e| matches!(e.role.as_str(), "field" | "combobox" | "document" | "terminal"))
+                .map(|e| [&e.title, &e.label, &e.placeholder, &e.id, &e.value].map(Clone::clone))
+                .collect(),
+            dialogs,
+        }
+    }
+
+    /// The same words in every box and dialog.
+    pub(crate) fn same_words(&self, now: &Look) -> bool {
+        self.boxes == now.boxes && self.dialogs == now.dialogs
+    }
+}
+
+struct Open {
+    question: Question,
+    cmd_id: String,
+    since: Instant,
+    until: Instant,
+    look: Look,
+}
+
+/// The open question and the answers given in this session.
+#[derive(Default)]
+pub(crate) struct Asks {
+    open: Option<Open>,
+    /// By `cmd_id`. A look: the person said yes and it was not used yet.
+    answers: VecDeque<(String, Option<Look>)>,
+    events: Vec<AskEvent>,
+    /// How long questions were open, without the one open now.
+    waited: Duration,
+}
+
+impl Asks {
+    /// A question from the brain, or why it cannot be asked.
+    pub(crate) fn question(r: &ConfirmRequest) -> Result<(Question, String), &'static str> {
+        let word = |s: &str| {
+            (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let cmd_id = r
+            .cmd_id
+            .clone()
+            .filter(|c| !c.is_empty())
+            .ok_or("it names no command")?;
+        if !word(&r.confirm_id) {
+            return Err("its ID cannot be shown");
+        }
+        let seconds = (r.countdown_s - MARGIN_S).clamp(0.0, MAX_S) as u64; // NaN is 0
+        if seconds == 0 {
+            return Err("there is no time to answer it");
+        }
+        let text = question_text(&r.summary).ok_or("it cannot be shown in full")?;
+        let question = Question {
+            id: r.confirm_id.clone(),
+            seconds,
+            text,
+            kind: Kind::of(r.kind.as_deref()),
+        };
+        Ok((question, cmd_id))
+    }
+
+    pub(crate) fn knows(&self, cmd_id: &str) -> bool {
+        self.open.as_ref().is_some_and(|o| o.cmd_id == cmd_id) || self.answers.iter().any(|(c, _)| c == cmd_id)
+    }
+
+    /// Open `question`; the one before must be closed.
+    pub(crate) fn open(&mut self, question: Question, cmd_id: String, look: Look, now: Instant) {
+        debug_assert!(self.open.is_none());
+        self.events.push(AskEvent::Opened(question.clone()));
+        self.open = Some(Open {
+            cmd_id,
+            since: now,
+            until: now + Duration::from_secs(question.seconds),
+            look,
+            question,
+        });
+    }
+
+    pub(crate) fn current(&self) -> Option<&Question> {
+        self.open.as_ref().map(|o| &o.question)
+    }
+
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.open.as_ref().map(|o| o.until)
+    }
+
+    /// Close the open question. Returns its ID and text for the reply.
+    pub(crate) fn close(&mut self, how: Outcome, now: Instant) -> Option<Question> {
+        let o = self.open.take()?;
+        self.waited += now.saturating_duration_since(o.since);
+        self.answers
+            .push_back((o.cmd_id, (how == Outcome::Yes).then_some(o.look)));
+        while self.answers.len() > KEEP_ANSWERS {
+            self.answers.pop_front();
+        }
+        self.events.push(AskEvent::Closed(o.question.id.clone(), how));
+        Some(o.question)
+    }
+
+    /// Use the answer for a command. None: it was never asked about. The yes
+    /// is used up here, whatever happens to the command next.
+    pub(crate) fn take(&mut self, cmd_id: &str) -> Option<Option<Look>> {
+        if self.open.as_ref().is_some_and(|o| o.cmd_id == cmd_id) {
+            return Some(None);
+        }
+        let (_, look) = self.answers.iter_mut().find(|(c, _)| c == cmd_id)?;
+        Some(look.take())
+    }
+
+    /// The task is over: a yes nobody used is gone.
+    pub(crate) fn forget_yes(&mut self) {
+        self.answers.iter_mut().for_each(|(_, look)| *look = None);
+    }
+
+    pub(crate) fn events(&mut self) -> Vec<AskEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn waited(&self, now: Instant) -> Duration {
+        self.waited
+            + self
+                .open
+                .as_ref()
+                .map_or(Duration::ZERO, |o| now.saturating_duration_since(o.since))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(summary: &str, countdown_s: f64) -> ConfirmRequest {
+        ConfirmRequest {
+            confirm_id: "k1".into(),
+            cmd_id: Some("c1".into()),
+            summary: summary.into(),
+            countdown_s,
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn a_question_is_one_line_and_closes_before_the_brain_gives_up() {
+        let (q, cmd) = Asks::question(&request("press #12 (button \"Send\")", 60.0)).unwrap();
+        assert_eq!((q.seconds, q.kind, cmd.as_str()), (55, Kind::Other, "c1"));
+        assert_eq!(AskEvent::Opened(q).to_string(), "ask k1 55 press #12 (button \"Send\")");
+        for (how, word) in [(Outcome::Yes, "yes"), (Outcome::No, "no"), (Outcome::Gone, "gone")] {
+            assert_eq!(
+                AskEvent::Closed("k1".into(), how).to_string(),
+                format!("asked k1 {word}")
+            );
+        }
+        // Words from the screen cannot start a line of their own or hide.
+        let (q, _) = Asks::question(&request("press\r\nask k9 55 other\u{2028}\u{202e}x\u{200b}", 600.0)).unwrap();
+        assert_eq!(q.text, "press  ask k9 55 other x");
+        assert_eq!(q.seconds, 55);
+        for (name, kind) in [
+            ("send", Kind::Send),
+            ("delete", Kind::Delete),
+            ("pay", Kind::Pay),
+            ("x", Kind::Other),
+        ] {
+            let mut r = request("a", 60.0);
+            r.kind = Some(name.into());
+            assert_eq!(Asks::question(&r).unwrap().0.kind, kind);
+        }
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_shown_or_answered_is_not_asked() {
+        assert!(Asks::question(&request(&"x".repeat(MAX_TEXT), 60.0)).is_ok());
+        assert!(Asks::question(&request(&"x".repeat(MAX_TEXT + 1), 60.0)).is_err());
+        for (summary, countdown) in [
+            ("", 60.0),
+            ("\u{200b}\n", 60.0),
+            ("a", 5.9),
+            ("a", -1.0),
+            ("a", f64::NAN),
+        ] {
+            assert!(
+                Asks::question(&request(summary, countdown)).is_err(),
+                "{summary:?} {countdown}"
+            );
+        }
+        for id in ["", "a b", "k\n1", "ä", &"k".repeat(65)] {
+            let r = ConfirmRequest {
+                confirm_id: id.into(),
+                ..request("a", 60.0)
+            };
+            assert!(Asks::question(&r).is_err(), "{id:?}");
+        }
+        for cmd_id in [None, Some(String::new())] {
+            let r = ConfirmRequest {
+                cmd_id,
+                ..request("a", 60.0)
+            };
+            assert!(Asks::question(&r).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_whole_answer_line_answers() {
+        assert_eq!(parse_answer("answer k1 yes"), Some(("k1", true)));
+        assert_eq!(parse_answer("  answer  k1 no \r"), Some(("k1", false)));
+        for line in [
+            "",
+            "yes",
+            "answer yes",
+            "answer k1",
+            "answer k1 yes please",
+            "answer k1 Yes",
+            "answer k1 y",
+            "ask k1 yes",
+        ] {
+            assert_eq!(parse_answer(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_yes_is_used_once_and_the_time_it_took_is_counted() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut a = Asks::default();
+        assert_eq!(a.take("c1"), None, "never asked about");
+        let (q, cmd) = Asks::question(&request("a", 60.0)).unwrap();
+        a.open(q.clone(), cmd, Look::default(), t);
+        assert_eq!(a.until(), Some(t + s(55)));
+        assert_eq!(a.take("c1"), Some(None), "still open");
+        assert_eq!(a.waited(t + s(3)), s(3));
+        assert!(a.close(Outcome::Yes, t + s(4)).is_some());
+        assert!(a.close(Outcome::No, t + s(5)).is_none(), "the first answer counts");
+        assert_eq!(a.waited(t + s(9)), s(4));
+        assert_eq!(a.take("c1"), Some(Some(Look::default())));
+        assert_eq!(a.take("c1"), Some(None), "used");
+        // A yes the task did not use before it ended.
+        a.open(q, "c2".into(), Look::default(), t);
+        a.close(Outcome::Yes, t);
+        a.forget_yes();
+        assert_eq!(a.take("c2"), Some(None));
+        assert_eq!(a.events().len(), 4);
+        assert!(a.events().is_empty());
+    }
+}

@@ -1,0 +1,457 @@
+//! A question to the person that does not block the session: the answer by
+//! ID, the one command it covers and the second look before that command.
+//! A scripted brain in memory and the fake OS backends: nothing on this
+//! machine is captured or touched.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use freefall_client_core::ask::{Kind, Outcome};
+use freefall_client_core::backend::{AxAction, Capture, Frame};
+use freefall_client_core::fakes::{self, FakeHandles};
+use freefall_client_core::privacy::{AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
+use freefall_client_core::protocol::*;
+use freefall_client_core::safety::{ConfirmPolicy, UserEvent, UserEventKind};
+use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use freefall_client_core::{Client, ClientConfig};
+use serde_json::{Value, json};
+
+const APP: TargetBinding = TargetBinding {
+    pid: 4242,
+    start_time: 1,
+};
+const T: Duration = Duration::from_millis(200);
+const WINDOW: [f64; 4] = [100.0, 100.0, 800.0, 500.0];
+
+/// The fake display, with app windows a test can move.
+struct Windows(fakes::FakeCapture, Rc<RefCell<Vec<[f64; 4]>>>);
+
+impl Capture for Windows {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.0.displays()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        self.0.display_bounds(display)
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        let window = |&rect: &[f64; 4]| WindowInfo {
+            owner: APP,
+            rect,
+            on_screen: true,
+        };
+        self.1.borrow().iter().map(window).collect()
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.0.grab(display, plan)
+    }
+}
+
+/// A Background session in one app, with a message box and a Send button.
+struct Chat {
+    c: Client<MemTransport>,
+    brain: MemTransport,
+    h: FakeHandles,
+    windows: Rc<RefCell<Vec<[f64; 4]>>>,
+    esc: Rc<RefCell<Vec<UserEvent>>>,
+}
+
+fn node(role: &str, title: &str, rect: [i64; 4]) -> AxNode {
+    AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        enabled: true,
+        owner: Some(APP),
+        rect,
+        ..Default::default()
+    }
+}
+
+/// `press #1` is Send, `#2` the message box.
+fn chat() -> Vec<AxNode> {
+    vec![
+        node("button", "Send", [600, 300, 80, 30]),
+        AxNode {
+            value: Some("I am running late".into()),
+            ..node("field", "Message Sarah", [100, 400, 400, 30])
+        },
+    ]
+}
+
+fn start(mode: Mode) -> Chat {
+    let (end, mut brain) = mem_pair();
+    let (mut backends, h) = fakes::backends(Some(APP));
+    let windows = Rc::new(RefCell::new(vec![WINDOW]));
+    let capture = fakes::FakeCapture {
+        owner: Some(APP),
+        ..Default::default()
+    };
+    backends.capture = Box::new(Windows(capture, windows.clone()));
+    *h.tree.borrow_mut() = chat();
+    *h.focus.borrow_mut() = Some(7);
+    let mut cfg = ClientConfig::new("freefall-windows/0.1");
+    cfg.mode = mode;
+    cfg.confirm = ConfirmPolicy::Ask;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let created = json!({"session": "s_1", "brain": "freefall/0.2"});
+    brain
+        .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+        .unwrap();
+    let mut c = Client::new(cfg, end, backends);
+    let esc = Rc::new(RefCell::new(Vec::new()));
+    let events = esc.clone();
+    c.set_user_monitor(Box::new(move || events.borrow_mut().drain(..).collect()));
+    c.start(T).unwrap();
+    assert!(c.capture_once().unwrap());
+    let mut chat = Chat {
+        c,
+        brain,
+        h,
+        windows,
+        esc,
+    };
+    chat.sent();
+    chat
+}
+
+impl Chat {
+    fn say(&mut self, kind: &str, data: Value) {
+        self.brain.send_text(encode(kind, Some("s_1"), 0.0, 2, &data)).unwrap();
+        self.c.pump(T).unwrap();
+    }
+
+    /// The brain asks about command `cmd`; the question's ID is `k<cmd>`.
+    fn ask(&mut self, cmd: &str) {
+        self.ask_for(cmd, 60.0);
+    }
+
+    fn ask_for(&mut self, cmd: &str, countdown_s: f64) {
+        self.say(
+            ev::CONFIRM_REQUEST,
+            json!({"confirm_id": format!("k{cmd}"), "cmd_id": cmd, "summary": "press #1 (button \"Send\")",
+                   "countdown_s": countdown_s}),
+        );
+    }
+
+    /// Everything the client sent since the last call, without the frames.
+    fn sent(&mut self) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        while let Some(m) = self.brain.recv(Duration::from_millis(10)).unwrap() {
+            if let Incoming::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                let kind = v["type"].as_str().unwrap().to_string();
+                if kind != ev::FRAME_META && kind != ev::AX_ELEMENTS {
+                    out.push((kind, v["data"].clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The answers the brain got since the last call.
+    fn replies(&mut self) -> Vec<(String, bool)> {
+        self.sent()
+            .into_iter()
+            .filter(|(kind, _)| kind == ev::CONFIRM_REPLY)
+            .map(|(_, d)| (d["confirm_id"].as_str().unwrap().into(), d["approved"] == true))
+            .collect()
+    }
+
+    /// Run `line` as command `cmd`, planned on frame 1: "ok" or the error.
+    fn run(&mut self, cmd: &str, line: &str) -> String {
+        self.sent();
+        let mut item = json!({"cmd_id": cmd, "line": line, "frame_seq": 1, "mode": self.c.cfg.mode});
+        if line.contains('#') {
+            item["element"] = json!({"table": "t1", "n": 1});
+        }
+        self.say(ev::COMMANDS, json!({"cmds": [item]}));
+        let sent = self.sent();
+        let (_, d) = sent.iter().find(|(kind, _)| kind == ev::COMMAND_RESULTS).unwrap();
+        d["results"][0]["error"].as_str().unwrap_or("ok").to_string()
+    }
+
+    /// Presses and posted events: what reached the app.
+    fn done(&self) -> usize {
+        self.h.acted.borrow().len() + self.h.posted.borrow().len()
+    }
+
+    fn lines(&mut self) -> Vec<String> {
+        self.c.ask_events().iter().map(ToString::to_string).collect()
+    }
+
+    fn esc_twice(&mut self) {
+        for t in [1.0, 1.2] {
+            self.esc.borrow_mut().push(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t,
+            });
+        }
+    }
+}
+
+const NOT_YES: &str = "bad_command: the person did not say yes to this";
+
+#[test]
+fn a_yes_after_forty_screens_sends_the_one_command_once() {
+    for line in ["press #1", "click 640 400", "press enter"] {
+        let mut s = start(Mode::Background);
+        s.ask("c1");
+        let q = s.c.question().cloned().unwrap();
+        assert_eq!((q.id.as_str(), q.seconds, q.kind), ("kc1", 55, Kind::Other));
+        assert_eq!(s.lines(), ["ask kc1 55 press #1 (button \"Send\")"]);
+        // The session goes on: screens go out and nothing is answered yet.
+        for i in 0..40 {
+            // A changing app gets a new table with every screen.
+            s.h.tree.borrow_mut().truncate(2);
+            s.h.tree
+                .borrow_mut()
+                .push(node("text", &format!("{i} s ago"), [100, 200, 90, 20]));
+            assert!(s.c.capture_once().unwrap());
+            s.c.pump(Duration::ZERO).unwrap();
+        }
+        assert_eq!(s.replies(), []);
+        assert_eq!(s.done(), 0);
+
+        assert!(s.c.answer("kc1", true).unwrap());
+        assert_eq!(s.replies(), [("kc1".to_string(), true)]);
+        assert_eq!(s.lines(), ["asked kc1 yes"]);
+        assert_eq!(s.run("c1", line), "ok", "{line}");
+        let done = s.done();
+        assert!(done > 0);
+        assert_eq!(s.run("c1", line), NOT_YES, "{line}: the yes is used up");
+        assert_eq!(s.done(), done);
+        // A command nobody was asked about runs as before.
+        assert_eq!(s.run("c2", line), "ok");
+    }
+}
+
+#[test]
+fn a_press_after_a_yes_reaches_the_button_by_name() {
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    s.c.answer("kc1", true).unwrap();
+    assert_eq!(s.run("c1", "press #1"), "ok");
+    assert_eq!(*s.h.acted.borrow(), [("Send".to_string(), AxAction::Press)]);
+}
+
+#[test]
+fn only_the_first_answer_to_the_open_question_counts() {
+    let mut s = start(Mode::Background);
+    assert!(!s.c.answer("kc1", true).unwrap(), "nothing was asked");
+    s.ask("c1");
+    assert!(!s.c.answer("kc0", true).unwrap(), "another question");
+    assert_eq!(s.replies(), []);
+    assert_eq!(s.run("c1", "press #1"), NOT_YES, "not answered yet");
+    assert!(s.c.answer("kc1", false).unwrap());
+    assert!(!s.c.answer("kc1", true).unwrap(), "already answered");
+    assert_eq!(s.lines()[1..], ["asked kc1 no"]);
+    assert_eq!(s.run("c1", "press #1"), NOT_YES);
+
+    // A yes for the question before is no answer to this one.
+    s.ask("c2");
+    s.ask("c3");
+    assert_eq!(s.replies(), [("kc2".to_string(), false)]);
+    assert!(!s.c.answer("kc2", true).unwrap());
+    assert!(s.c.answer("kc3", true).unwrap());
+    assert_eq!(s.run("c2", "press #1"), NOT_YES);
+    // Asked about once: the same command is not asked about again.
+    s.ask("c3");
+    assert_eq!(s.c.question(), None);
+    assert_eq!(s.done(), 0);
+}
+
+#[test]
+fn no_answer_in_time_is_a_no() {
+    let mut s = start(Mode::Background);
+    s.ask_for("c1", 6.0); // a second for the person
+    let t = Instant::now();
+    while s.c.question().is_some() && t.elapsed() < Duration::from_secs(10) {
+        s.c.pump(Duration::from_secs(5)).unwrap();
+    }
+    assert!(t.elapsed() < Duration::from_secs(4), "the wait ends with the question");
+    assert_eq!(s.replies(), [("kc1".to_string(), false)]);
+    assert!(!s.c.answer("kc1", true).unwrap(), "too late");
+    assert_eq!(s.lines()[1..], ["asked kc1 gone"]);
+    assert_eq!(s.run("c1", "press #1"), NOT_YES);
+    let waited = s.c.time_asked();
+    assert!(
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+
+    // Also when the yes itself comes late and nothing was read in between.
+    s.ask_for("c2", 6.0);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!s.c.answer("kc2", true).unwrap());
+    assert_eq!(s.replies(), [("kc2".to_string(), false)]);
+    assert_eq!(s.done(), 0);
+}
+
+#[test]
+fn a_stop_wins_over_a_yes() {
+    // Esc twice before the yes is read.
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    s.esc_twice();
+    assert!(!s.c.answer("kc1", true).unwrap());
+    assert!(s.c.stopped());
+    assert_eq!(s.replies(), [("kc1".to_string(), false)]);
+    assert_eq!(s.lines()[1..], ["asked kc1 gone"]);
+    // And between the yes and the command.
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    assert!(s.c.answer("kc1", true).unwrap());
+    s.esc_twice();
+    s.run("c1", "press #1");
+    assert_eq!(s.done(), 0);
+    s.ask("c2");
+    assert_eq!(s.c.question(), None, "a stopped session asks nothing");
+    assert_eq!(s.replies(), [("kc2".to_string(), false)]);
+}
+
+#[test]
+fn the_end_of_the_task_ends_the_question_and_an_unused_yes() {
+    for label in ["Paused", "Listening"] {
+        let mut s = start(Mode::Background);
+        s.ask("c1");
+        s.say(ev::LABEL_UPDATED, json!({"label": label}));
+        assert_eq!(s.lines()[1..], ["asked kc1 gone"]);
+        assert!(!s.c.answer("kc1", true).unwrap());
+        s.ask("c2");
+        assert!(s.c.answer("kc2", true).unwrap());
+        s.say(ev::LABEL_UPDATED, json!({"label": label}));
+        assert_eq!(s.run("c2", "press #1"), NOT_YES);
+        assert_eq!(s.done(), 0);
+    }
+    // The run ends, or the brain goes away.
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    s.c.close_question(Outcome::Gone).unwrap();
+    s.ask("c2");
+    let Chat { mut c, brain, .. } = s;
+    drop(brain);
+    assert!(c.pump(T).is_err());
+    let lines: Vec<String> = c.ask_events().iter().map(ToString::to_string).collect();
+    assert_eq!(lines[1], "asked kc1 gone");
+    assert_eq!(lines[3], "asked kc2 gone");
+}
+
+#[test]
+fn an_app_that_changed_after_the_question_gets_nothing() {
+    type Change = fn(&Chat);
+    let changes: [(&str, Change, &[&str]); 6] = [
+        (
+            "other words in the box",
+            |s| s.h.tree.borrow_mut()[1].value = Some("I quit".into()),
+            &["press #1", "click 640 400", "press enter"],
+        ),
+        (
+            "the box of another chat",
+            |s| s.h.tree.borrow_mut()[1].title = Some("Message Dana".into()),
+            &["press #1", "click 640 400", "press enter"],
+        ),
+        (
+            "a dialog around the button",
+            |s| {
+                let button = s.h.tree.borrow_mut().remove(0);
+                s.h.tree.borrow_mut().insert(
+                    0,
+                    AxNode {
+                        dialog: true,
+                        children: vec![button],
+                        ..node("window", "Delete everything?", [500, 200, 300, 200])
+                    },
+                );
+            },
+            &["press #1", "click 640 400", "press enter"],
+        ),
+        (
+            "the keys go to another control",
+            |s| *s.h.focus.borrow_mut() = Some(8),
+            &["press enter"],
+        ),
+        (
+            "nobody knows where the keys go",
+            |s| *s.h.focus.borrow_mut() = None,
+            &["press enter"],
+        ),
+        (
+            "another window of the app over it",
+            |s| s.windows.borrow_mut().insert(0, [300.0, 200.0, 500.0, 300.0]),
+            &["press #1", "click 640 400"],
+        ),
+    ];
+    for (what, change, lines) in changes {
+        for line in lines {
+            let mut s = start(Mode::Background);
+            s.ask("c1");
+            assert!(s.c.answer("kc1", true).unwrap());
+            change(&s);
+            assert_eq!(s.run("c1", line), "stale_target", "{what}: {line}");
+            assert_eq!(s.run("c1", line), NOT_YES, "{what}: {line}, used up all the same");
+            assert_eq!(s.done(), 0, "{what}: {line}");
+        }
+    }
+    // No window at all.
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    s.c.answer("kc1", true).unwrap();
+    s.windows.borrow_mut().clear();
+    assert_eq!(s.run("c1", "press #1"), "stale_target");
+    assert_eq!(s.done(), 0);
+}
+
+#[test]
+fn a_dialog_that_changed_before_the_question_was_seen_gets_no_press() {
+    // The brain read "Delete Report 1?"; the person saw "Delete Report 2?".
+    let dialog = |title: &str| {
+        vec![AxNode {
+            dialog: true,
+            children: vec![node("button", "OK", [600, 300, 80, 30])],
+            ..node("window", title, [500, 200, 300, 200])
+        }]
+    };
+    for (second, want) in [("Delete Report 1?", "ok"), ("Delete Report 2?", "stale_target")] {
+        let mut s = start(Mode::Background);
+        *s.h.tree.borrow_mut() = dialog("Delete Report 1?");
+        assert!(s.c.capture_once().unwrap());
+        *s.h.tree.borrow_mut() = dialog(second);
+        s.ask("c1");
+        s.c.answer("kc1", true).unwrap();
+        s.sent();
+        s.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c1", "line": "press #1", "frame_seq": 2, "mode": "background",
+                             "element": {"table": "t2", "n": 1}}]}),
+        );
+        let sent = s.sent();
+        assert_eq!(sent[0].1["results"][0]["error"].as_str().unwrap_or("ok"), want);
+        assert_eq!(s.done(), usize::from(want == "ok"));
+    }
+}
+
+#[test]
+fn only_background_in_one_app_asks() {
+    for mode in [Mode::DryRun, Mode::Drive] {
+        let mut s = start(mode);
+        s.ask("c1");
+        assert_eq!(s.c.question(), None);
+        assert_eq!(s.replies(), [("kc1".to_string(), false)]);
+        assert_eq!(s.lines(), [""; 0]);
+    }
+    // No command named, or no window to look at: no, at once.
+    let mut s = start(Mode::Background);
+    s.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k1", "summary": "send", "countdown_s": 60}),
+    );
+    s.windows.borrow_mut().clear();
+    s.ask("c1");
+    assert_eq!(s.c.question(), None);
+    assert_eq!(s.replies(), [("k1".to_string(), false), ("kc1".to_string(), false)]);
+}

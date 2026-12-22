@@ -63,7 +63,7 @@ How it fits the brain (which already supported everything; the client was missin
 | Push to talk | `audio_in` PCM16 24 kHz + `input.audio.end` | `--voice` (mic until Enter), `--voice-file WAV`; prints `task:` with the transcript | shared-mode WASAPI with Windows format conversion (`win/audio.rs`) | Talk button / Ctrl+Alt+Space; another press sends |
 | Live | `live.start`/`live.stop`, `live.state`, `live.transcript`, `voice_out` | `--live [--live-provider] [--speak]`: mic + frames at the brain's fps, transcripts, voice through the speaker | WASAPI mic and speaker | Live / Stop Live button, Speak checkbox, model and key in Settings |
 | Drive | `mode: drive`, `drive_consent` | `--mode drive --drive-consent`; `open` opens apps, folders and URLs (`ShellExecuteExW`, no arguments) | tagged `SendInput` (already existed) | its own notice dialog before each Drive task |
-| Confirmations | `confirm.request` / `confirm.reply` | `--confirm ask`: a `confirm-request:` line and `yes` on stdin; silence = no | — | each one is a Yes/No dialog (No by default) |
+| Confirmations | `confirm.request` / `confirm.reply` | denied in this build; `--confirm ask` (refused) prints `ask <id> <seconds> <text>` and takes `answer <id> yes` on stdin; silence = no | the control that gets the keys (`Input::focus`) | shown in the log |
 
 The MSI now includes the `local-stt` extra (onnxruntime, onnx-asr, numpy; hash-pinned in
 `scripts/brain-lock-windows.txt`) like the Mac DMG, so Talk works without a key using

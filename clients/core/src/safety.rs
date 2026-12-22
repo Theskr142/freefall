@@ -132,6 +132,9 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Ask the person and go on meanwhile (`crate::ask`): Background mode in
+    /// one app only, a no anywhere else.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

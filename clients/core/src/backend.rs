@@ -61,6 +61,12 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// The control of `target` that gets its keys in Background mode, as a
+    /// number that stays the same while that control does. None: not known.
+    fn focus(&self, target: TargetBinding) -> Option<i64> {
+        let _ = target;
+        None
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

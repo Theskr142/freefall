@@ -283,6 +283,9 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn focus(&self, target: TargetBinding) -> Option<i64> {
+        focus_window(target).ok().map(|h| h.0 as i64)
+    }
     fn name(&self) -> &'static str {
         "win32"
     }
