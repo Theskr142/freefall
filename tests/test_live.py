@@ -316,6 +316,12 @@ def local_session():
     return s, seen
 
 
+async def start_from_client(s, **data):
+    """`live.start` as the client sends it, until the model connected or failed."""
+    await s.receive(json.dumps({"type": "live.start", "data": data}))
+    await asyncio.wait([s.live_connecting])
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, in_flight):
     # Make polling too late to pass, without relying on sub-250 ms scheduling.
@@ -636,7 +642,7 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     async def run():
         s, _ = local_session()
         s.ws, s.local = WS(), False
-        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        await start_from_client(s, **data)
         try:
             await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
             await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
@@ -1339,13 +1345,13 @@ def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys)
         s.emit = AsyncMock()
         try:
             spec = "gemini-live:gemini-4-live"
-            await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
+            await start_from_client(s, provider=spec)
             assert s.live is None
             event = s.emit.await_args
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
             assert "GEMINI_API_KEY" in event.kwargs["error"]
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             assert s.live is not None
         finally:
             await s.close()
@@ -1368,7 +1374,7 @@ def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, c
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             close.assert_awaited_once()
             assert s.live is None
             error = s.emit.await_args.kwargs["error"]
@@ -1396,7 +1402,7 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s)
             assert s.live is None
             return s.emit.await_args.kwargs["error"]
         finally:
