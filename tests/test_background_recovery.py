@@ -412,6 +412,8 @@ def test_recoverable_table_and_prompts():
     )
     # Windows: the keyboard is in the user's own window of the same app.
     assert "type #N" in recoverable("other_window", "background")
+    # Windows: another app is in front and no field of this one was clicked.
+    assert "click in the field first" in recoverable("no_text_field", "background")
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None

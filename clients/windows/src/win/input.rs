@@ -26,11 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GA_ROOTOWNER,
-    GUITHREADINFO, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageCallbackW, SendMessageTimeoutW, WM_NULL, WS_CAPTION,
-    WindowFromPoint,
+    GUITHREADINFO, GW_CHILD, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG,
+    MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageCallbackW,
+    SendMessageTimeoutW, WM_NULL, WS_CAPTION, WindowFromPoint,
 };
 
 use super::{ax, monitor, probe};
@@ -60,6 +60,9 @@ pub struct WinInput {
 
 /// The keyboard is in a window of the app that Freefall did not act in.
 const OTHER_WINDOW: &str = "other_window";
+
+/// No text field of the app has the keyboard, and the window throws text away.
+const NO_TEXT_FIELD: &str = "no_text_field";
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
@@ -140,6 +143,15 @@ fn focus_window(target: TargetBinding, used: &[isize], clicked: isize) -> Result
         return Err("off_target_window".into());
     }
     Ok(h)
+}
+
+/// Text sent to `h` arrives: its app has the keyboard in a control, or it is a
+/// window that takes text all the same.
+fn takes_text(h: HWND) -> bool {
+    let [focus, caret, _] = keyboard_of(h);
+    // SAFETY: a plain query; an error for a stale handle or no child.
+    let has_children = || unsafe { GetWindow(h, GW_CHILD) }.is_ok_and(|c| !c.is_invalid());
+    focus != 0 || caret != 0 || winlist::takes_text_unfocused(&probe::class_name(h), has_children())
 }
 
 /// While a dialog is open its app switches the window behind it off: the user
@@ -241,6 +253,9 @@ const BUSY: Duration = Duration::from_secs(1);
 const BUSY_LINE: Duration = Duration::from_secs(10);
 /// Windows itself calls an app that does not answer this long "Not Responding".
 const FROZEN: Duration = Duration::from_secs(5);
+
+/// How long an app gets after a click or press to put the keyboard in a control.
+const AFTER_CLICK: Duration = Duration::from_millis(500);
 
 /// Wait until the app answers. It does so between two messages, after
 /// everything that was sent to it before.
@@ -446,6 +461,10 @@ fn background(
     let mut focus: Option<HWND> = None;
     let mut asked = false;
     t.waited = Duration::ZERO;
+    if events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
+        // Before the first character, so a refusal means that nothing was typed.
+        focus = Some(input.text_goes_to(target, t, &go_on)?);
+    }
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -574,6 +593,23 @@ impl WinInput {
         }
         self.before_action(target);
         focus_window(target, &self.used, self.clicked)
+    }
+
+    /// The control the text of this line goes to. A click or press just before
+    /// may still be putting the keyboard there, so the app gets a moment.
+    fn text_goes_to(&mut self, target: TargetBinding, t: &mut Typist, go_on: &GoOn) -> Result<HWND, String> {
+        let start = Instant::now();
+        loop {
+            let h = t.ready(&mut || self.keys_go_to(target), go_on)?;
+            if takes_text(h) {
+                return Ok(h);
+            }
+            if start.elapsed() > AFTER_CLICK {
+                return Err(NO_TEXT_FIELD.into());
+            }
+            std::thread::sleep(TAKE);
+            go_on()?;
+        }
     }
 
     /// A click or a scroll in an app that ignores mouse messages. None: it takes them.

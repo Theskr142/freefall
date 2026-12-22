@@ -495,6 +495,10 @@ RECOVERY_HINTS = {
     "other_window": "the keyboard is in another window of this app, which the user may be typing in, so nothing "
     "was typed. If that window is the one you need, click in it first. Otherwise use type #N and press #N, which "
     "do not need the keyboard.",
+    # Windows: with another app in front, most apps drop text unless a field was clicked.
+    "no_text_field": "no text field of this app has the keyboard, so nothing was typed. If the field is listed, use "
+    "type #N. If not, click in the field first, then type. If you just did that, this app takes text only with "
+    "type #N; if no field is listed, tell the user with say.",
     # Linux Background mode acts through accessibility only (no pointer, no keys).
     "elements_only": "on this computer Background mode acts only on the listed elements: use press #N to press, "
     'type #N "text" to type into a field, press ctrl+a then type #N "the whole new text" to replace its text '
