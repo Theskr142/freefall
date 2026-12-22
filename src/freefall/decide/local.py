@@ -93,10 +93,10 @@ _GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)
 # Manager: what is open closes, saved or not. Whole names only, as Windows and
 # Edge write them. A shutdown button whose name is also the everyday word for
 # stop, close or off (Arrêter, Desligar, 关闭, إيقاف التشغيل) stays out.
-_PC = r"(?:(?:my|this|the|your) )?(?:pc|computer|device|system)"
+_PC = r"(?:(?:my|this|the|your) )?(?:pc|computer|device|system|windows)"
 _CLOSES_ALL = re.compile(
-    rf"(?:shut ?down(?: now)?|(?:restart|reboot) now|update (?:and|&) (?:restart|shut ?down)|"
-    rf"(?:restart|reboot|reset|shut ?down) {_PC}(?: now)?|end task|"
+    rf"(?:shut ?down(?: now| anyway)?|(?:restart|reboot) (?:now|anyway)|update (?:and|&) (?:restart|shut ?down)|"
+    rf"(?:restart|reboot|reset|shut ?down) {_PC}(?: now| anyway)?|end (?:task|process(?: tree)?)|"
     r"reiniciar ahora|actualizar y (?:reiniciar|apagar)|(?:reiniciar|restablecer) (?:(?:el|este|tu) )?(?:pc|equipo)|"
     r"finalizar tarea|"  # es
     r"redémarrer maintenant|mettre à jour et (?:redémarrer|arrêter)|"
@@ -122,11 +122,13 @@ _CLOSES_ALL = re.compile(
     r"(?: ?[(（][a-z][)）])?"
 )
 # A dialog about restarting the PC: there Restart alone does it, and so does
-# Yes under a question ("Restart now?"). A text that only mentions a restart
-# ("The changes apply after you restart your PC") does not make its OK ask.
+# Yes under a question ("Restart now?") or in the Shut Down Windows box, whose
+# text says "Closes all apps". A text that only mentions a restart ("The
+# changes apply after you restart your PC") does not make its OK ask.
 _ABOUT_PC = re.compile(rf"\b(?:restart|reboot|reset|shut(?:ting)? ?down)(?:ing)? {_PC}\b")
 _ASKS_RESTART = re.compile(
-    rf"\b(?:restart|reboot|shut ?down)(?: {_PC}(?: now)?| now)\?|\byes to (?:restart|reboot|shut ?down)\b"
+    rf"\b(?:restart|reboot|shut ?down)(?: {_PC}(?: now)?| now)\?|\byes to (?:restart|reboot|shut ?down)\b|"
+    r"\bcloses all apps\b"
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
 IMPERATIVE = re.compile(
