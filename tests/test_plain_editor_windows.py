@@ -370,14 +370,14 @@ def test_the_deny_rules_and_the_delete_question_stay(monkeypatch):
 @pytest.mark.parametrize(("app", "area"), [("notepad", NOTE), ("excel", B2)])
 def test_delete_in_a_document_or_a_cell_still_asks(monkeypatch, app, area, before):
     ran, asked = run(monkeypatch, app, [f"click 20 12\n{before}press del\n", DONE], [[area]])
-    assert "press del" not in ran
+    assert not {"press del", "press forwarddelete"} & set(ran)
     assert asked == ["press del (may delete what is selected)"]
 
 
 @pytest.mark.parametrize(("app", "area"), [("notepad", OLD_NOTE), ("winword", WORD)])
 def test_delete_in_a_text_field_edits_its_text_as_before(monkeypatch, app, area):
     ran, asked = run(monkeypatch, app, ["click 20 12\npress del\n", DONE], [[area]])
-    assert (ran, asked) == (["click 20 12", "press del"], [])
+    assert (ran, asked) == (["click 20 12", "press forwarddelete"], [])
 
 
 # --------------------------------------------------------------- the parts
