@@ -1240,7 +1240,7 @@ fn each_capture_cycle_reads_the_live_display_layout() {
 /// another place, so the line is refused whole. Keys, holds and releases
 /// carry no point and go on.
 mod moved_display {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use freefall_client_core::backend::{Capture, Frame};
@@ -1252,6 +1252,8 @@ mod moved_display {
     /// the user moves it: 156 points up.
     const BEFORE: [f64; 2] = [-1280.0, 156.0];
     const AFTER: [f64; 2] = [-1280.0, 0.0];
+    /// Private mode's app window, from the display's corner.
+    const WINDOW: [f64; 4] = [10.0, 10.0, 400.0, 300.0];
 
     /// One 1280x800 display. `os` is where the OS has it now; `live` catches
     /// up on `refresh`, like the Windows backend's layout. `reads` counts
@@ -1260,6 +1262,8 @@ mod moved_display {
         inner: fakes::FakeCapture,
         os: Rc<Cell<[f64; 2]>>,
         live: [f64; 2],
+        /// The target's windows from the display's corner, topmost first.
+        windows: Rc<RefCell<Vec<[f64; 4]>>>,
         reads: Rc<Cell<u32>>,
     }
 
@@ -1289,12 +1293,15 @@ mod moved_display {
         fn windows(&self) -> Vec<WindowInfo> {
             // Read live, as on Windows; the target's window moves with its display.
             let o = self.os.get();
-            let window = |owner| WindowInfo {
+            let Some(owner) = self.inner.owner else {
+                return Vec::new();
+            };
+            let window = |r: &[f64; 4]| WindowInfo {
                 owner,
-                rect: [o[0] + 10.0, o[1] + 10.0, 400.0, 300.0],
+                rect: [o[0] + r[0], o[1] + r[1], r[2], r[3]],
                 on_screen: true,
             };
-            self.inner.owner.map(window).into_iter().collect()
+            self.windows.borrow().iter().map(window).collect()
         }
         fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
             self.inner.grab(display, plan)
@@ -1306,12 +1313,14 @@ mod moved_display {
         brain: Brain,
         h: FakeHandles,
         os: Rc<Cell<[f64; 2]>>,
+        windows: Rc<RefCell<Vec<[f64; 4]>>>,
         reads: Rc<Cell<u32>>,
     }
 
     /// A session on that display: full screen, or Private on `APP`.
     fn session(mode: Mode, private: bool) -> Moved {
         let os = Rc::new(Cell::new(BEFORE));
+        let windows = Rc::new(RefCell::new(vec![WINDOW]));
         let reads = Rc::new(Cell::new(0));
         let (client_end, brain_end) = mem_pair();
         let (mut backends, h) = fakes::backends(private.then_some(APP));
@@ -1322,6 +1331,7 @@ mod moved_display {
             },
             os: os.clone(),
             live: BEFORE,
+            windows: windows.clone(),
             reads: reads.clone(),
         });
         let mut cfg = ClientConfig::new("freefall-windows/0.1");
@@ -1339,7 +1349,14 @@ mod moved_display {
         let mut c = Client::new(cfg, client_end, backends);
         c.start(T).unwrap();
         brain.expect("session.create");
-        Moved { c, brain, h, os, reads }
+        Moved {
+            c,
+            brain,
+            h,
+            os,
+            windows,
+            reads,
+        }
     }
 
     impl Moved {
@@ -1605,6 +1622,65 @@ mod moved_display {
         assert_eq!(s.posted().len(), 3, "nothing more posted");
         // Refused before the input backend was asked: no Windows input refusal to explain.
         assert!(s.c.refusal_hints().next().is_none());
+    }
+
+    #[test]
+    fn a_private_pointer_line_is_refused_after_its_window_moved_or_changed_size() {
+        // The picture is cut to the app's window, so it looks the same after
+        // a move and the brain cannot tell. The old place on the screen may
+        // still be that window, at another spot in it.
+        let [x, y, w, h] = WINDOW;
+        for now in [[x + 60.0, y, w, h], [x, y + 60.0, w, h], [x, y, w + 60.0, h]] {
+            for newer_frame in [false, true] {
+                for line in POINTER_LINES {
+                    let mut s = session(Mode::Background, true);
+                    let seq = s.frame();
+                    *s.windows.borrow_mut() = vec![now];
+                    if newer_frame {
+                        s.frame();
+                    }
+                    let r = s.run(seq, &[line]);
+                    assert_eq!(
+                        r[0]["error"], "stale_target",
+                        "{line} {now:?} newer: {newer_frame}: {r:?}"
+                    );
+                    assert!(s.posted().is_empty(), "{line}: not even the first move");
+                }
+            }
+        }
+        // A frame from after the move is right, and so is the old one once
+        // the window is back.
+        let mut s = session(Mode::Background, true);
+        let first = s.frame();
+        *s.windows.borrow_mut() = vec![[x + 60.0, y, w, h]];
+        let after = s.frame();
+        assert_eq!(s.run(after, &["click 640 400"])[0]["ok"], true);
+        *s.windows.borrow_mut() = vec![WINDOW];
+        assert_eq!(s.run(first, &["click 640 400"])[0]["ok"], true);
+        assert_eq!(s.run(after, &["click 640 400"])[0]["error"], "stale_target");
+    }
+
+    #[test]
+    fn only_the_window_under_the_line_has_to_stay() {
+        // The app has a second window. A line on the first one goes on while
+        // the other moves, and stops once that one covers the point.
+        let [x, y, w, h] = WINDOW;
+        let other = |dx: f64| [x + w + dx, y, 200.0, h];
+        let mut s = session(Mode::Background, true);
+        *s.windows.borrow_mut() = vec![WINDOW, other(20.0)];
+        let seq = s.frame();
+        let left = "click 200 400";
+        assert_eq!(s.run(seq, &[left])[0]["ok"], true);
+        *s.windows.borrow_mut() = vec![WINDOW, other(50.0)];
+        assert_eq!(s.run(seq, &[left])[0]["ok"], true, "the other window moved");
+        // From one window to the other: both ends count.
+        assert_eq!(s.run(seq, &["drag 200 400 1200 400"])[0]["error"], "stale_target");
+        let before = s.posted().len();
+        *s.windows.borrow_mut() = vec![[x, y, 200.0, h], WINDOW];
+        assert_eq!(s.run(seq, &[left])[0]["error"], "stale_target", "covered now");
+        assert_eq!(s.posted().len(), before);
+        // Keys have no place in the picture.
+        assert_eq!(s.run(seq, &["press tab"])[0]["ok"], true);
     }
 }
 
