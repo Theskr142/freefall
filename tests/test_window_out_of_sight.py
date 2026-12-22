@@ -64,13 +64,14 @@ async def refuse_first(ws, line, error):
     await answer(ws, command, error)
 
 
-def test_a_click_where_another_window_is_in_front_is_told_to_the_model():
+@pytest.mark.parametrize("line", ["click 10 10", 'type "one\\ttwo"'])
+def test_a_click_where_another_window_is_in_front_is_told_to_the_model(line):
     """Its first half may have gone out, so the next turn waits for a picture from after the refusal."""
 
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
             asked = []
-            work = asyncio.create_task(planner(s, asked=asked).run("press the button"))
+            work = asyncio.create_task(planner(s, line, asked=asked).run("press the button"))
             await answer(ws, (await until(ws, "computer.commands"))["cmds"][0], "off_target_window")
             await asyncio.sleep(0.4)
             assert len(asked) == 1 and not work.done()
