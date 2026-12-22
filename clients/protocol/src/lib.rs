@@ -440,6 +440,22 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the brain wrote down for the task, oldest first: a list or one string.
+    #[serde(default)]
+    pub notes: Value,
+}
+
+impl TaskUpdated {
+    /// The model's closing words (`done "..."`), or None when it wrote none:
+    /// the brain then notes a bare "done", or the lines it ran by itself.
+    pub fn closing_words(&self) -> Option<&str> {
+        let last = match &self.notes {
+            Value::Array(all) => all.last()?.as_str()?,
+            other => other.as_str()?,
+        };
+        let last = last.trim();
+        (!last.is_empty() && last != "done" && !last.starts_with("instant: ")).then_some(last)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

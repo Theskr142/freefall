@@ -2,7 +2,7 @@
 //! recorder. They run on any OS and never touch the real screen, pointer or
 //! keyboard, so the whole client is testable on a Mac.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -21,6 +21,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub window_queries: Rc<RefCell<u32>>,
+    /// Every window is out of sight.
+    pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
 }
 
@@ -37,6 +39,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             window_queries: Rc::new(RefCell::new(0)),
+            hide: Rc::default(),
             grabs: Rc::new(RefCell::new(0)),
         }
     }
@@ -62,6 +65,9 @@ impl Capture for FakeCapture {
     }
     fn windows(&self) -> Vec<WindowInfo> {
         *self.window_queries.borrow_mut() += 1;
+        if self.hide.get() {
+            return Vec::new();
+        }
         self.windows.clone()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
@@ -179,6 +185,7 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
@@ -208,6 +215,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        hide: capture.hide.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
