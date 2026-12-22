@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW,
+    DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -350,7 +350,7 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lpa
 /// it is unplugged and comes back. The output's own name when Windows gives none.
 fn monitor_names(output: &[u16; 32]) -> Vec<String> {
     let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(s));
-    let mut names = Vec::new();
+    let mut found = Vec::new();
     for i in 0.. {
         let mut d = DISPLAY_DEVICEW {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
@@ -362,9 +362,15 @@ fn monitor_names(output: &[u16; 32]) -> Vec<String> {
         if !more {
             break;
         }
-        names.push(text(&d.DeviceID));
+        found.push((d.StateFlags.contains(DISPLAY_DEVICE_ACTIVE), text(&d.DeviceID)));
     }
-    names.retain(|n| !n.is_empty());
+    // One that is connected but shows no picture says nothing about this output.
+    let any = found.iter().any(|(active, _)| *active);
+    let mut names: Vec<String> = found
+        .into_iter()
+        .filter(|(active, name)| (*active || !any) && !name.is_empty())
+        .map(|(_, name)| name)
+        .collect();
     if names.is_empty() {
         names.push(text(output));
     }

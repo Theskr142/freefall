@@ -29,7 +29,8 @@ pub fn stale_monitor_keys(old: &[DisplayAt], new: &[DisplayAt]) -> Vec<isize> {
 ///
 /// `known`: every display seen so far, number 1 first; new ones are added.
 /// Each is the names of its monitors: several when they show the same picture,
-/// and one of them that is still there keeps the display.
+/// and one of them that is still there keeps the display. A monitor that gets
+/// a picture of its own leaves the display it shared.
 pub fn display_ids(known: &mut Vec<Vec<String>>, now: &[Vec<String>]) -> Vec<u32> {
     let mut ids = Vec::new();
     for names in now {
@@ -40,6 +41,9 @@ pub fn display_ids(known: &mut Vec<Vec<String>>, now: &[Vec<String>]) -> Vec<u32
         let i = match seen {
             Some((i, _)) => i,
             None => {
+                for k in known.iter_mut().filter(|k| k.iter().any(|n| !names.contains(n))) {
+                    k.retain(|n| !names.contains(n));
+                }
                 known.push(names.clone());
                 known.len() - 1
             }
@@ -1311,6 +1315,20 @@ mod layout_tests {
         assert_eq!(display_ids(&mut known, &both), [1]);
         assert_eq!(display_ids(&mut known, &[vec![projector]]), [1]);
         assert_eq!(display_ids(&mut known, &[vec![laptop]]), [1]);
+    }
+
+    #[test]
+    fn a_monitor_with_a_picture_of_its_own_leaves_the_shared_one() {
+        let (laptop, projector) = ("laptop".to_string(), "projector".to_string());
+        let duplicate = [vec![laptop.clone(), projector.clone()]];
+        let extend = [vec![laptop], vec![projector.clone()]];
+        let mut known = Vec::new();
+        assert_eq!(display_ids(&mut known, &duplicate), [1]);
+        assert_eq!(display_ids(&mut known, &extend), [1, 2]);
+        // The laptop's own screen goes: the projector is still number 2.
+        assert_eq!(display_ids(&mut known, &[vec![projector]]), [2]);
+        assert_eq!(display_ids(&mut known, &extend), [1, 2]);
+        assert_eq!(display_ids(&mut known, &duplicate), [1]);
     }
 }
 
