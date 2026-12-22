@@ -66,6 +66,7 @@ async def replay(
         )
 
     async with client(mode=mode, target=app, decider=decider, platform=platform) as (ws, s):
+        s.cfg.app_response_timeout_s = 0.05  # the picture never changes here
         await show(ws, 0)
         await asyncio.sleep(0.05)
         await send(ws, "input.text.append", text="Write my list")
@@ -268,7 +269,6 @@ def test_ordinary_words_in_excel_are_no_formula(monkeypatch):
         "click 20 12",
         'type "milk (old)"',
         "press backspace",
-        "press delete",
         'type ", eggs"',
         "press enter",
         'type "+1 (212) 555"',
@@ -317,6 +317,20 @@ def test_the_deny_rules_and_the_delete_question_stay(monkeypatch):
     assert ran == ["click 20 12"]
     ran, asked = run(monkeypatch, "notepad", ["click 20 12\npress shift+delete\n", DONE], [[NOTE]])
     assert ran == ["click 20 12"]
+
+
+@pytest.mark.parametrize("before", ["", 'type "milk"\n'])
+@pytest.mark.parametrize(("app", "area"), [("notepad", NOTE), ("excel", B2)])
+def test_delete_in_a_document_or_a_cell_still_asks(monkeypatch, app, area, before):
+    ran, asked = run(monkeypatch, app, [f"click 20 12\n{before}press del\n", DONE], [[area]])
+    assert "press del" not in ran
+    assert asked == ["press del (may delete what is selected)"]
+
+
+@pytest.mark.parametrize(("app", "area"), [("notepad", OLD_NOTE), ("winword", WORD)])
+def test_delete_in_a_text_field_edits_its_text_as_before(monkeypatch, app, area):
+    ran, asked = run(monkeypatch, app, ["click 20 12\npress del\n", DONE], [[area]])
+    assert (ran, asked) == (["click 20 12", "press del"], [])
 
 
 # --------------------------------------------------------------- the parts
