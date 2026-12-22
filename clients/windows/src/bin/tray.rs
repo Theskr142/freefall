@@ -296,10 +296,12 @@ mod app {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    fn load(path: PathBuf) -> String {
-        std::fs::read_to_string(path)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+    fn load(path: PathBuf) -> t::Saved {
+        match std::fs::read(path) {
+            Ok(bytes) => t::Saved::read(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => t::Saved::Nothing,
+            Err(_) => t::Saved::Unreadable,
+        }
     }
 
     fn save(path: PathBuf, value: &str) -> Result<(), String> {
@@ -309,20 +311,27 @@ mod app {
         std::fs::write(&path, value).map_err(|e| e.to_string())
     }
 
-    fn load_provider() -> String {
+    fn load_provider() -> t::Saved {
         load(t::settings_path(&app_data()))
     }
 
     // ---- Credential Manager: the keys, never in a file ----
 
-    fn read_key(env: &str) -> Option<String> {
+    fn read_key(env: &str) -> t::Saved {
         let target = wide(&t::credential_target(env));
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
-            CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).ok()?;
+            if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).is_err() {
+                return t::Saved::Nothing;
+            }
             let c = &*cred;
-            let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-            let value = String::from_utf8(bytes.to_vec()).ok();
+            // An empty one has no address.
+            let value = if c.CredentialBlob.is_null() {
+                t::Saved::Nothing
+            } else {
+                let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+                t::Saved::read_key(bytes)
+            };
             CredFree(cred as *const c_void);
             value
         }
@@ -532,12 +541,15 @@ mod app {
     fn start_brain_now(wanted: &dyn Fn() -> bool) -> Result<(Option<StartedBrain>, Ready), String> {
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], PORT).into();
         let place = owner::place(addr, &|a| owner::listener(a, std::time::Duration::from_secs(1)))?;
-        let provider = load_provider();
-        let stt = load(t::stt_path(&app_data()));
+        let (provider, stt) = (load_provider(), load(t::stt_path(&app_data())));
+        let keys = t::KEY_ENVS.map(|env| (env, read_key(env)));
+        // What cannot be read is left out, so the brain still starts, and is named.
+        let unreadable = t::unreadable(&provider, &stt, &keys);
+        let (provider, stt) = (provider.text(), stt.text());
         let (addr, moved) = match place {
             Place::Use(_) => {
                 // That brain keeps its own settings: say which saved ones it misses.
-                let has_key = t::KEY_ENVS.iter().any(|env| read_key(env).is_some());
+                let has_key = keys.iter().any(|(_, key)| matches!(key, t::Saved::Text(_)));
                 let notice = t::reuse_notice(&provider, &stt, has_key);
                 let mut note = String::from("Using the Freefall brain already running on this computer.");
                 if let Some(n) = &notice {
@@ -567,8 +579,8 @@ mod app {
         cmd.args(t::brain_settings_args(&provider, &stt));
         // Its messages then name this app's Settings, not a terminal (config.py).
         cmd.env("FREEFALL_TRAY", "1");
-        for env in t::KEY_ENVS {
-            if let Some(key) = read_key(env) {
+        for (env, key) in keys {
+            if let t::Saved::Text(key) = key {
                 cmd.env(env, key);
             }
         }
@@ -577,6 +589,9 @@ mod app {
         let mut note = format!("Brain ready on {addr}");
         if !provider.is_empty() {
             note.push_str(&format!(" (planner {provider})"));
+        }
+        for line in unreadable {
+            note.push_str(&format!("\r\n{line}"));
         }
         for n in started.notes() {
             note.push_str(&format!("\r\nbrain: {n}"));
@@ -992,7 +1007,17 @@ mod app {
                 18,
                 0,
             );
-            control(hwnd, w!("EDIT"), &load_provider(), edit, 12, 32, 520, 24, ID_PROVIDER);
+            control(
+                hwnd,
+                w!("EDIT"),
+                &load_provider().text(),
+                edit,
+                12,
+                32,
+                520,
+                24,
+                ID_PROVIDER,
+            );
             control(
                 hwnd,
                 w!("STATIC"),
@@ -1029,7 +1054,7 @@ mod app {
             control(
                 hwnd,
                 w!("EDIT"),
-                &load(t::live_path(&app_data())),
+                &load(t::live_path(&app_data())).text(),
                 edit,
                 12,
                 140,
@@ -1073,7 +1098,7 @@ mod app {
             control(
                 hwnd,
                 w!("EDIT"),
-                &load(t::stt_path(&app_data())),
+                &load(t::stt_path(&app_data())).text(),
                 edit,
                 12,
                 248,
@@ -1275,12 +1300,16 @@ mod app {
         let sel = unsafe { SendMessageW(item(app.task, ID_MODE), CB_GETCURSEL, None, None) }.0;
         let mode = t::MODES.get(sel.max(0) as usize).map(|m| m.1).unwrap_or("dry-run");
         let speak = unsafe { SendMessageW(item(app.task, ID_SPEAK), BM_GETCHECK, None, None) }.0 == 1;
+        let live = load(t::live_path(&app_data()));
+        if kind == t::Kind::Live && live == t::Saved::Unreadable {
+            append_log(app.task, &t::unreadable_setting("Live model"));
+        }
         let request = t::Request {
             kind,
             task: task.clone(),
             mode: mode.to_string(),
             private: private.clone(),
-            live_provider: load(t::live_path(&app_data())),
+            live_provider: live.text(),
             speak,
         };
         let args = match t::client_args(&url, &request) {
