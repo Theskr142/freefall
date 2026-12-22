@@ -25,6 +25,7 @@ from io import BytesIO
 import pytest
 from PIL import Image, ImageDraw
 
+from freefall.decide.fake import FakeDecider
 from freefall.types import Frame
 from test_brain import DISPLAY, _clicks, _live
 
@@ -126,6 +127,40 @@ def test_a_corner_that_animates_in_several_frames_a_turn_still_repeats():
 
     outcome, _ = run_pushing(push, "open the video player", planning=clock_ticks)
     assert outcome == ("stuck", 3, 2, True)
+
+
+@pytest.mark.parametrize(("page_shows", "outcome"), [(False, ("stuck", 2)), (True, ("done", 4))])
+def test_a_slow_app_with_a_clock(page_shows, outcome):
+    """Click, wait, click, wait. The clock ticks in every turn. A dead button is pressed twice and no more. A page that
+    shows only while the planner waits is progress, with the clock beside it."""
+    script = ["click 670 475\n", "wait 10\n"] * 4 + ['done "ok"\n']
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    brain, planner, backend, _ = _live(script, max_turns=10, early_done_threshold=None, decider=decider)
+    brain.cfg.app_response_timeout_s = 0.05
+    tick, page = iter(range(1, 200)), [0]
+
+    def show():
+        frame_at(brain, screen(next(tick), corner=True, page=page[0]))
+
+    show()
+    dispatch, stream = brain.executor.execute, planner.stream
+
+    async def execute(cmd, frame):
+        result = await dispatch(cmd, frame)
+        page[0] += page_shows and cmd.verb == "wait"
+        show()
+        return result
+
+    def planned(*args, **kwargs):
+        show()
+        return stream(*args, **kwargs)
+
+    brain.executor.execute, planner.stream = execute, planned
+    try:
+        result = asyncio.run(brain.run("finish the setup wizard"))
+        assert (result.status, _clicks(backend)) == outcome
+    finally:
+        brain.tasks.close()
 
 
 def test_control_next_that_changes_the_page_is_progress():

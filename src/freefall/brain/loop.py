@@ -45,7 +45,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
-from ..elements import ElementTable
+from ..elements import MAX_TEXT, ElementTable
 from ..open_links import SCHEME
 from ..providers.base import (
     Message,
@@ -225,6 +225,48 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+def _pixels(frame: Frame):
+    from io import BytesIO
+
+    from PIL import Image
+
+    with Image.open(BytesIO(frame.jpeg)) as img:
+        return img.convert("RGB")
+
+
+def _changed_box(a, b):
+    """The box around what differs between two pictures; None: nothing does."""
+    from PIL import ImageChops
+
+    if a.size != b.size:
+        raise ValueError("frame size")
+    r, g, blue = ImageChops.difference(a, b).split()
+    level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
+    return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
+
+
+def _same_but_typed(before: ElementTable, now: ElementTable, typed: list[str]) -> bool:
+    """The app has the controls it had `before`; at most the typed text is new.
+    Not when every field shows its text and none holds the typed one: the app
+    took it, as a chat does with a message."""
+    starts = [t for text in typed if (t := "".join(text.split())[:20])]
+
+    def holds(value: str | None) -> bool:
+        return any(t in "".join((value or "").split()) for t in starts)
+
+    def same(a: dict, b: dict) -> bool:
+        value = b.get("value")
+        return (a.get("role"), element_name(a)) == (b.get("role"), element_name(b)) and (
+            (a.get("value") or "") == (value or "") or holds(value)
+        )
+
+    old, new = before.elements.values(), now.elements.values()
+    if len(old) != len(new) or not all(map(same, old, new)):
+        return False
+    fields = [e.get("value") for e in new if e.get("role") in TEXT_ROLES]
+    return not fields or any(v is None or len(v) >= MAX_TEXT or holds(v) for v in fields)
 
 
 def _types(cmd: Command) -> bool:
@@ -677,6 +719,10 @@ class Brain:
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._quiet_since: float | None = None  # when the last press that changed nothing on screen went out
+        self._quiet_seq = 0  # the newest picture when that was judged
+        self._typed: list[str] = []  # what the lines of this turn typed
+        # A press after typing, when it went out and the controls listed then.
+        self._typed_press: tuple[Command, float, ElementTable | None] | None = None
         self._answered_late = False  # this turn was dropped because the screen changed after such a press
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
@@ -727,6 +773,9 @@ class Brain:
         self._turn_cmds: list[Command] = []
         self._prev_aimed: list[tuple | None] = []
         self._repeat_streak = 0
+        self._judged_changes: int | None = None  # the ring's change count when the last turn that acted ended
+        self._judged_frame: Frame | None = None  # and its newest picture then
+        self._showed_late = False  # that turn's result showed after its end
         # Turns in a row that ran nothing because every line was refused, or
         # because no line could be read (every line rejected, or prose only),
         # and how many of them were the second kind.
@@ -1704,6 +1753,8 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        if cmd.verb in ("type", "el_type"):
+            self._typed.append(cmd.args["text"])
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1959,6 +2010,9 @@ class Brain:
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
+    def _slow_app_s(self) -> float:
+        return min(SLOW_APP_S, 4 * self.cfg.app_response_timeout_s)
+
     async def _answers_late(self, frame: Frame, presses: bool) -> bool:
         """Before a press that follows one with no visible effect. True once
         the screen changes after `frame`, the picture the planner saw: this
@@ -1969,7 +2023,7 @@ class Brain:
         assert since is not None
         if not presses:
             return False  # typing or scrolling does not repeat a press
-        end = since + min(SLOW_APP_S, 4 * self.cfg.app_response_timeout_s)
+        end = since + self._slow_app_s()
         while not self._stopping():
             left = end - self.clock.now()
             if await self.ring.wait_for(lambda f: f.changed and f.seq > frame.seq, max(0.0, min(left, 0.1))):
@@ -2233,6 +2287,7 @@ class Brain:
         if not frames or frames[-1] is not frame or (self.elements and self.frames_held and self.frames_held()):
             self.table = None
             return None
+        self._check_last_press(frame)
         self._lands.clear()
         self._names_from = frame
         self._names_due = (frame.seq, asyncio.get_running_loop().time() + NAMES_WAIT_S)
@@ -2659,6 +2714,14 @@ class Brain:
         self._turn_points.append((a["x"], a["y"]) if point else None)
         self._watch_turn()
         self._turn_cmds.append(cmd)
+        if len(self._turn_actions) == 1:
+            # A slow app shows what the last turn did only after that turn.
+            judged = self._judged_changes
+            self._showed_late = judged is not None and getattr(self.ring, "changes", judged) > judged
+            if self._showed_late and self._same_so_far():
+                self._showed_late = not self._only_moves_by_itself(self._judged_frame, self.ring.newest())
+            if self._showed_late:
+                self._repeat_streak = 0
         if self._repeat_streak < 1 or not self._same_so_far():
             return False
         return not self._retyped or _types(cmd) or bool(self._repeat_blocked)
@@ -2718,6 +2781,10 @@ class Brain:
         same = len(acts) == len(self._prev_actions) and self._same_so_far()
         if moved and same and self._changed_only_elsewhere():
             moved = False
+        moved = moved or self._showed_late
+        # Not after typing: every copy of a text changes the screen.
+        self._judged_changes = None if self._typed else getattr(self.ring, "changes", None)
+        self._judged_frame = self.ring.newest()
         types = any(_types(c) for c in self._turn_cmds)
         self._retyped = same and moved and types and not _moves_on(self._turn_cmds)
         if same and (not moved or self._retyped):
@@ -2771,6 +2838,29 @@ class Brain:
                     -REPEAT_QUIET_TURNS:
                 ]
 
+    def _only_moves_by_itself(self, before: Frame | None, now: Frame | None) -> bool:
+        """From `before` to `now` only a small place changed that was also seen
+        changing on its own (as in `_changed_only_elsewhere`), such as a clock:
+        no late answer of a slow app. False whenever it cannot tell."""
+        try:
+            old = _pixels(before)
+            box = _changed_box(old, _pixels(now))
+            own = [b for look in self._quiet_looks if (b := _changed_box(*map(_pixels, look)))]
+        except Exception:
+            return False
+        if box is None:
+            return True
+        scale = old.width / before.width
+        near, slack = REPEAT_NEAR_PX * scale, REPEAT_AREA_SLACK_PX * scale
+        left, top, right, bottom = box
+        for x, y in filter(None, self._turn_points):
+            if left - near <= x * scale <= right + near and top - near <= y * scale <= bottom + near:
+                return False  # the change touched where the click landed
+        return (right - left) * (bottom - top) < self.cfg.replan_min_area * old.width * old.height and any(
+            left >= b[0] - slack and top >= b[1] - slack and right <= b[2] + slack and bottom <= b[3] + slack
+            for b in own
+        )
+
     def _changed_only_elsewhere(self) -> bool:
         """True when this turn's actions were all clicks at known points and
         every frame kept after the first of them changed, from the frame the
@@ -2808,30 +2898,15 @@ class Brain:
         looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
         if not looks:
             return False
-        from io import BytesIO
-
-        from PIL import Image, ImageChops
-
-        def decode(f: Frame):
-            with Image.open(BytesIO(f.jpeg)) as img:
-                return img.convert("RGB")
-
-        def changed(a, b):
-            if a.size != b.size:
-                raise ValueError("frame size")
-            r, g, blue = ImageChops.difference(a, b).split()
-            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
-            return level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0).getbbox()
-
         try:
-            base = decode(before)
+            base = _pixels(before)
             # What the click acted on: the newest frame before the turn's first action.
-            pending = decode(frames[self._turn_acted - 1]) if self._turn_acted > 1 else base
-            own = [box for a, b in looks if (box := changed(decode(a), decode(b))) is not None]
+            pending = _pixels(frames[self._turn_acted - 1]) if self._turn_acted > 1 else base
+            own = [box for a, b in looks if (box := _changed_box(_pixels(a), _pixels(b))) is not None]
             limit = self.cfg.replan_min_area * base.width * base.height
             own = [box for box in own if (box[2] - box[0]) * (box[3] - box[1]) < limit]  # small areas only
-            first = changed(base, pending) if pending is not base else None
-            after = [box for f in frames[self._turn_acted :] if (box := changed(pending, decode(f))) is not None]
+            first = _changed_box(base, pending) if pending is not base else None
+            after = [box for f in frames[self._turn_acted :] if (box := _changed_box(pending, _pixels(f))) is not None]
         except Exception:
             return False
         if not own:
@@ -3053,10 +3128,39 @@ class Brain:
                         "No visible screen change after your type line yet. The text may have gone nowhere: check that "
                         "it is there. If not, use type #N with a listed field, or click the field first."
                     )
-            self._last_mutating_cmd = None
-            # A press after typing need not wait for the text to show.
-            self._quiet_since = self._last_dispatch_t if no_change and cmd.verb != "type" else None
+            cmd, self._last_mutating_cmd = self._last_mutating_cmd, None
+            pressed = cmd is not None and (cmd.verb in ("click", "double", "el_press") or is_focus_key(cmd))
+            if cmd is not None:  # a turn that only waits leaves it to _check_last_press
+                # A press after typing need not wait for the text to show.
+                self._quiet_since = self._last_dispatch_t if no_change and pressed else None
+                self._quiet_seq = self.ring.seq
+            if pressed and self._typed and not no_change:
+                self._typed_press = cmd, self._last_dispatch_t, self.table
         return no_change
+
+    def _check_last_press(self, frame: Frame) -> None:
+        """At the start of a turn planned on `frame`: does the last press still
+        wait for its answer (`_quiet_since`)? Not once `frame` shows a change,
+        or its time is over.
+
+        The typed text shows at once, and that is no answer to the press after
+        it. When the app still has the controls the last reply was written for,
+        apart from the typed text, the press counts as one that showed nothing
+        yet."""
+        if self._quiet_since is not None and (
+            self.clock.now() > self._quiet_since + self._slow_app_s()
+            or any(f.changed and self._quiet_seq < f.seq <= frame.seq for f in self.ring.latest(sys.maxsize))
+        ):
+            self._quiet_since = None
+        press, self._typed_press = self._typed_press, None
+        typed, self._typed = self._typed, []
+        if press and press[2] and self.table and _same_but_typed(press[2], self.table, typed):
+            self._quiet_since, self._quiet_seq = press[1], frame.seq
+            self.feedback.append(
+                f"After {press[0].as_written} the listed controls are the same as before, apart from your text. If "
+                "the screenshot shows no result either, the app may only be slow: write wait 1000, do not do it "
+                "again yet."
+            )
 
     def _picture_since_post(self) -> bool:
         """The client said when it posted the last line that ran, and a picture
