@@ -861,17 +861,54 @@ mod tests {
     }
 
     #[test]
-    fn a_double_click_does_not_wait_between_its_halves() {
-        // The app needs a second for each press.
-        let h = editor(w!("EDIT"), Duration::from_secs(1), Arc::default());
-        let (mut asked, start) = (false, Instant::now());
-        for _ in 0..2 {
-            ask_once(h, &mut asked).unwrap();
-            // WM_APP stands for the press: a real one would take the keyboard.
-            post(h, 0x8000, 0, 0).unwrap();
-            std::thread::sleep(Duration::from_millis(50)); // the app is at it
+    fn a_double_click_goes_out_in_one_go_and_a_frozen_app_gets_none() {
+        static PRESSED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        /// Needs 700 ms for a press.
+        extern "system" fn slow(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            // SAFETY: plain reads and the default handling of this thread's own window.
+            unsafe {
+                if msg == background::WM_LBUTTONDOWN {
+                    let at = windows::Win32::UI::WindowsAndMessaging::GetMessageTime();
+                    PRESSED.lock().unwrap().push(at);
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+                DefWindowProcW(h, msg, w, l)
+            }
         }
-        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(slow),
+            lpszClassName: w!("FreefallSlowPress"),
+            ..Default::default()
+        };
+        // SAFETY: a class with a procedure of this process.
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let busy = Arc::new(Mutex::new(()));
+        let h = editor(class.lpszClassName, Duration::ZERO, busy.clone());
+        let press = |asked: &mut bool| {
+            ask_once(h, asked)?;
+            post(h, background::WM_LBUTTONDOWN, 0, 0)?;
+            post(h, background::WM_LBUTTONUP, 0, 0)
+        };
+        let mut asked = false;
+        press(&mut asked).unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // the app is at it
+        press(&mut asked).unwrap();
+        // The next line asks again, and hears back once the app is done.
+        answered(h).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        answered(h).unwrap();
+        let times = PRESSED.lock().unwrap().clone();
+        assert_eq!(times.len(), 2);
+        // Windows takes two presses for one double click up to 500 ms apart.
+        assert!(times[1] - times[0] < 300, "{times:?}");
+
+        let held = busy.lock().unwrap();
+        post(h, 0, 0, 0).unwrap(); // the app takes this and then no more
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(press(&mut false), Err(NOT_RESPONDING.into()));
+        drop(held);
+        std::thread::sleep(Duration::from_millis(300)); // it takes what waited
+        assert_eq!(PRESSED.lock().unwrap().len(), 2);
     }
 
     #[test]
