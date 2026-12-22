@@ -58,7 +58,7 @@ def unknown_decider(spec: str) -> str | None:
             if kind not in VENDORS:
                 return f"{exc}."
     if kind in VENDORS:
-        return f"To check with that model, write structured:{spec}."
+        return provider_spec_error(spec, "structured:") or f"To check with that model, write structured:{spec}."
     return f"Unknown safety checker {kind!r}. Known: local, openai, gemini-decision, structured, jev, nemotron."
 
 
