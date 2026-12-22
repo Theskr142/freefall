@@ -184,9 +184,10 @@ fn values(nodes: &[AxNode], out: &mut Vec<String>) {
 
 /// A Windows Forms button answers UI Automation only when its click code is
 /// over: one that shows a dialog held the client, and the dialog could not be
-/// read either. A slow click without a dialog is still waited for, and a button
-/// behind the dialog still refused. Another app is in front, as in Background
-/// mode.
+/// read either. A slow click without a dialog is still waited for, but not for
+/// ever: then the answer says that the click was sent, and it is not sent again.
+/// A button behind the dialog is still refused, and one that closes its window
+/// is an ordinary press. Another app is in front, as in Background mode.
 #[test]
 fn a_press_that_opens_a_dialog_comes_back_and_the_dialog_can_be_answered() {
     if !enabled() {
@@ -198,7 +199,11 @@ fn a_press_that_opens_a_dialog_comes_back_and_the_dialog_can_be_answered() {
             [Console]::Out.WriteLine([Windows.Forms.MessageBox]::Show('Export now?', 'Question')) }); \
         $s = New-Object Windows.Forms.Button; $s.Text = 'Count'; $s.Top = 40; \
         $s.Add_Click({ [Threading.Thread]::Sleep(3000); [Console]::Out.WriteLine('counted') }); \
-        $f.Controls.AddRange(@($b, $s)); $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); \
+        $l = New-Object Windows.Forms.Button; $l.Text = 'Long'; $l.Top = 80; \
+        $l.Add_Click({ [Threading.Thread]::Sleep(24000); [Console]::Out.WriteLine('long done') }); \
+        $c = New-Object Windows.Forms.Button; $c.Text = 'Leave'; $c.Top = 120; \
+        $c.Add_Click({ [Console]::Out.WriteLine('leaves'); $f.Close() }); \
+        $f.Controls.AddRange(@($b, $s, $l, $c)); $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); \
         [Windows.Forms.Application]::Run($f)";
     win::init().unwrap();
     let mut child = Command::new("powershell")
@@ -252,6 +257,17 @@ fn a_press_that_opens_a_dialog_comes_back_and_the_dialog_can_be_answered() {
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     assert_eq!(out.recv_timeout(Duration::from_secs(10)).as_deref(), Ok("OK"));
     assert!(out.recv_timeout(Duration::from_secs(4)).is_err(), "each pressed once");
+    let long = find(&mut b, "Long");
+    let start = Instant::now();
+    let unknown = b.ax.act(target, &long, &AxAction::Press).unwrap_err();
+    let took = start.elapsed();
+    assert!(unknown.starts_with("click sent, effect unknown"), "{unknown}");
+    assert!((20..23).contains(&took.as_secs()), "{took:?}");
+    assert_eq!(out.recv_timeout(Duration::from_secs(10)).as_deref(), Ok("long done"));
+    // A second click on "Long" would be handled, and heard, before this one.
+    let leave = find(&mut b, "Leave");
+    assert_eq!(b.ax.act(target, &leave, &AxAction::Press), Ok("ax-press"));
+    assert_eq!(out.recv_timeout(Duration::from_secs(60)).as_deref(), Ok("leaves"));
 }
 
 #[test]
