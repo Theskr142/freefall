@@ -331,3 +331,38 @@ def test_something_said_into_the_question_ends_it_and_a_spoken_yes_does_not(monk
             create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
             c = go(m, create=create, show=speaks)
             assert len(c.went) == 1 and bool(c.asked) is asks and (PRESS in c.ran) is not asks, words
+
+
+@pytest.mark.parametrize("begun_ms", [0, 40, 80, 120])
+@pytest.mark.parametrize("rest", ["none", "still speaking", "finished"])
+def test_a_no_said_as_it_goes_ahead_stops_it(monkeypatch, begun_ms, rest):
+    """The microphone is always a little late: a "no" at the end of the count is
+    only the start of a sound, or nothing yet, when the client's yes arrives."""
+
+    async def transcribe(self, pcm, rate):
+        return "no"
+
+    def sound(quiet_ms, loud_ms):  # in blocks of 20 ms, as a microphone sends it
+        return [b"\0\0" * 480] * (quiet_ms // 20) + [b"\0\x20\0\xe0" * 240] * (loud_ms // 20)
+
+    async def show(c, key):
+        await send(c.ws, "confirm.listen", confirm_id=key)
+        for n, pcm in enumerate(sound(500, begun_ms)):
+            await c.ws.send(HEADER.pack(2, 0.5, n) + pcm)
+
+    async def ax_query(self):
+        found = await real(self)
+        if rest != "none" and self.ear is not None:
+            for pcm in sound(0, 400) + sound(700 if rest == "finished" else 0, 0):
+                self.ear.feed(pcm)
+            await asyncio.sleep(0.05)
+        return found
+
+    monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+    real = server.Session.ax_query
+    monkeypatch.setattr(server.Session, "ax_query", ax_query)
+    create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
+    c = go(monkeypatch, create=create, show=show)
+    silent = not begun_ms and rest == "none"
+    assert len(c.went) == 1 and (PRESS in c.ran) is silent
+    assert c.asked == ([] if silent else ASKED)
