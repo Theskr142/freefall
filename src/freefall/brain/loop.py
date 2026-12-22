@@ -296,6 +296,12 @@ def chord_keys(keys: list[str]) -> set[str]:
     return out - {"fn", "globe"}
 
 
+def select_all(cmd: Command) -> bool:
+    """`press ctrl+a` or `press cmd+a`: the first half of a replace, whose
+    `type` after it adds to the field's text when the select-all did not run."""
+    return cmd.verb == "press" and chord_keys(cmd.args["keys"]) in ({"control", "a"}, {"cmd", "a"})
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -1352,6 +1358,10 @@ class Brain:
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
+            if select_all(cmd):
+                # The type after a skipped select-all would add to the field
+                # instead of replacing its text: skip the rest of the turn.
+                self._refused_turn = True
             return
         self._showed = True
         if cmd.verb == "inspect":

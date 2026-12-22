@@ -146,6 +146,56 @@ BACKGROUND_HINT = (
     "the front), and keys go to it all the same: never open it again to bring it forward."
 )
 
+# Changing text in Background mode is said the same way on every OS that has a
+# background hint: the client holds `press ctrl+a` and the next `type #N` sets
+# the field's whole text by element (the macOS shape is cmd+a, then type).
+EDIT_TEXT_HINT = (
+    'type #N "text" types into a field and adds to what is there. To change text already in a field, write '
+    'press ctrl+a, then type #N "the whole new text": together they replace it.'
+)
+
+# A client of an earlier release refuses that select-all in Background mode
+# (it has no replace), so after its first refusal the planner is told this
+# instead: a `type #N` there would only add to the field's text.
+NO_REPLACE_HINT = (
+    'type #N "text" types into a field and adds to what is there. This Freefall client cannot replace a '
+    "field's text in Background mode (that needs an updated client), so never write press ctrl+a here: to "
+    "change text already in a field, say so with say and ask the user to switch to Drive mode."
+)
+
+# Linux Background mode has no pointer and no keys at all: the client acts
+# through the app's accessibility elements only, and refuses anything else.
+LINUX_BACKGROUND_HINT = (
+    "Mode: background on Linux. You act only through the app's listed elements: press #N to press a button, "
+    "tab, checkbox or menu item. " + EDIT_TEXT_HINT + " "
+    "Other clicks, drags, scrolls, key presses and type without #N are refused, so never use coordinates or "
+    "other keys here. If the element you need is not listed, say so with say."
+)
+
+# Windows Background mode posts window messages to the bound app and acts on
+# its elements through UI Automation. Single keys reach the app; shortcuts
+# with modifiers are refused (posted messages carry no modifier state); and
+# UI Automation presses can bring the app to the front, which typed keys do
+# not.
+WINDOWS_BACKGROUND_HINT = (
+    "Mode: background on Windows. You act inside this app while the user keeps their own pointer and keyboard "
+    'focus. Use the listed elements (press #N, type #N "text"), or keys: type "..." and single keys such as '
+    "enter, tab, backspace, delete, home, end and the arrows reach the app. Shortcuts with ctrl, alt, shift or "
+    "win are refused here, except press ctrl+a just before type #N. " + EDIT_TEXT_HINT + " Write a key once per "
+    "press (press backspace, press backspace): xN repeats clicks only. Pressing an element can bring the app to "
+    "the front, typed keys never do. So in a calculator never press its buttons: type the whole sum as keys in "
+    'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks land only '
+    "where no other window covers the app."
+)
+
+# The same hints for a client that refused press ctrl+a (NO_REPLACE_HINT).
+NO_REPLACE_HINTS = {
+    LINUX_BACKGROUND_HINT: LINUX_BACKGROUND_HINT.replace(EDIT_TEXT_HINT, NO_REPLACE_HINT),
+    WINDOWS_BACKGROUND_HINT: WINDOWS_BACKGROUND_HINT.replace(
+        ", except press ctrl+a just before type #N. " + EDIT_TEXT_HINT, ". " + NO_REPLACE_HINT
+    ),
+}
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """
