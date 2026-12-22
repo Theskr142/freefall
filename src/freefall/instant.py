@@ -57,7 +57,8 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # "Can you scroll down?" ends in the question mark of the polite form, which
 # speech services write. "type" keeps it: it may belong to the text. "open"
 # keeps it too: "Can you open bookmarks?" often means something on the screen,
-# which the model finds and an app name does not.
+# which the model finds and an app name does not. "press ctrl+?" and "press
+# shift ?" keep it as the key it is.
 _CAN_YOU = re.compile(r"\b(?:can|could) you\s", re.I)
 # "open up Chrome" is "open Chrome", and "open it up" is "open it" when nothing
 # follows: "open it up.txt" is a file. A capital Up may begin a name ("open Up
@@ -221,7 +222,7 @@ def match(
     if polite := _POLITE.match(request):
         asked = _CAN_YOU.search(polite[0])
         request = request[polite.end() :]
-        if asked and not re.match(r"(?:type|open)\b", request, re.I):
+        if asked and not re.match(r"(?:type|open)\b|press\b.*[\s+]\?$", request, re.I):
             request = request.removesuffix("?").rstrip()
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
