@@ -103,6 +103,11 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+/// Consecutive capture failures before the run ends: a capture that fails is
+/// reported and retried (a device reset, a window being redrawn), but one
+/// that never comes back ends the run with its reason instead of running out
+/// the clock. About half a minute at the one-a-second capture cadence.
+const MAX_CAPTURE_FAILURES: u32 = 30;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -158,6 +163,8 @@ pub struct Client<T: Transport> {
     background_actions: u8,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// Consecutive capture failures (`grab` errors), reset by a good frame.
+    capture_failures: u32,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -209,6 +216,7 @@ impl<T: Transport> Client<T> {
             background_actions: 0,
             seq: 0,
             frames: VecDeque::new(),
+            capture_failures: 0,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -440,7 +448,22 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        // A capture that fails is reported and retried: the next cycle is a
+        // second away, and a device reset or a window being redrawn clears.
+        // One that never comes back ends the run with its reason instead of
+        // running out the clock.
+        let frame = match self.b.capture.grab(display, &plan) {
+            Ok(frame) => frame,
+            Err(why) => {
+                self.capture_failures += 1;
+                self.log.push(format!("no frame: {why}"));
+                if self.capture_failures >= MAX_CAPTURE_FAILURES {
+                    return Err(format!("capture failed {MAX_CAPTURE_FAILURES} times in a row: {why}"));
+                }
+                return Ok(false);
+            }
+        };
+        self.capture_failures = 0;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -612,7 +635,16 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        // An event this client cannot read is reported and dropped: the
+        // macOS client ignores a payload it cannot decode too, and ending the
+        // session over one bad frame loses the user's task.
+        let event = match BrainEvent::parse(&text) {
+            Ok(event) => event,
+            Err(why) => {
+                self.log.push(format!("bad event: {why}"));
+                return Ok(None);
+            }
+        };
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -660,10 +692,15 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
+                    (Some(target), Some(m)) => match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
+                        // The question is answered with no elements rather
+                        // than ending the session; the caller falls back.
+                        Err(why) => {
+                            self.log.push(format!("no elements: {why}"));
+                            (Vec::new(), Some(m.frame))
+                        }
+                    },
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {

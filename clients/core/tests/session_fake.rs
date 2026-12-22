@@ -1,6 +1,7 @@
 //! A whole client session against a scripted brain in memory, with the fake
 //! OS backends. Nothing on this machine is captured or touched.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{AxAction, Input};
@@ -1447,4 +1448,167 @@ fn a_held_select_all_ends_with_the_task_and_serves_only_type_by_element() {
     let r = command(&mut brain, &mut c, json!([line("press delete")]));
     assert_eq!(r[0]["ok"], true, "{}", r[0]);
     assert!(!h.posted.borrow().is_empty());
+}
+
+/// A client in a Private session whose backends the test supplies, with the
+/// handshake already done.
+fn private_client_with(backends: freefall_client_core::backend::Backends) -> (Client<MemTransport>, Brain) {
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    (c, brain)
+}
+
+struct FlakyCapture {
+    inner: fakes::FakeCapture,
+    fails: Rc<std::cell::Cell<bool>>,
+}
+
+impl freefall_client_core::backend::Capture for FlakyCapture {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.inner.displays()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        self.inner.display_bounds(display)
+    }
+    fn windows(&self) -> Vec<freefall_client_core::privacy::WindowInfo> {
+        self.inner.windows()
+    }
+    fn grab(
+        &mut self,
+        display: u32,
+        plan: &freefall_client_core::privacy::CapturePlan,
+    ) -> Result<freefall_client_core::backend::Frame, String> {
+        if self.fails.get() {
+            return Err("capture: the device was reset".into());
+        }
+        self.inner.grab(display, plan)
+    }
+}
+
+#[test]
+fn a_capture_that_fails_is_reported_and_retried() {
+    // A device reset or a window being redrawn: the next cycle is a second
+    // away, so the frame is refused and the session carries on.
+    let fails = Rc::new(std::cell::Cell::new(true));
+    let (mut backends, h) = fakes::backends(Some(APP));
+    backends.capture = Box::new(FlakyCapture {
+        inner: fakes::FakeCapture {
+            owner: Some(APP),
+            windows: vec![freefall_client_core::privacy::WindowInfo {
+                owner: APP,
+                rect: [100.0, 100.0, 800.0, 500.0],
+                on_screen: true,
+            }],
+            grabs: h.grabs.clone(),
+            ..Default::default()
+        },
+        fails: fails.clone(),
+    });
+    let (mut c, mut brain) = private_client_with(backends);
+    assert!(!c.capture_once().unwrap(), "a refused frame, not an error");
+    assert!(
+        c.log.iter().any(|l| l == "no frame: capture: the device was reset"),
+        "{:?}",
+        c.log
+    );
+    assert!(brain.idle(), "nothing was sent");
+    fails.set(false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+}
+
+#[test]
+fn a_capture_that_never_comes_back_ends_the_run_with_its_reason() {
+    // Bounded, not endless: thirty failures in a row (about half a minute of
+    // the one-a-second cadence) end the run with the reason named.
+    let fails = Rc::new(std::cell::Cell::new(true));
+    let (mut backends, h) = fakes::backends(Some(APP));
+    backends.capture = Box::new(FlakyCapture {
+        inner: fakes::FakeCapture {
+            owner: Some(APP),
+            windows: vec![freefall_client_core::privacy::WindowInfo {
+                owner: APP,
+                rect: [100.0, 100.0, 800.0, 500.0],
+                on_screen: true,
+            }],
+            grabs: h.grabs.clone(),
+            ..Default::default()
+        },
+        fails: fails.clone(),
+    });
+    let (mut c, _brain) = private_client_with(backends);
+    for i in 1..30 {
+        assert!(!c.capture_once().unwrap(), "failure {i} is retried");
+    }
+    let err = c.capture_once().unwrap_err();
+    assert_eq!(err, "capture failed 30 times in a row: capture: the device was reset");
+}
+
+#[test]
+fn an_event_the_client_cannot_read_is_dropped_not_fatal() {
+    // The macOS client ignores a payload it cannot decode; the Rust clients
+    // ended the whole session over one bad frame.
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    brain.0.send_text("{\"type\":\"commands\",\"data\":42}".into()).unwrap();
+    assert!(c.pump(T).unwrap().is_none(), "the bad event is not handled");
+    assert!(c.log.iter().any(|l| l.starts_with("bad event: ")), "{:?}", c.log);
+    // The session is still there: the next event is handled normally.
+    brain.say("say", json!({"text": "still here"}));
+    let event = c.pump(T).unwrap();
+    assert!(matches!(event, Some(BrainEvent::Say(_))), "{event:?}");
+    assert_eq!(c.said, ["still here"]);
+}
+
+#[test]
+fn an_accessibility_query_that_fails_is_answered_with_no_elements() {
+    struct Failing {
+        inner: fakes::FakeAccessibility,
+        /// The first read is the frame's table; the second is the query.
+        reads: Rc<std::cell::Cell<u32>>,
+    }
+    impl freefall_client_core::backend::Accessibility for Failing {
+        fn tree(&mut self, t: TargetBinding, r: [f64; 4], f: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            let n = self.reads.get() + 1;
+            self.reads.set(n);
+            if n > 1 {
+                return Err("at-spi: the bus is gone".into());
+            }
+            self.inner.tree(t, r, f)
+        }
+        fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
+            Ok("ax-press")
+        }
+    }
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    backends.ax = Box::new(Failing {
+        inner: fakes::FakeAccessibility::default(),
+        reads: Rc::new(std::cell::Cell::new(0)),
+    });
+    let (mut c, mut brain) = private_client_with(backends);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect("ax.elements");
+    brain.say("ax.query", json!({"query_id": "q1"}));
+    assert!(c.pump(T).unwrap().is_some());
+    let res = brain.expect("ax.result");
+    assert_eq!(res["query_id"], json!("q1"));
+    assert_eq!(res["elements"], json!([]));
+    assert!(
+        c.log.iter().any(|l| l == "no elements: at-spi: the bus is gone"),
+        "{:?}",
+        c.log
+    );
 }
