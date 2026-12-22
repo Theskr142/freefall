@@ -8,6 +8,9 @@
 //! window like it at the right, which gets the keyboard. With `--dialog` it also
 //! opens a dialog that belongs to that window and reaches past its right edge;
 //! `--affinity=N` then gives that dialog this `SetWindowDisplayAffinity`.
+//! With `--open-for=HWND` it shows no window of its own, only the file dialog
+//! of Windows for that window, and prints `chose PATH`: browsers open the file
+//! dialog of a page from a second process like this.
 
 #[cfg(not(windows))]
 fn main() {
@@ -29,8 +32,13 @@ mod app {
 
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateSolidBrush, HBRUSH};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GA_ROOT, GetAncestor, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer,
@@ -207,7 +215,30 @@ mod app {
         }
     }
 
+    fn choose_file(owner: HWND) -> windows::core::Result<()> {
+        // SAFETY: COM on this thread, a dialog this function owns, and a
+        // string that Windows allocated for it.
+        let path = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("All files"),
+                pszSpec: w!("*.*"),
+            }])?;
+            dialog.Show(Some(owner))?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as *const _));
+            path
+        };
+        println!("chose {path}");
+        Ok(())
+    }
+
     pub fn run() -> windows::core::Result<()> {
+        if let Some(owner) = std::env::args().find_map(|a| a.strip_prefix("--open-for=")?.parse::<isize>().ok()) {
+            return choose_file(HWND(owner as *mut _));
+        }
         let hwnd = window(w!("Freefall Fixture"), 120)?;
         if std::env::args().any(|a| a == "--second") {
             let second = window(w!("Freefall Fixture 2"), 600)?;

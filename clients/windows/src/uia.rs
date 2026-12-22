@@ -427,6 +427,17 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.to_string())
 }
 
+/// The controls of a window that process `helper` opened for the app count as
+/// the app's own (`winlist::opener`).
+pub fn adopt(e: &mut UiaElement, helper: u32, app: u32) {
+    if e.process_id == helper {
+        e.process_id = app;
+    }
+    for c in &mut e.children {
+        adopt(c, helper, app);
+    }
+}
+
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
 /// node carries the app instance it belongs to and the core can drop nodes
 /// of any other process.
@@ -1052,6 +1063,27 @@ mod tests {
                 assert_eq!(found(&[with(twin(change), first)]), Some(2));
             }
         }
+    }
+
+    #[test]
+    fn a_helper_process_window_is_listed_as_the_apps() {
+        let (mut dialog, me) = fixture();
+        // Opened by process 20 of the same program; 30 is somebody else.
+        dialog.children[1].process_id = 30;
+        let own = dialog.clone();
+        for i in [0, 2] {
+            dialog.children[i].process_id = 20;
+        }
+        dialog.process_id = 20;
+        let start = |pid: u32| Some(if pid == me.pid { me.start_time } else { 5 });
+        let listed = |e: &UiaElement| element_table(&[to_ax(e, &start)], me, [400, 300]).0;
+        assert!(listed(&dialog).is_empty());
+        adopt(&mut dialog, 20, me.pid);
+        let titles: Vec<_> = listed(&dialog).into_iter().map(|e| e.title).collect();
+        assert_eq!(titles, [Some("Press me".to_string())], "no password, nothing of 30");
+        // The brain gets what it gets for the app's own dialog, so it asks
+        // about the same things.
+        assert_eq!(format!("{:?}", listed(&dialog)), format!("{:?}", listed(&own)));
     }
 
     #[test]

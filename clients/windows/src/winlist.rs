@@ -91,6 +91,9 @@ pub struct RawWindow {
     /// The window's own process image is ApplicationFrameHost.exe (read only
     /// for windows of FRAME_HOST_CLASS).
     pub frame_host: bool,
+    /// Another process of the same program that this window was opened for:
+    /// it has the window this one belongs to. 0 for none.
+    pub opener: u32,
 }
 
 /// The frame every Store (UWP) app is drawn in. It belongs to
@@ -151,7 +154,13 @@ pub fn is_frame_host_image(image_path: &str) -> bool {
 /// re-attributed: any other program can register that class name. A frame
 /// without that child (the app is suspended) stays with the frame host and
 /// never matches a Store app target. (From public #75 by Kaviraj19.)
+///
+/// Edge, Chrome and Firefox open the file dialog of a page from a second
+/// process of their own. It belongs to the window it was opened for.
 pub fn owner(w: &RawWindow) -> (u32, isize) {
+    if w.opener != 0 {
+        return (w.opener, w.hwnd);
+    }
     if w.class == FRAME_HOST_CLASS && w.frame_host {
         // During a transition, picking the first CoreWindow can bind a different
         // app as the enumeration order changes. Wait for one unambiguous owner.
@@ -167,6 +176,20 @@ pub fn owner(w: &RawWindow) -> (u32, isize) {
         }
     }
     (w.pid, w.hwnd)
+}
+
+/// Which process opened a window that belongs to another one (GW_OWNER), 0
+/// for its own. `chain`: the process of each window it belongs to, the nearest
+/// first. The first other process counts, and only when it runs the same
+/// program file: a window of another program stays that program's.
+pub fn opener(pid: u32, chain: &[u32], image: &dyn Fn(u32) -> Option<String>) -> u32 {
+    match chain.iter().find(|p| **p != pid) {
+        Some(&other) if pid != 0 && other != 0 => match (image(pid), image(other)) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => other,
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 impl RawWindow {
@@ -639,6 +662,56 @@ mod tests {
         let mut other = raw(2, 7, [0, 0, 1, 1]);
         other.hosted = vec![(CORE_WINDOW_CLASS.into(), 42, 12)];
         assert_eq!(owner(&other), (7, 2));
+    }
+
+    /// Edge's "Open" as measured: process 8904 opened it for a window of 6220.
+    #[test]
+    fn a_window_opened_by_a_helper_process_belongs_to_its_program() {
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let image = |pid: u32| match pid {
+            6220 => Some(edge.to_string()),
+            8904 => Some(edge.to_uppercase()),
+            70 => Some(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe".into()),
+            71 => Some(r"C:\Copy\msedge.exe".into()),
+            7000 => Some(edge.to_string()), // another profile, a browser of its own
+            _ => None,                      // it exited, or it may not be read
+        };
+        assert_eq!(opener(8904, &[6220], &image), 6220);
+        assert_eq!(
+            opener(8904, &[8904, 6220], &image),
+            6220,
+            "\"Replace it?\" over that dialog"
+        );
+        assert_eq!(opener(6220, &[6220], &image), 0, "the program's own dialog");
+        assert_eq!(opener(6220, &[], &image), 0, "a main window");
+        for other in [70, 71, 72] {
+            assert_eq!(opener(other, &[6220], &image), 0, "another program: {other}");
+            assert_eq!(
+                opener(8904, &[other, 6220], &image),
+                0,
+                "opened for another program: {other}"
+            );
+        }
+        assert_eq!(opener(8904, &[7000], &image), 7000);
+        assert_eq!(opener(8904, &[7000, 6220], &image), 7000, "the nearest one counts");
+        assert_eq!(opener(8904, &[0], &image), 0);
+        assert_eq!(opener(0, &[6220], &image), 0);
+
+        let mut dialog = raw(5, 8904, [0, 0, 625, 480]);
+        dialog.opener = 6220;
+        assert_eq!(owner(&dialog), (6220, 5), "read from the dialog itself");
+        let page = raw(1, 6220, [0, 0, 1024, 728]);
+        // The same for a window of the other profile: not ours.
+        let mut other = raw(6, 8904, [0, 0, 625, 480]);
+        other.opener = 7000;
+        let list = window_infos(&[other, dialog, page], &|pid| Some(pid as u64));
+        let app = TargetBinding {
+            pid: 6220,
+            start_time: 6220,
+        };
+        let order: Vec<isize> = paint_order(&list, app).iter().map(|(h, _)| *h).collect();
+        assert_eq!(order, [1, 5], "in the picture, over the page");
+        assert_eq!(window_at(&list, app, 300.0, 200.0), Some(5), "a click goes to it");
     }
 
     #[test]

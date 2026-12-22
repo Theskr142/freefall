@@ -64,9 +64,10 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
-/// The window is the bound instance's (same pid, same start time).
+/// The window is the bound instance's (same start time), its own or one that
+/// another process of the same program opened for it.
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
-    !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+    !h.0.is_null() && probe::belongs_to(h, target.pid) && probe::start_time(target.pid) == Some(target.start_time)
 }
 
 /// The main window `h` belongs to: a control's or a dialog's, 0 when it is gone.
