@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "voice.answer"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "voice.answer", "send.asked"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -460,10 +460,11 @@
       "properties": {
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
+        "about": {"enum": ["send", "send key", "delete", "pay", "password", "close", "other"]},
         "summary": {"type": "string"},
         "countdown_s": {"type": "number"}
       },
-      "examples": [{"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}]
+      "examples": [{"confirm_id": "0004", "cmd_id": "0004", "about": "send key", "summary": "press return (send)", "countdown_s": 60}]
     },
     "InkDraw": {
       "x-events": ["ink.draw"], "x-direction": "brain-to-client", "x-swift": "InkDraw",

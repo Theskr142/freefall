@@ -65,6 +65,17 @@ on one side and not here fails the tests.
   microphone closed (`input.audio.end`), then listen again. Close the
   microphone when the question closes, and for good after the error
   `voice_answer`: there is no speech model here, so the answer is typed.
+- `confirm.request` says in `about` what the question is about. `other` is
+  anything not known to be one of the rest.
+- With the capability `send.asked` (only from the app that started the brain,
+  on Windows, in Background in one app) a request that is itself the order,
+  such as "text Sarah that I am late", needs no `confirm.request` for that one
+  send. The brain says "Sending to Sarah: I am late" and waits 3 s; anything
+  the user types or says, or a stop, ends that. What does not match the request
+  word for word is asked about as always (src/freefall/safety/order.py).
+- A question about a send ends with the text that would go out, in quotes after
+  a colon, where the app shows it. A client that runs the line after a yes
+  first checks that the box still holds those words.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
