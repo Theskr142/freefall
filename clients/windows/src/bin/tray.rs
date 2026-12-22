@@ -1423,10 +1423,14 @@ mod app {
                 return set_status(app, t::ASKS_STATUS);
             }
             (Some(Line::Told(_)), _) => return notice(app, t::DO_IT_YOURSELF),
+            // Nothing is on its way that Cancel could still stop.
             (Some(Line::Changed(_)), _) => {
-                // Nothing is on its way that Cancel could still stop.
                 close_question(app);
                 return set_status(app, t::CHANGED_STATUS);
+            }
+            (Some(Line::Failed(_)), _) => {
+                close_question(app);
+                return set_status(app, t::FAILED_STATUS);
             }
             (Some(Line::Over), Some(q)) => {
                 q.over();

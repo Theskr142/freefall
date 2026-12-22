@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ask::{CHANGED, Kind, OVER, Outcome};
+use freefall_client_core::ask::{CHANGED, FAILED, Kind, OVER, Outcome};
 use freefall_client_core::backend::{AxAction, Capture, Frame};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::privacy::{AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
@@ -514,6 +514,17 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
     s.windows.borrow_mut().clear();
     assert_eq!(s.run("c1", "press #1"), "stale_target");
     assert_eq!(s.done(), 0);
+    // Its window is on another display: refused, and not called done.
+    let mut s = start(Mode::Background);
+    s.ask("c1");
+    s.c.answer("kc1", true).unwrap();
+    s.lines();
+    *s.windows.borrow_mut() = vec![[9000.0, 9000.0, 800.0, 500.0]];
+    assert_eq!(s.run("c1", "press #1"), "off_target_window");
+    assert_eq!((s.lines(), s.done()), (vec![FAILED.to_string()], 0));
+    *s.windows.borrow_mut() = vec![WINDOW];
+    assert_eq!(s.run("c1", "press #1"), NOT_YES, "that yes is used up");
+    assert_eq!((s.lines(), s.done()), (vec![], 0));
     // Nobody was asked about this one: the brain looks again, as before.
     let mut s = start(Mode::Background);
     s.h.tree.borrow_mut().clear();

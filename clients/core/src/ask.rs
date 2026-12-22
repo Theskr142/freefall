@@ -19,7 +19,8 @@
 //! `told <text>` is for the person: a command that could not even be asked about.
 //!
 //! After a yes one more line says how its command ended: `changed <text>` when
-//! the app changed and nothing was sent, else `over <text>`.
+//! the app changed and nothing was sent, `failed <text>` when it did not finish,
+//! else `over <text>`.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -98,12 +99,16 @@ pub enum AskEvent {
     Told(String),
     /// There was a yes, but the app is not as it was then: nothing was sent.
     Changed,
-    /// The command with the yes ran, or could not: nothing of it comes later.
+    /// The command with the yes was refused, or stopped halfway.
+    Failed,
+    /// The command with the yes ran.
     Over,
 }
 
 /// The line for [`AskEvent::Changed`].
 pub const CHANGED: &str = "changed The app changed after the yes, so nothing was done. Freefall looks at it again.";
+/// The line for [`AskEvent::Failed`]. It may have been done in part.
+pub const FAILED: &str = "failed The step you said yes to did not finish.";
 /// The line for [`AskEvent::Over`].
 pub const OVER: &str = "over The step with the yes is over.";
 
@@ -113,6 +118,7 @@ impl fmt::Display for AskEvent {
         match self {
             AskEvent::Told(text) => write!(f, "told {text}"),
             AskEvent::Changed => f.write_str(CHANGED),
+            AskEvent::Failed => f.write_str(FAILED),
             AskEvent::Over => f.write_str(OVER),
             AskEvent::Opened(q) => match q.goes_ahead {
                 Some(wait) => write!(f, "goes {} {} {wait} {}", q.id, q.seconds, q.text),
@@ -493,13 +499,15 @@ impl Asks {
         Some(look)
     }
 
-    /// This command ran, or could not; `changed`: the app changed before it
-    /// was sent. Without a yes for it the person knows nothing of it, so only
-    /// after one they are told.
-    pub(crate) fn ran(&mut self, cmd_id: &str, changed: bool) {
+    /// This command is over, with this error. Without a yes for it the person
+    /// knows nothing of it, so only after one they are told.
+    pub(crate) fn ran(&mut self, cmd_id: &str, error: Option<&str>) {
         if self.used.take().as_deref() == Some(cmd_id) {
-            self.events
-                .push(if changed { AskEvent::Changed } else { AskEvent::Over });
+            self.events.push(match error {
+                None => AskEvent::Over,
+                Some("stale_target") => AskEvent::Changed,
+                Some(_) => AskEvent::Failed,
+            });
         }
     }
 

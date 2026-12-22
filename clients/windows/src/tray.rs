@@ -339,6 +339,9 @@ pub const ASKS_STATUS: &str = "Freefall asks you something: answer in its window
 /// The status when the app changed after the yes.
 pub const CHANGED_STATUS: &str = "The app changed, so nothing was done yet. Freefall looks again.";
 
+/// The status when the step did not finish after the yes.
+pub const FAILED_STATUS: &str = "That step did not finish.";
+
 /// The notice about a step only the person can do. The log says which.
 pub const DO_IT_YOURSELF: &str = "Freefall needs you to do a step yourself. Click to read which.";
 

@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ask::{CHANGED, OVER};
+use freefall_client_core::ask::{CHANGED, FAILED, OVER};
 use freefall_client_core::spoken::{LISTENING, NOT_READ};
 
 /// A yes on the button counts once the window was in sight this long, so a
@@ -50,7 +50,9 @@ pub enum Line<'a> {
     Told(&'a str),
     /// After a yes: the app changed first, so nothing was sent.
     Changed(&'a str),
-    /// After a yes: the step ran, or could not.
+    /// After a yes: the step was refused, or stopped halfway.
+    Failed(&'a str),
+    /// After a yes: the step ran.
     Over,
 }
 
@@ -62,6 +64,7 @@ pub fn read(line: &str) -> Option<Line<'_>> {
         "answer:" => Some(Line::Off),
         "told" => Some(Line::Told(rest)),
         "changed" if line == CHANGED => Some(Line::Changed(rest)),
+        "failed" if line == FAILED => Some(Line::Failed(rest)),
         "over" if line == OVER => Some(Line::Over),
         "asked" => {
             let (id, how) = rest.split_once(' ')?;
@@ -97,7 +100,7 @@ pub fn log(line: &str) -> String {
         Some(Line::Closed { yes: Some(false), .. }) => "The answer was no, so Freefall did not do it.".into(),
         Some(Line::Closed { yes: None, .. }) => "The question is closed.".into(),
         Some(Line::Listening) => "The microphone is on for your answer.".into(),
-        Some(Line::Told(text) | Line::Changed(text)) => text.into(),
+        Some(Line::Told(text) | Line::Changed(text) | Line::Failed(text)) => text.into(),
         Some(Line::Over) => "That step is over.".into(),
         _ => line.into(),
     }
@@ -326,10 +329,12 @@ mod tests {
             Some(Line::Told("Press Send yourself."))
         );
         assert!(matches!(read(CHANGED), Some(Line::Changed(text)) if text.starts_with("The app changed")));
+        assert!(matches!(read(FAILED), Some(Line::Failed(text)) if text.ends_with("did not finish.")));
         assert_eq!(read(OVER), Some(Line::Over));
         for line in [
             "say: ask k_1 55 press #1",
             "changed the file",
+            "failed it",
             "over it",
             "ask k_1 soon press #1",
             "goes k_1 55 now Hi",

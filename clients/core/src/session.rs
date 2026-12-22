@@ -1108,8 +1108,7 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
-        let changed = outcome.as_ref().is_err_and(|e| e == "stale_target");
-        self.asks.ran(&c.cmd_id, changed);
+        self.asks.ran(&c.cmd_id, outcome.as_ref().err().map(String::as_str));
         self.result(c, outcome)
     }
 
