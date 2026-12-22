@@ -93,13 +93,19 @@ pub enum AskEvent {
     Closed(String, Outcome),
     /// A command got a no without a question. This tells the person why.
     Told(String),
+    /// There was a yes, but the app is not as it was then: nothing was sent.
+    Changed,
 }
+
+/// The line for [`AskEvent::Changed`].
+pub const CHANGED: &str = "changed The app changed after the yes, so nothing was done. Freefall looks at it again.";
 
 /// The line a launcher reads.
 impl fmt::Display for AskEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AskEvent::Told(text) => write!(f, "told {text}"),
+            AskEvent::Changed => f.write_str(CHANGED),
             AskEvent::Opened(q) => match q.goes_ahead {
                 Some(wait) => write!(f, "goes {} {} {wait} {}", q.id, q.seconds, q.text),
                 None => write!(f, "ask {} {} {}", q.id, q.seconds, q.text),
@@ -336,6 +342,8 @@ pub(crate) struct Asks {
     answers: VecDeque<(String, Option<Look>)>,
     /// The command whose question last went ahead by itself.
     went_ahead: Option<String>,
+    /// The command that last used its yes.
+    used: Option<String>,
     events: Vec<AskEvent>,
     /// How long questions were open, without the one open now.
     waited: Duration,
@@ -470,7 +478,20 @@ impl Asks {
             return Some(None);
         }
         let (_, look) = self.answers.iter_mut().find(|(c, _)| c == cmd_id)?;
-        Some(look.take())
+        let look = look.take();
+        if look.is_some() {
+            self.used = Some(cmd_id.to_string());
+        }
+        Some(look)
+    }
+
+    /// The app changed before this command was sent. Without a yes for it the
+    /// person knows nothing of it, so only after one they are told.
+    pub(crate) fn changed(&mut self, cmd_id: &str) {
+        if self.used.as_deref() == Some(cmd_id) {
+            self.used = None;
+            self.events.push(AskEvent::Changed);
+        }
     }
 
     /// The task is over: a yes nobody used is gone.

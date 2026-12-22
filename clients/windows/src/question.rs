@@ -10,6 +10,7 @@
 
 use std::time::{Duration, Instant};
 
+use freefall_client_core::ask::CHANGED;
 use freefall_client_core::spoken::{LISTENING, NOT_READ};
 
 /// A yes on the button counts once the window was in sight this long, so a
@@ -41,6 +42,8 @@ pub enum Line<'a> {
     NotRead,
     /// A step that could not even be asked about.
     Told(&'a str),
+    /// After a yes: the app changed first, so nothing was sent.
+    Changed(&'a str),
 }
 
 pub fn read(line: &str) -> Option<Line<'_>> {
@@ -50,6 +53,7 @@ pub fn read(line: &str) -> Option<Line<'_>> {
         "answer:" if line == NOT_READ => Some(Line::NotRead),
         "answer:" => Some(Line::Off),
         "told" => Some(Line::Told(rest)),
+        "changed" if line == CHANGED => Some(Line::Changed(rest)),
         "asked" => {
             let (id, how) = rest.split_once(' ')?;
             Some(Line::Closed { id, yes: how == "yes" })
@@ -78,7 +82,7 @@ pub fn log(line: &str) -> String {
         Some(Line::Closed { yes: true, .. }) => "The answer was yes.".into(),
         Some(Line::Closed { .. }) => "There was no yes, so Freefall did not do it.".into(),
         Some(Line::Listening) => "The microphone is on for your answer.".into(),
-        Some(Line::Told(text)) => text.into(),
+        Some(Line::Told(text) | Line::Changed(text)) => text.into(),
         _ => line.into(),
     }
 }
@@ -271,8 +275,10 @@ mod tests {
             read("told Press Send yourself."),
             Some(Line::Told("Press Send yourself."))
         );
+        assert!(matches!(read(CHANGED), Some(Line::Changed(text)) if text.starts_with("The app changed")));
         for line in [
             "say: ask k_1 55 press #1",
+            "changed the file",
             "ask k_1 soon press #1",
             "goes k_1 55 now Hi",
             "goes k_1 55 3",

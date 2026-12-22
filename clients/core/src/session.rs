@@ -1069,6 +1069,9 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        if outcome.as_ref().is_err_and(|e| e == "stale_target") {
+            self.asks.changed(&c.cmd_id);
+        }
         self.result(c, outcome)
     }
 

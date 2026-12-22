@@ -336,6 +336,9 @@ pub fn also_earlier(question: &str) -> String {
 /// The status while the question window is open.
 pub const ASKS_STATUS: &str = "Freefall asks you something: answer in its window, or say it.";
 
+/// The status when the app changed after the yes.
+pub const CHANGED_STATUS: &str = "The app changed, so nothing was done yet. Freefall looks again.";
+
 /// The notice about a step only the person can do. The log says which.
 pub const DO_IT_YOURSELF: &str = "Freefall needs you to do a step yourself. Click to read which.";
 

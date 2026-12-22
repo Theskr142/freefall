@@ -1375,6 +1375,11 @@ mod app {
                 return set_status(app, t::ASKS_STATUS);
             }
             (Some(Line::Told(_)), _) => return notice(app, t::DO_IT_YOURSELF),
+            (Some(Line::Changed(_)), _) => {
+                // Nothing is on its way that Cancel could still stop.
+                close_question(app);
+                return set_status(app, t::CHANGED_STATUS);
+            }
             (Some(Line::Closed { id, yes }), Some(q)) => q.closed(id, yes, now),
             (Some(voice), Some(q)) => {
                 q.voice(&voice);

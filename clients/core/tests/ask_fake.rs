@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::ask::{Kind, Outcome};
+use freefall_client_core::ask::{CHANGED, Kind, Outcome};
 use freefall_client_core::backend::{AxAction, Capture, Frame};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::privacy::{AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
@@ -397,7 +397,8 @@ fn a_question_the_brain_closed_is_a_yes_only_where_the_brain_listens() {
                 assert_eq!(s.run("c1", "press #1"), NOT_YES);
                 assert_eq!(s.done(), usize::from(want == "ok"));
                 if listens || label {
-                    assert_eq!(s.lines()[1..], ["asked kc1 gone"]);
+                    let told: &[&str] = if want == "stale_target" { &[CHANGED] } else { &[] };
+                    assert_eq!(s.lines()[1..], [&["asked kc1 gone"][..], told].concat());
                 }
             }
         }
@@ -491,9 +492,12 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
             let mut s = start(Mode::Background);
             s.ask("c1");
             assert!(s.c.answer("kc1", true).unwrap());
+            s.lines();
             change(&s);
             assert_eq!(s.run("c1", line), "stale_target", "{what}: {line}");
+            assert_eq!(s.lines(), [CHANGED], "{what}: {line}, and the person is told");
             assert_eq!(s.run("c1", line), NOT_YES, "{what}: {line}, used up all the same");
+            assert_eq!(s.lines(), [""; 0], "{what}: {line}, told once");
             assert_eq!(s.done(), 0, "{what}: {line}");
         }
     }
@@ -504,6 +508,11 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
     s.windows.borrow_mut().clear();
     assert_eq!(s.run("c1", "press #1"), "stale_target");
     assert_eq!(s.done(), 0);
+    // Nobody was asked about this one: the brain looks again, as before.
+    let mut s = start(Mode::Background);
+    s.h.tree.borrow_mut().clear();
+    assert_eq!(s.run("c1", "press #1"), "stale_target");
+    assert_eq!(s.lines(), [""; 0]);
 }
 
 #[test]
