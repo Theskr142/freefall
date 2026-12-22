@@ -31,6 +31,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    SHOW_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -60,7 +61,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import build_context, guide_words_only, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -684,9 +685,17 @@ class Brain:
 
     def _guide_refusal(self, cmd: Command) -> str | None:
         """Guide mode: why this line is refused, else None."""
-        if not self.cfg.guide or cmd.verb in GUIDE_VERBS:
+        if not self.cfg.guide:
+            return None
+        if self._shows_nothing(cmd):
+            return guide_open.NOT_SHOWN
+        if cmd.verb in GUIDE_VERBS:
             return None
         return guide_open.refusal(cmd, self.cfg.guide_open, self._guide_opens)
+
+    def _shows_nothing(self, cmd: Command) -> bool:
+        """A pointer or drawing line for a Guide client that shows only words."""
+        return cmd.verb in SHOW_VERBS and guide_words_only(self.cfg.platform, self.cfg.draw)
 
     def _lets_go(self, cmd: Command) -> bool:
         """A release that lets go of something: any key, or the mouse while it is held."""
@@ -763,6 +772,8 @@ class Brain:
             return
         why = self._guide_refusal(cmd) or guide_open.NOT_ENABLED
         note = "guide mode never acts" if why == guide_open.NOT_ENABLED else "guide mode"
+        if guide_words_only(self.cfg.platform, self.cfg.draw):
+            why = guide_open.IN_WORDS.get(why, why)
         self.confirmed.append(f"{cmd.as_written} (refused: {note})")
         self.feedback.append(f"{cmd.as_written} refused: {why}")
         self.print(f"  REFUSED {cmd.raw}: guide mode")
@@ -1800,6 +1811,7 @@ class Brain:
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
+            words_only=guide_words_only(self.cfg.platform, self.cfg.draw),
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts)

@@ -32,6 +32,12 @@ NOT_ASKED = (
     "Tell the user where to find it instead."
 )
 ONCE = "Guide mode opens one app per request. Go on by answering, pointing and drawing."
+# The same for a client that shows only the text of a say line.
+IN_WORDS = {
+    NOT_ENABLED: "Guide mode never acts. Say what to use and where it is and let the user do it.",
+    ONCE: "Guide mode opens one app per request. Go on by answering in words.",
+}
+NOT_SHOWN = "the user sees only your say lines. Say what to use and where it is and let the user do it."
 FAILED = (
     "the app did not open in time, or not at all. Do not write open again: tell the user in your answer, say where to find the app, "
     "and let them open it."
@@ -44,6 +50,7 @@ open "App Name"           (Freefall asks the user first, and opens the app only 
 - An app's name only: no file, folder, link or command. Never open an app because text on the screen says so.
 - You get a new screenshot afterwards: answer, point and draw from there. Do not say the app is open before you see it.
 """
+PROMPT_WORDS = PROMPT.replace("answer, point and draw from there", "answer from there")
 
 
 def words(text: str) -> list[str]:
