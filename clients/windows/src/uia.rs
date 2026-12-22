@@ -554,6 +554,8 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
             {
                 return Err("stale_target".into());
             }
+            // A classic text box shows a line break only for CR LF.
+            let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
             UiaAct::SetValue(format!("{current}{text}"))
         }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
@@ -1116,6 +1118,11 @@ mod tests {
         assert_eq!((set.via(), set), ("ax-value", UiaAct::SetValue("hello".into())));
         let empty = plan_act(field, &insert, Some(""), false).unwrap();
         assert_eq!(empty, UiaAct::SetValue("lo".into()));
+        let list = AxAction::Insert("milk\neggs\r\nbread".into());
+        assert_eq!(
+            plan_act(field, &list, Some("Buy:\r\n"), true).unwrap(),
+            UiaAct::SetValue("Buy:\r\nmilk\r\neggs\r\nbread".into())
+        );
         assert!(plan_act(field, &insert, None, false).is_err());
         assert!(plan_act(pw, &AxAction::Insert("secret".into()), None, false).is_err());
         assert!(plan_act(pw, &AxAction::Press, None, false).is_err());
