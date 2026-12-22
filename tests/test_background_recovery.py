@@ -372,3 +372,77 @@ def test_copy_grammar():
     assert g.args == dict(x=640, y=400, w=320, h=200) and g.raw == "copy 640 400 320 200"
     # Only the app client lists it; the terminal runner cannot copy.
     assert "copy X Y W H" not in system_prompt(platform="macos")
+
+
+def test_drive_uses_the_display_name_reported_for_an_opened_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['open "Δ42"', 'done "OK"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="Δ42")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == 'open "Δ42"'
+            await send(ws, "client.state", frontmost_app="XYZ")
+            await send(
+                ws,
+                "computer.command.results",
+                results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True, observed={"opened_app": "XYZ"})],
+            )
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "OK"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(monkeypatch, mode):
+    """A localized name only changes which app `open` targets. What the client
+    reports back never touches the --exclude-app bundle list, the app Private
+    mode shares, or what is captured; Background drops the name entirely."""
+    from freefall.server.dispatch import WireSink
+
+    as_brain_host(monkeypatch, "macos")
+    seen, results = [], []
+    planner(monkeypatch, [['open "Partagé"', 'done "OK"']], seen)
+    execute = WireSink.execute
+
+    async def recording(self, cmd, frame):
+        res = await execute(self, cmd, frame)
+        results.append(res)
+        return res
+
+    monkeypatch.setattr(WireSink, "execute", recording)
+
+    async def run():
+        create = dict(platform="macos", target_app="FixtureApp", capture="app")
+        if mode == "drive":
+            create["drive_consent"] = True
+        async with client(mode, **create) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.exclude_bundle_ids = ["com.example.hidden"]
+            await send(ws, "input.text.append", text="Partagé")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == 'open "Partagé"' and cmd["mode"] == mode
+            # The client says "Other" came forward: Drive checks the reported name.
+            await send(ws, "client.state", frontmost_app="Other")
+            await send(
+                ws,
+                "computer.command.results",
+                results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True, observed={"open": "app", "opened_app": "Other"})],
+            )
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "OK"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert s.target_app == "FixtureApp" and s.capture_mode == "app"
+            assert s.cfg.exclude_bundle_ids == ["com.example.hidden"]
+
+    asyncio.run(run())
+    opened = [r for r in results if r.command.verb == "open"]
+    assert len(opened) == 1 and opened[0].error is None
+    assert opened[0].opened_app == ("Other" if mode == "drive" else None)
