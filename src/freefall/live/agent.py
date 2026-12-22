@@ -29,6 +29,8 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
+from ..providers.base import ProviderError
+from ..redact import MARK, error_text, redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
@@ -149,6 +151,13 @@ class LiveMetrics:
     interrupts: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
+
+
+def shown(text: str) -> str:
+    """A service's own words for the app: one short line, no key in it, nor
+    what is left of one the service masked itself (sk-****wxyz)."""
+    line = error_text(ProviderError(redact_provider_text(text)))
+    return re.sub(r"\S*\*{3}\S*", MARK, line)
 
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
@@ -454,7 +463,13 @@ class LiveAgent:
         ), note
 
     async def _events(self) -> None:
+        why, at = "", 0.0  # the error that came with the end: its reason
         async for ev in self.backend.events():
+            if ev.kind == "error":
+                said, now = ev.args.get("why", ev.text), time.monotonic()
+                # A close with only a number leaves the words that came just before it.
+                if said or not why or now - at >= 2:
+                    why, at = said or ev.text, now
             try:
                 await self._on_event(ev)
             except asyncio.CancelledError:
@@ -463,8 +478,13 @@ class LiveAgent:
                 self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
             if ev.kind == "closed":
                 if self.s.live is self:
-                    await self.s.live_stop(disconnected=True)
+                    # Not one from long ago that Live survived.
+                    fresh = why and time.monotonic() - at < 2
+                    reason = f"live session closed: {shown(why)}" if fresh else None
+                    await self.s.live_stop(disconnected=True, reason=reason)
                 return
+            if ev.kind != "error":
+                why = ""
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
@@ -544,6 +564,12 @@ class LiveAgent:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            if "reason" in ev.args:
+                # What came of the answer stays partial on the screen.
+                self.agent_text = ""
+                await s.emit(
+                    "error", code="live", message=f"Live did not finish its answer: {shown(ev.args['reason'])}"
+                )
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
