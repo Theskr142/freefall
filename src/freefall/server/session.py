@@ -255,9 +255,6 @@ def failure_note(result, message: str) -> str:
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
-# After "Sending to Dana: ..." the user has this long to say or type anything else.
-SEND_WAIT_S = 3.0
-
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
@@ -926,6 +923,8 @@ class Session:
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
                         self.resolve(current, r)
             case "confirm.reply":
+                if self.ear is not None and self.ear.pieces:
+                    self.order = None  # they were saying something while it went ahead
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
@@ -1253,26 +1252,16 @@ class Session:
         )
 
     async def as_ordered(self, button):
-        """Is a press on `button` the send the user asked for? The app is read
-        again now, the user is told what goes to whom and has SEND_WAIT_S to say
-        anything else, and then the app is read once more. The gate ends the
-        order after this, whatever the answer (dispatch.WireGate.as_asked)."""
+        """The Fit when a press on `button` is the send the user asked for,
+        read from the app now, else None. The gate asks for it before the
+        question and again before the press (dispatch.WireGate.ask)."""
         o, box = self.order, self.typed_box
         if o is None or box is None or not self.takes_orders:
-            return False
-
-        async def fit():
-            elements = await self.ax_query()
-            return elements is not None and orders.fit(o, self.target_app, button, box, elements)
-
-        first = await fit()
-        if not first or self.order is not o:
-            return False
-        await self.emit("say", text=f"Sending to {first.to}: {first.words}")
-        until = time.monotonic() + SEND_WAIT_S
-        while self.order is o and time.monotonic() < until:
-            await asyncio.sleep(0.05)
-        return self.order is o and await fit() == first and self.order is o and self.takes_orders
+            return None
+        elements = await self.ax_query()
+        if elements is None or self.order is not o or not self.takes_orders:
+            return None
+        return orders.fit(o, self.target_app, button, box, elements) or None
 
     async def text_to_send(self, button):
         """What a question about a send adds: `, Message Sarah: "I am late"`.

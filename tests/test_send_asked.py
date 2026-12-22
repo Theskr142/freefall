@@ -1,5 +1,5 @@
-""" "Text Sarah that I am running late" is itself the yes to that one send, where
-the app that started the brain turned it on. Offline: a scripted planner and a
+""" "Text Sarah that I am running late" needs no yes for that one send, where the
+app that started the brain turned it on: its question goes ahead by itself. Offline: a scripted planner and a
 scripted Windows client over a local socket."""
 
 import asyncio
@@ -36,7 +36,7 @@ class Chat:
     def __init__(self, ws, session, **does):
         self.ws, self.s, self.does = ws, session, does
         self.app = chat("")
-        self.ran, self.said, self.asked = [], [], []
+        self.ran, self.went, self.asked = [], [], []  # went: questions that go ahead by themselves
         self.read = 0  # times the brain read the app
 
     @property
@@ -76,14 +76,17 @@ class Chat:
                     await send(
                         self.ws, "ax.result", query_id=d["query_id"], app="Signal", elements=self.app, frame=[1100, 800]
                     )
-                elif kind == "say":
-                    self.said.append(d["text"])
-                    await self.on("say", d["text"])
                 elif kind == "confirm.request":
-                    self.asked.append((d["about"], d["summary"]))
-                    await send(
-                        self.ws, "confirm.reply", confirm_id=d["confirm_id"], approved=self.does.get("yes", False)
-                    )
+                    question = (d["about"], d["summary"])
+                    assert d["countdown_s"] == 60
+                    if yes := "goes_ahead_s" in d:
+                        self.went.append((*question, d["goes_ahead_s"]))
+                        await self.on("show", d["confirm_id"])
+                        yes = not self.does.get("no", False)
+                    else:
+                        self.asked.append(question)
+                        yes = self.does.get("yes", False)
+                    await send(self.ws, "confirm.reply", confirm_id=d["confirm_id"], approved=yes)
                 elif kind == "computer.label.updated":
                     started |= d["label"] == "Thinking"
                     if started and d["label"] in ("Listening", "Paused"):
@@ -92,11 +95,6 @@ class Chat:
     async def on(self, what, value):
         if what in self.does:
             await self.does[what](self, value)
-
-
-@pytest.fixture(autouse=True)
-def quick(monkeypatch):
-    monkeypatch.setattr(server, "SEND_WAIT_S", 0.3)
 
 
 def go(monkeypatch, script=SCRIPT, request=REQUEST, event=None, create=None, mode="background", **does):
@@ -117,12 +115,37 @@ PRESS = "press #4"
 ASKED = [("send", 'press #4 (button "Send"), Message Sarah Cohen: "I am running late"')]
 
 
-def test_the_send_the_user_asked_for_goes_out_after_saying_so(monkeypatch):
+def test_the_send_the_user_asked_for_goes_ahead_by_itself(monkeypatch):
     c = go(monkeypatch)
     assert c.asked == []
-    assert c.said == ["Sending to Sarah Cohen: I am running late"]
+    assert c.went == [(*ASKED[0], 3.0)]
     assert c.ran == ['type #3 "I am running late"', PRESS]
-    assert c.read == 2, "before it says so and again before it goes out"
+    assert c.read == 3, "to see whether it fits, for the text in the question and before it goes out"
+
+
+def test_the_user_can_say_no_to_it(monkeypatch):
+    c = go(monkeypatch, no=True)
+    assert len(c.went) == 1 and not c.asked and PRESS not in c.ran
+
+
+def test_a_client_that_cannot_show_it_sends_nothing(monkeypatch):
+    # No answer: the question runs out like any other.
+    async def request(self, key, kind, timeout, **data):
+        if kind == "confirm.request":
+            assert timeout == 60 and data["goes_ahead_s"] == 3.0
+            return None
+        return await real(self, key, kind, timeout, **data)
+
+    real = server.Session.request
+    monkeypatch.setattr(server.Session, "request", request)
+    c = go(monkeypatch)
+    assert PRESS not in c.ran and not c.asked
+
+
+def test_a_long_message_gets_time_to_be_read(monkeypatch):
+    words = " ".join(["we are still on the way"] * 7)
+    c = go(monkeypatch, [f'type #3 "{words}"\npress #4\n', 'done "sent"'], f"Text Sarah Cohen that {words}")
+    assert c.went[0][2] == round((len(words) + len("Sarah Cohen")) / 15, 1) > 11 and c.ran[-1] == PRESS
 
 
 @pytest.mark.parametrize(
@@ -136,12 +159,13 @@ def test_the_send_the_user_asked_for_goes_out_after_saying_so(monkeypatch):
 )
 def test_it_is_off_everywhere_else(monkeypatch, create):
     c = go(monkeypatch, create=create)
-    assert c.kinds == ["send"] and PRESS not in c.ran and not c.said
+    assert c.kinds == ["send"] and PRESS not in c.ran and not c.went
 
 
 def test_a_replay_a_browser_and_other_words_ask(monkeypatch):
     assert go(monkeypatch, event=dict(replay=True)).asked == ASKED
-    assert go(monkeypatch, create=dict(target_app="Google Chrome")).asked == ASKED
+    for app in ("Google Chrome", "Pale Moon", "Coinbase"):
+        assert go(monkeypatch, create=dict(target_app=app)).asked == ASKED
     assert go(monkeypatch, request="Text Sarah Cohen that I'm not coming").asked == ASKED
     assert go(monkeypatch, request="Text Dana that I'm running late").asked == ASKED
     c = go(monkeypatch, request="Tell me what Sarah wrote", yes=True)
@@ -158,32 +182,41 @@ def test_one_request_is_one_send(monkeypatch):
     again = ['type #3 "I am running late"\npress #4\npress #4\n', 'done "sent"']
     c = go(monkeypatch, again)
     assert c.ran == ['type #3 "I am running late"', PRESS]
-    assert len(c.said) == 1 and len(c.asked) <= 1
+    assert len(c.went) == 1 and len(c.asked) <= 1
 
 
 def test_only_what_was_typed_last_is_sent(monkeypatch):
     # Another click or key in between: the box may not be what it was.
     c = go(monkeypatch, ['type #3 "I am running late"\nclick 500 310\npress #4\n', 'done "sent"'])
-    assert c.asked == ASKED and not c.said and PRESS not in c.ran
+    assert c.asked == ASKED and not c.went and PRESS not in c.ran
     # Nothing typed at all, although the words are there.
     c = go(monkeypatch, ["press #4\n", 'done "sent"'])
-    assert c.asked == [("send", 'press #4 (button "Send")')] and not c.said
+    assert c.asked == [("send", 'press #4 (button "Send")')] and not c.went
 
 
 def test_a_money_app_always_asks(monkeypatch):
     c = go(monkeypatch, create=dict(target_app="PayPal"))
-    assert c.kinds == ["other"] and not c.said and PRESS not in c.ran
+    assert c.kinds == ["other"] and not c.went and PRESS not in c.ran
+
+
+def test_with_a_key_held_the_send_asks(monkeypatch):
+    monkeypatch.setattr(WireGate, "reported_held", lambda self: {"shift"})  # by the user's own hand
+    c = go(monkeypatch)
+    assert c.asked == ASKED and not c.went and PRESS not in c.ran
 
 
 def test_after_any_question_the_send_asks_too(monkeypatch):
     script = ["press ctrl+w\n", *SCRIPT]
     c = go(monkeypatch, script, yes=True)
-    assert c.kinds == ["close", "send"] and not c.said
+    assert c.kinds == ["close", "send"] and not c.went
 
 
 def test_what_changes_while_it_waits_is_not_sent(monkeypatch):
     async def other_words(c, _):
         c.app[2]["value"] = "I quit"
+
+    async def the_same_in_other_words(c, _):
+        c.app[2]["value"] = "I'm running late!"
 
     async def other_chat(c, _):
         c.app[2]["title"] = "Message Dana"
@@ -191,9 +224,9 @@ def test_what_changes_while_it_waits_is_not_sent(monkeypatch):
     async def a_file(c, _):
         c.app.append(dict(role="text", title="plan.pdf", x=310, y=660, w=90, h=20))
 
-    for change in (other_words, other_chat, a_file):
-        c = go(monkeypatch, say=change)
-        assert len(c.said) == 1 and c.kinds == ["send"] and PRESS not in c.ran, change
+    for change in (other_words, the_same_in_other_words, other_chat, a_file):
+        c = go(monkeypatch, show=change)
+        assert len(c.went) == 1 and c.kinds == ["send"] and PRESS not in c.ran, change
         if change is other_words:  # the question says what is there now
             assert c.asked[0][1].endswith(': "I quit"')
 
@@ -212,13 +245,13 @@ def test_any_word_or_sound_from_the_user_while_it_waits_ends_it(monkeypatch):
         await send(c.ws, "input.audio.end")
 
     for says in (types, talks, says_nothing_clear, lets_go):
-        c = go(monkeypatch, say=says)
-        assert len(c.said) == 1 and c.asked == ASKED and PRESS not in c.ran, says
+        c = go(monkeypatch, show=says)
+        assert len(c.went) == 1 and c.asked == ASKED and PRESS not in c.ran, says
 
     async def stops(c, _):
         await send(c.ws, "computer.input.nack", scope="escape", cmd_ids=[])
 
-    c = go(monkeypatch, say=stops)
+    c = go(monkeypatch, show=stops)
     assert not c.asked and PRESS not in c.ran
 
 
@@ -236,7 +269,7 @@ def test_an_app_that_does_not_answer_or_shows_too_much_asks(monkeypatch):
         with monkeypatch.context() as m:
             m.setattr(server.Session, "ax_query", reads)
             c = go(monkeypatch)
-            assert c.kinds == ["send"] and not c.said, answer
+            assert c.kinds == ["send"] and not c.went, answer
 
 
 def test_only_a_question_about_the_button_or_the_risk_is_answered_by_the_order(monkeypatch):
@@ -263,7 +296,7 @@ def test_spoken_words_order_a_send_and_a_later_request_does_not_use_it(monkeypat
         async with client("background", **ON) as (ws, s):
             c = Chat(ws, s)
             await c.run(spoken=True)
-            assert c.ran[-1] == PRESS and not c.asked and len(c.said) == 1
+            assert c.ran[-1] == PRESS and not c.asked and len(c.went) == 1
             # The next request says nothing about sending.
             c.app = chat("")
             c.ran.clear()
@@ -276,3 +309,25 @@ def test_spoken_words_order_a_send_and_a_later_request_does_not_use_it(monkeypat
             await s.stop()
 
     asyncio.run(run())
+
+
+def test_something_said_into_the_question_ends_it_and_a_spoken_yes_does_not(monkeypatch):
+    for words, asks in (("hmm wait a moment", True), ("yes", False), ("", False)):
+        with monkeypatch.context() as m:
+
+            async def transcribe(self, pcm, rate, words=words):
+                return words
+
+            m.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+
+            async def speaks(c, key, asks=asks, words=words):
+                await send(c.ws, "confirm.listen", confirm_id=key)
+                quiet, loud = b"\0\0" * 12000, b"\0\x20\0\xe0" * 6000
+                for n, pcm in enumerate((quiet, loud if words else quiet, quiet, quiet, quiet)):
+                    await c.ws.send(HEADER.pack(2, 0.5, n) + pcm)
+                if not asks:
+                    await asyncio.sleep(0.2)  # the spoken yes is there before the time is up
+
+            create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
+            c = go(m, create=create, show=speaks)
+            assert len(c.went) == 1 and bool(c.asked) is asks and (PRESS in c.ran) is not asks, words

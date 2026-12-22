@@ -27,7 +27,7 @@ from ..commands import (
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -196,10 +196,13 @@ class WireGate(SafetyGate):
         s = self.s
         key = uuid.uuid4().hex
         summary, about = self.question(cmd, verdict)
+        # The send the user asked for in so many words, still only a question here.
+        asked = about == "send" and await self.as_asked(cmd, verdict)
         if about in ("send", "send key"):
             summary += await s.text_to_send(cmd.args.get("element"))
         await s.label("Waiting for you")
         s.question = (key, about)
+        order = s.order
         try:
             approved = await s.request(
                 key,
@@ -210,18 +213,24 @@ class WireGate(SafetyGate):
                 about=about,
                 summary=summary,
                 countdown_s=60,
+                **({"goes_ahead_s": asked.seconds} if asked else {}),
+            )
+            # It may have gone ahead by itself: only while nothing has changed.
+            changed = (
+                asked and approved is True and (s.order is not order or await self.as_asked(cmd, verdict) != asked)
             )
         finally:
             s.question = None
             s.close_ear()
+            s.order = None  # one request is one press, and a task that had to ask asks again
+        if changed:
+            return await self.ask(cmd, verdict)
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
         s = self.s
-        if v.action == "confirm" and await self.as_asked(cmd, v):
-            v = Verdict("allow", v.reason + " (the user asked for it)", v.risk, v.decision_ms, v.backend)
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
@@ -232,21 +241,19 @@ class WireGate(SafetyGate):
         return await super().finalize(cmd, v)
 
     async def as_asked(self, cmd, v):
-        """Is this press exactly the send the user asked for in this request
-        (safety/order.py)? Only where the gate asks because of the button's
-        name or the risk score, with no key held, and never in a money app.
-        One request is one press: once it was used, or this task had to ask
-        about anything, the next send asks."""
+        """The Fit when this press is exactly the send the user asked for in
+        this request (safety/order.py), else None. Only where the gate asks
+        because of the button's name or the risk score, with no key held."""
         s = self.s
-        plain = v.reason.startswith(("target is ", "risk ")) and not self.held_keys() and not self.mouse_held()
+        if cmd.verb != "el_press" or not v.reason.startswith(("target is ", "risk ")):
+            return None
+        if self.held_keys() or self.mouse_held():
+            return None
         try:
-            plain = plain and cmd.verb == "el_press" and self.question(cmd, v)[1] == "send"
-            return plain and await s.as_ordered(cmd.args["element"])
+            return await s.as_ordered(cmd.args["element"])
         except Exception as exc:  # what the client sent cannot be read: ask
             s.last_error = f"send as asked: {type(exc).__name__}: {exc}"[:300]
-            return False
-        finally:
-            s.order = None
+            return None
 
 
 class DryRunOnly(ValueError):

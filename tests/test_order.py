@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from freefall.safety.order import beside, fit, order
+from freefall.safety.order import beside, fit, is_message_app, order
 
 BOX = dict(role="field", title="Message Sarah Cohen", id="composer", x=300, y=700, w=700, h=40)
 SEND = dict(role="button", title="Send", id="send", x=1010, y=700, w=60, h=40)
@@ -99,6 +99,10 @@ def test_another_person_or_more_than_one_asks():
         ("Text Sarah Cohen Dana is running late", "Message Sarah Cohen"),
         ("Text Sarah Cohen's mom that I am running late", "Message Sarah Cohen"),
         ("Text Sarah Cohen that I am running late", "Type a message"),
+        ("Text message that I am running late", "Text message"),
+        ("Text here that I am running late", "Message here"),
+        # Who wrote it is not who gets it.
+        ("Text Sarah Cohen that I am running late", "Reply to Sarah Cohen"),
         ("Text Sarah Cohen on WhatsApp that I am running late", "Message Sarah Cohen"),
     ]:
         box = {**BOX, "title": name}
@@ -145,6 +149,18 @@ def test_other_words_in_the_box_ask(typed):
         ("I am late late", "I am late"),
         ("the dog bit the man", "the man bit the dog"),
         ("I saw Dana", "I saw"),
+        # A sign counts like a word.
+        ("it's -5 outside", "it's 5 outside"),
+        ("it's .5 outside", "it's 5 outside"),
+        ("I am 5% sure", "I am 5 sure"),
+        ("it's 5-6 of us", "it's 5 6 of us"),
+        ("it's a+b", "it's a b"),
+        ("I love c++", "I love c"),
+        ("I <3 you", "I 3 you"),
+        ("it's #1 (really)", "it's #1 really"),
+        ("it's 1.5 long", "it's 15 long"),
+        ("I am here 👍", "I am here"),
+        ("I am here 👍", "👍 I am here"),
     ],
 )
 def test_a_word_left_out_or_moved_asks(message, typed):
@@ -256,6 +272,54 @@ def test_only_the_apps_one_send_button_next_to_the_box():
     assert ask(elements=changed(more=[dict(role="button", title="Attach file", x=260, y=700, w=30, h=40)]))
 
 
-@pytest.mark.parametrize("app", ["", "Google Chrome", "chrome", "Microsoft Edge", "msedge", "Firefox"])
-def test_a_web_browser_always_asks(app):
+@pytest.mark.parametrize(
+    "app", ["", "Google Chrome", "msedge", "Pale Moon", "ChatGPT Atlas", "PayPal", "Coinbase", "Signal Pay", ".exe"]
+)
+def test_any_app_that_is_no_known_chat_or_mail_app_asks(app):
+    assert not is_message_app(app)
     assert not ask(app=app)
+
+
+def test_chat_apps_go_by_their_program_and_by_what_people_call_them():
+    assert is_message_app("signal") and is_message_app(r"C:\Program Files\Signal\Signal.EXE")
+    assert not is_message_app(None)
+    said = "Text Sarah Cohen on {} that I am running late"
+    for app, name in (("WhatsApp.Root", "WhatsApp"), ("ms-teams.exe", "Microsoft Teams"), ("olk", "Outlook")):
+        assert ask(app=app) and ask(said.format(name), app=app), app
+        assert not ask(said.format("Slack"), app=app), app
+
+
+@pytest.mark.parametrize(
+    "beside_it",
+    [
+        dict(role="button", title="Remove attachment"),
+        dict(role="button", title="Remove image"),
+        dict(role="button", title="Cancel"),
+        dict(role="text", title="$50.00"),
+        dict(role="text", title="Replying to Dana"),
+        dict(role="text", title="Reply to Dana"),
+        dict(role="text", title="Editing message"),
+        dict(role="text", title="Forwarded"),
+        dict(role="checkbox", title="Send to channel"),
+        dict(role="field", title="Add a caption"),
+        dict(role="button", title="Add plan.pdf"),
+        dict(role="image"),
+        dict(role="image", label="Dana"),
+    ],
+)
+def test_what_may_go_out_with_the_words_asks(beside_it):
+    place = dict(x=310, y=640, w=80, h=30)
+    assert not ask(elements=[*chat(), {**beside_it, **place}])
+    assert not ask(elements=[*chat(), beside_it]), "no place: it may be there"
+    if beside_it["role"] != "field":
+        assert ask(elements=[*chat(), {**beside_it, **place, "y": 100}]), "far from the box"
+
+
+def test_the_buttons_every_chat_app_has_do_not_ask():
+    row = dict(y=665, w=30, h=30)
+    buttons = [
+        dict(role="button", title=t, x=310 + 40 * n, **row)
+        for n, t in enumerate(["Add attachment", "Attach", "Insert picture", "Emoji", "Bold", "Discard"])
+    ]
+    icon = dict(role="image", x=1015, y=705, w=20, h=20)  # on Send
+    assert ask(elements=[*chat(), *buttons, icon, dict(icon, x=355, y=670)])

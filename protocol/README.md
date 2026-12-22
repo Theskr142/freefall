@@ -69,10 +69,14 @@ on one side and not here fails the tests.
   anything not known to be one of the rest.
 - With the capability `send.asked` (only from the app that started the brain,
   on Windows, in Background in one app) a request that is itself the order,
-  such as "text Sarah that I am late", needs no `confirm.request` for that one
-  send. The brain says "Sending to Sarah: I am late" and waits 3 s; anything
-  the user types or says, or a stop, ends that. What does not match the request
-  word for word is asked about as always (src/freefall/safety/order.py).
+  such as "text Sarah that I am late", needs no yes for that one send. Its
+  `confirm.request` has `goes_ahead_s`: once the user can see it, or has heard
+  it, the client counts these seconds down, shows how to stop it, and then
+  answers yes by itself. A client that cannot show it does not answer.
+  When the user typed or said anything else meanwhile, or the app changed, the
+  brain asks once more about the same command, without `goes_ahead_s`. What does
+  not match the request word for word is asked about as always
+  (src/freefall/safety/order.py).
 - A question about a send ends with the text that would go out, in quotes after
   a colon, where the app shows it. A client that runs the line after a yes
   first checks that the box still holds those words.

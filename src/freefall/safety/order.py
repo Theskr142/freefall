@@ -2,6 +2,7 @@
 
   order(request)                    the Order, or None when it is not a clear one
   fit(order, app, button, box, on)  whether this press sends exactly that
+  is_message_app(app)               a known chat or mail app
   beside(button, box, on)           the text a send would send, for the question
 
 Plain rules, no model. In doubt the answer is no, and then the person is asked
@@ -17,15 +18,24 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..instant import is_browser
-
 MAX_REQUEST = 500
 SEND_NAMES = frozenset({"send", "send message", "send email"})
 # A client's list ends here and cuts each value here (elements.py): what is
 # longer was not read in full.
 MAX_ELEMENTS, MAX_VALUE = 150, 200
+# How long a send waits for a no: this, or longer for a long text.
+WAIT_S, LETTERS_PER_S = 3.0, 15
 # Frame pixels between the box and its button.
 NEAR = 120
+# Chat and mail apps by the name of their program, and how a person says it. In
+# any other app a Send button may send money, a post or a form.
+_APPS = {
+    "discord": "discord", "element": "element", "hxoutlook": "outlook", "mattermost": "mattermost",
+    "messenger": "messenger", "ms-teams": "teams", "olk": "outlook", "outlook": "outlook",
+    "phoneexperiencehost": "phone link", "signal": "signal", "slack": "slack", "teams": "teams",
+    "telegram": "telegram", "thunderbird": "thunderbird", "viber": "viber", "wechat": "wechat", "weixin": "wechat",
+    "whatsapp": "whatsapp", "whatsapp.root": "whatsapp",
+}  # fmt: skip
 
 _LEAD = re.compile(r"^(?:please |(?:can|could|would|will) you (?:please )?)?(send|text|message|email) (.+)$")
 _TO = re.compile(r"^(?:an? |the )?(?:message|text|note|email) to (.+)$")
@@ -51,15 +61,29 @@ _MONEY = re.compile(
 )
 _ADDRESS = re.compile(r"^[^\s@,;<>\"()]+@[^\s@,;<>\"()]+\.[^\s@,;<>\"()]+$")
 # How a message box names the person: "Message Sarah Cohen", "Type a message to Sarah".
-_BOX_TO = re.compile(r"^(?:message|text|reply to|(?:type|write|send)(?: a)? message to) ?:? @?(.+?)(?:\.\.\.|…)?$")
+# Not "Reply to Sarah": that names who wrote, and in a group everybody reads it.
+_BOX_TO = re.compile(r"^(?:message|text|(?:type|write|send)(?: a)? message to) ?:? @?(.+?)(?:\.\.\.|…)?$")
+# A box that is called "Text message" names nobody.
+_NOBODY = re.compile(
+    r"^(?:an? |the |your |this |new )?"
+    r"(?:messages?|text|chat|group|channel|room|thread|here|someone|something|anything|him|her|them|us|me)$"
+)
 _TO_FIELD = re.compile(r"^(?:to|recipients?|to recipients?)\W*$")
 # A field that is about more than the words of the message.
 _OTHER_FIELD = re.compile(r"\b(?:cc|bcc|subject|amount|total|price|attach\w*)\b")
 _FILE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|zip|7z|rar|exe|msi|png|jpe?g|gif|heic|mp[34]|mov|wav|eml)\b")
+# Next to the box this says that more than its words goes out, or to others.
+_ALONG = re.compile(
+    r"\b(?:remove|attached|attachments?|caption|repl(?:y|ying) to|edit(?:ing|ed)?|forward(?:ing|ed)?|quot(?:e|ed|ing)"
+    r"|send to|sending to|cancel|preview|view once)\b"
+)
+_ADDS = re.compile(r"^(?:add|attach|insert)\b(?!.*\bcaption\b)")  # a button that adds something, not yet used
 
 _FIELDS = frozenset({"field", "combobox", "document", "terminal"})
 _NAMES = ("title", "label", "placeholder")
 _WORD = re.compile(r"\d+(?:[.,:/]\d+)*|[^\W\d_]+(?:'[^\W\d_]+)*")
+# Words and every sign: "-5" is not "5" and "c++" is not "c".
+_PART = re.compile(r"[.,]?\d+(?:[.,:/]\d+)*|[^\W\d_]+(?:'[^\W\d_]+)*|\S")
 _SHORT = {
     "i'm": "i am", "i'll": "i will", "i've": "i have", "we're": "we are", "we'll": "we will", "we've": "we have",
     "it's": "it is", "that's": "that is", "you're": "you are", "you'll": "you will", "he's": "he is",
@@ -70,8 +94,8 @@ _SHORT = {
 # All the assistant may add: a greeting or the name before the message, thanks after it.
 _GREETS = frozenset({"hi", "hello", "hey", "dear"})
 _THANKS = (["thanks"], ["thank", "you"], ["many", "thanks"])
-# Signs that may differ. Any other sign in the box must be in the request.
-_PLAIN = frozenset(" \r\n.,!;:'\"")
+# Signs that may differ. All others are compared like words.
+_PLAIN = frozenset(".,!;:'\"")
 
 
 @dataclass(frozen=True)
@@ -80,7 +104,6 @@ class Order:
     rest: str  # from the name on; "" when `who` and `words` are apart
     who: str = ""
     words: str = ""
-    asked: str = ""  # the whole request
 
 
 @dataclass(frozen=True)
@@ -91,6 +114,11 @@ class Fit:
 
     def __bool__(self) -> bool:
         return not self.why
+
+    @property
+    def seconds(self) -> float:
+        """Time to read it and say no, from when the person can see it."""
+        return max(WAIT_S, round((len(self.to) + len(self.words)) / LETTERS_PER_S, 1))
 
 
 def _plain(text: str) -> str:
@@ -113,13 +141,13 @@ def order(request: str) -> Order | None:
         return None
     verb, rest = m.groups()
     if verb != "send":
-        return Order(verb, rest, asked=text)
+        return Order(verb, rest)
     if m := _TO.match(rest):
-        return Order("email" if " email to " in f" {rest[: m.start(1)]}" else verb, m[1], asked=text)
+        return Order("email" if " email to " in f" {rest[: m.start(1)]}" else verb, m[1])
     if m := _QUOTED.match(rest):
-        return Order(verb, "", m[2], m[1], text)
+        return Order(verb, "", m[2], m[1])
     if m := _GIVE.match(rest):
-        return Order(verb, "", m[1], m[2], text)
+        return Order(verb, "", m[1], m[2])
     return None
 
 
@@ -130,19 +158,33 @@ def _shown(text: str) -> bool:
 
 def _said(text: str) -> list[str]:
     out: list[str] = []
-    for word in _WORD.findall(_plain(text)):
-        out += _SHORT.get(word, word).split()
+    for part in _PART.findall(_plain(text)):
+        if part not in _PLAIN:
+            out += _SHORT.get(part, part).split()
     return out
+
+
+def _program(app: str) -> str:
+    """The app's name without a folder or .exe."""
+    return re.split(r"[\\/]", _plain(app))[-1].removesuffix(".exe").strip() if isinstance(app, str) else ""
+
+
+def is_message_app(app: str) -> bool:
+    """A known chat or mail app, where a plain Send button sends a message."""
+    return _program(app) in _APPS
 
 
 def _message(o: Order, to: str, app: str) -> str | None:
     """The words of the message when the order names exactly `to`."""
+    if _NOBODY.match(to):
+        return None
     name = re.escape(to) if "@" in to else r"[\W_]+".join(map(re.escape, _WORD.findall(to)))
     if not name:
         return None
     if not o.rest:
         return o.words if re.fullmatch(name, o.who) else None
-    m = re.match(rf"{name}(?=[ :,])(?: (?:on|in|with|via|using) {re.escape(_plain(app))}(?=[ :,]))?", o.rest)
+    app = re.escape(_APPS.get(_program(app), ""))
+    m = re.match(rf"{name}(?=[ :,])(?: (?:on|in|with|via|using) (?:microsoft )?{app}(?=[ :,]))?", o.rest)
     if m is None:
         return None
     rest = o.rest[m.end() :]
@@ -150,9 +192,9 @@ def _message(o: Order, to: str, app: str) -> str | None:
     return m[1] if m else None
 
 
-def _same_words(asked: str, message: str, typed: str, to: str) -> bool:
-    """The box holds the message: the same words in the same order."""
-    if not _shown(typed) or any(c not in _PLAIN and not c.isalnum() and c not in asked for c in _plain(typed)):
+def _same_words(message: str, typed: str, to: str) -> bool:
+    """The box holds the message: the same words and signs in the same order."""
+    if not _shown(typed):
         return False
     box, want, name = _said(typed), _said(message), _said(to)
     if not want:
@@ -187,6 +229,21 @@ def _near(a: dict, b: dict) -> bool:
     return max(gap) <= NEAR
 
 
+def _goes_along(el: dict, near: Sequence[dict]) -> bool:
+    """Something beside the box that may go out with its words, or a sign that
+    they go to others: a file, a picture, money, an answer to another message."""
+    names = _names(el)
+    if any(_FILE.search(n) or _MONEY.search(n) or (_ALONG.search(n) and not _ADDS.match(n)) for n in names):
+        return True
+    # The picture on a button is part of the button.
+    return el.get("role") == "image" and not any(b.get("role") == "button" and _inside(el, b) for b in near)
+
+
+def _inside(a: dict, b: dict) -> bool:
+    ra, rb = _rect(a), _rect(b)
+    return bool(ra and rb) and all(rb[i] <= ra[i] and ra[i] + ra[i + 2] <= rb[i] + rb[i + 2] for i in (0, 1))
+
+
 def _is(el: dict, other: dict) -> bool:
     """The same element, wherever it is now."""
     return all((el.get(k) or None) == (other.get(k) or None) for k in ("role", *_NAMES, "id"))
@@ -211,8 +268,8 @@ def fit(o: Order, app: str, button: dict, box: dict, elements: Sequence[dict]) -
     """Is pressing `button` in `app` exactly this order? `box`: the text box
     this run typed the message into. `elements`: the app's elements, read
     after the typing, with their values."""
-    if not app or is_browser(app):
-        return Fit("a web page can look like anything")
+    if not is_message_app(app):
+        return Fit("not a chat or mail app this knows")
     if len(elements) >= MAX_ELEMENTS:
         return Fit("the app shows more than was read")
     sends = [e for e in elements if e.get("role") == "button" and SEND_NAMES & set(_names(e))]
@@ -235,8 +292,10 @@ def fit(o: Order, app: str, button: dict, box: dict, elements: Sequence[dict]) -
         return Fit("the message box is in a dialog")
     if any(_OTHER_FIELD.search(n) for e in [box, *others] if (e.get("value") or "").strip() for n in _names(e)):
         return Fit("there is more than a message to send")
-    if any(_FILE.search(n) for e in elements if e is not box and _near(e, box) for n in _names(e)):
-        return Fit("a file may go with it")
+    # Without a place it may be anywhere.
+    near = [e for e in elements if e is not box and e is not send and (_rect(e) is None or _near(e, box))]
+    if any(_goes_along(e, [*near, send]) for e in near):
+        return Fit("something may go with it")
 
     to_fields = [e for e in others if any(_TO_FIELD.match(n) for n in _names(e))]
     if to_fields or o.verb == "email":
@@ -257,6 +316,6 @@ def fit(o: Order, app: str, button: dict, box: dict, elements: Sequence[dict]) -
     message = _message(o, _plain(to), app)
     if message is None:
         return Fit("the person asked for another name", to)
-    if not _same_words(o.asked, message, typed, to):
+    if not _same_words(message, typed, to):
         return Fit("the message is not in the person's own words", to, typed)
     return Fit("", _as_shown(to, box), typed)

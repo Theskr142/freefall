@@ -462,7 +462,8 @@
         "cmd_id": {"type": ["string", "null"]},
         "about": {"enum": ["send", "send key", "delete", "pay", "password", "close", "other"]},
         "summary": {"type": "string"},
-        "countdown_s": {"type": "number"}
+        "countdown_s": {"type": "number"},
+        "goes_ahead_s": {"type": "number"}
       },
       "examples": [{"confirm_id": "0004", "cmd_id": "0004", "about": "send key", "summary": "press return (send)", "countdown_s": 60}]
     },
