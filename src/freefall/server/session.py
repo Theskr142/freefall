@@ -335,15 +335,17 @@ def acting_code(exc: AgentActing) -> str:
     return "acting_lock" if isinstance(exc, LockUnavailable) else "agent_acting"
 
 
-def unchecked_words(summary: str, acted: bool) -> str:
+def unchecked_words(summary: str, acted: bool, why: str = "") -> str:
     """The model's closing words for a task whose end nothing could check. A
-    task that did nothing on the computer only answered: no such remark."""
+    task that did nothing on the computer only answered: no such remark. `why`:
+    what is wrong with the checker, when it failed."""
     words = " ".join((summary or "").split())
     if not acted:
         return words or "done"
+    end = f": {why}" if why else "."
     if words.lower().rstrip(".") in ("", "done"):
-        return "Finished, but I couldn't check it on the screen."
-    return f"{words} (I couldn't check this on the screen.)"
+        return f"Finished, but I couldn't check it on the screen{end}"
+    return f"{words} (I couldn't check this on the screen{end})"
 
 
 def failure_note(result, message: str) -> str:
@@ -1495,7 +1497,7 @@ class Session:
             if result.status in ("done", "asked") or result.unchecked:
                 words = result.summary or result.status
                 if result.unchecked:
-                    words = unchecked_words(result.summary, result.acted)
+                    words = unchecked_words(result.summary, result.acted, result.checker_failed)
                     self.unchecked.add(t.id)
                 self.tasks.note(words, t.id)
                 if result.status == "asked":

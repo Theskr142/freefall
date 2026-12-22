@@ -14,6 +14,7 @@ string after the first colon (for "structured:openrouter:x/y" it is
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal, Protocol, Sequence, runtime_checkable
 
@@ -39,6 +40,32 @@ class MalformedDecision(ValueError):
     value. Unlike a backend that cannot be reached, this fails closed: the
     safety gate asks instead of falling back to the offline check. The
     message never carries the reply body or the URL."""
+
+
+def why_unchecked(name: str, exc: BaseException) -> str:
+    """Why the checker `name` could not say whether a task is done, and what
+    to do about it. Its key and its limits are its own: the planner can be
+    another company's model that works."""
+    import httpx
+
+    status, body = getattr(exc, "status", None), str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status, body = exc.response.status_code, exc.response.text
+    elif status is None and (m := re.search(r"\bHTTP (\d{3})\b", str(exc))):
+        status = int(m[1])
+    if status in (401, 403):
+        why = "refused its key. Check that key or choose another checker."
+    elif status == 402 or "insufficient_quota" in body:
+        why = "has no credit left. Add credit on its website or choose another checker."
+    elif status == 429:
+        why = "is over its limit. Wait a minute or choose another checker."
+    elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        why = "did not answer in time. Try again or choose another checker."
+    elif isinstance(exc, httpx.TransportError):
+        why = "could not be reached. Check your connection, then try again."
+    else:
+        why = "gave no usable answer. Try again or choose another checker."
+    return f"the safety checker {name} {why}"
 
 
 @dataclass
