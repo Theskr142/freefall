@@ -310,7 +310,8 @@ def test_never_again_once_a_line_ran():
         return await task(provider)
 
     (result, clicks), started = run(use, "ends after a line")
-    assert result.status == "error" and "stopped mid-turn" in result.error
+    # The turn counts and is not planned again; this task allows only one.
+    assert result.status == "max_turns", result.error
     assert clicks <= 1 and len(started) == 1
 
 

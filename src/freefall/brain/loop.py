@@ -47,7 +47,17 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..elements import ElementTable
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, too_long, unreadable_reply
+from ..providers.base import (
+    Message,
+    Provider,
+    ProviderError,
+    blip_delay,
+    limit_delay,
+    limited,
+    next_step,
+    too_long,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -672,6 +682,7 @@ class Brain:
         self._model_failed = False  # the last turn ended because the model call failed
         self._tight = False  # the model has little room: fewer elements and a smaller picture (too_long)
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
+        self._broke_off = -1  # the last turn whose reply broke off after some of its lines had gone out
         self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
@@ -1386,6 +1397,20 @@ class Brain:
 
     def _out_of_time(self) -> bool:
         return self._deadline is not None and self.clock.now() - self.gate.user_wait.total >= self._deadline
+
+    async def _wait_for_model(self, seconds: float) -> None:
+        """Wait before asking the model again. A stop ends the wait at once."""
+        await self._waits_for_model(seconds)
+        nap = asyncio.ensure_future(self._blip_sleep(seconds))
+        try:
+            while not nap.done() and not self.killswitch.stopped:
+                await asyncio.wait({nap}, timeout=0.1)
+        finally:
+            nap.cancel()
+
+    async def _waits_for_model(self, seconds: float) -> None:
+        """Such a wait begins. The terminal has the line about the retry; a
+        session tells its client."""
 
     def _stopping(self) -> bool:
         """Also checked by the wire sink after its final label update. A
@@ -2402,12 +2427,34 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        async def reply():
+            # The service broke off after lines of this reply had gone out (a
+            # dropped connection, a busy server). They run, and the next turn
+            # goes on from a new picture, as after a reply that ends early.
+            # Once in a row. Before the first line the turn is planned again.
+            try:
+                async for part in stream:
+                    yield part
+            except Exception as exc:
+                passing = limited(exc) or blip_delay(exc) is not None
+                if not n_cmds or self._broke_off == turn - 1 or self._stopping() or not passing:
+                    raise
+                self._broke_off = turn
+                parser.buffer = ""  # half a line never runs
+                self.print(f"the model's reply broke off ({error_text(exc, limit=200)}); going on from a new picture")
+                self._log("reply_broke_off", turn=turn, error=error_text(exc, limit=500))
+                if not done_queued:
+                    self.feedback.append(
+                        "The connection broke in the middle of your last reply. Its first lines were used, the rest "
+                        "was lost. Look at the new screenshot and go on from there."
+                    )
+
         guard = StreamGuard()
 
         async def read_stream() -> None:
             nonlocal stopped, cut
             line_start: float | None = None
-            async for raw_chunk in stream:
+            async for raw_chunk in reply():
                 now = self.clock.now()
                 if stopped or self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -3263,6 +3310,7 @@ class Brain:
         blip_retried = False  # this turn was already planned again after a model blip
         self._acted = self.acted_before
         said_told = False  # the model only said something and wrote done, and was asked if that was an answer
+        limit_waits: list[float] = []  # this turn waited so often, and so long, for a request limit
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -3390,18 +3438,28 @@ class Brain:
                     self.extra_images = images_before + self.extra_images
                     turn -= 1  # the same turn again
                     continue
-                wait = blip_delay(exc) if self._model_failed else None
-                if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
-                    # A model blip (busy, a 5xx, a timeout, a dropped stream)
-                    # before any line of this turn went to the dispatcher:
-                    # nothing ran, so planning the turn once more is safe.
-                    # Once per turn; a second failure ends the run below.
-                    blip_retried = True
+                limit = self._model_failed and limited(exc)
+                wait = None
+                if limit:
+                    wait = limit_delay(exc, len(limit_waits), sum(limit_waits))
+                elif self._model_failed and not blip_retried:
+                    wait = blip_delay(exc)
+                if wait is not None and self._turn_commands == 0 and not self.killswitch.stopped:
+                    # A model blip (a 5xx, a timeout, a dropped stream) or a
+                    # request limit, before any line of this turn went to the
+                    # dispatcher: nothing ran, so planning the turn once more
+                    # is safe. A blip once per turn; a second one ends the run
+                    # below. A limit until limit_delay says no.
+                    if limit:
+                        limit_waits.append(wait)
+                    else:
+                        blip_retried = True
                     self.print(
-                        f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
+                        f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:.0f} s"
                     )
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
-                    await self._blip_sleep(wait)
+                    with self.gate.user_wait.waiting():  # the task's time limit is for the task
+                        await self._wait_for_model(wait)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                         break
@@ -3411,9 +3469,13 @@ class Brain:
                     self.extra_images = images_before + self.extra_images
                     turn -= 1  # the same turn again
                     continue
+                if self._model_failed and self.killswitch.stopped:  # the user ended it, not the model
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed and (step := next_step(exc)):
-                    tried = " after one retry" if blip_retried else ""
+                    n = len(limit_waits) + blip_retried
+                    tried = {0: "", 1: " after one retry"}.get(n, f" after {n} retries")
                     result.error = f"{step} (the model call failed{tried}: {error_text(exc, limit=200)})"
                 if unreadable and reread:
                     result.error = (
@@ -3424,15 +3486,18 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            limit_waits.clear()
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            cut_short = self._broke_off == turn and self._done_summary is None
             # Narration before a rejected line can describe an action that never ran.
             if (
                 self.cfg.guide
                 and self._showed
                 and not self._turn_rejected
+                and not cut_short
                 and (self._done_summary is not None or not self._inspected)
             ):
                 # Answered (or nothing more to look at): the user acts next.
@@ -3442,7 +3507,7 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and not self._turn_rejected and self._asked():
+            if self._done_summary is None and not self._turn_rejected and not cut_short and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
                 # answers with a new request.

@@ -249,9 +249,10 @@ def test_a_second_busy_reply_ends_the_task_with_what_to_do(monkeypatch, api, fai
     ids=["anthropic", "gemini", "chat"],
 )
 def test_never_again_once_a_line_of_the_turn_went_out(monkeypatch, api, cut):
-    result, calls, waits, _ = run(monkeypatch, api, cut, api.done)
+    # The line runs once, and the turn counts: a next one would start from a new picture (test_reply_breaks_off.py).
+    result, calls, waits, clicks = run(monkeypatch, api, cut, api.done)
     assert calls == 1 and waits == [], "a line of the turn was handed on: planning again could repeat it"
-    assert result.status == "error"
+    assert result.status == "max_turns" and clicks == 1
 
 
 def test_a_partial_line_cut_by_a_busy_server_is_planned_once_more(monkeypatch):
@@ -270,7 +271,7 @@ def test_a_busy_server_after_a_click_went_out_is_not_retried(monkeypatch):
     result, calls, waits, clicks = run(monkeypatch, Chat, cut, Chat.done)
     assert clicks == 1
     assert calls == 1 and waits == []
-    assert result.status == "error"
+    assert result.status == "max_turns"  # this test allows one turn
 
 
 def test_a_refused_key_is_not_retried(monkeypatch):
