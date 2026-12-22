@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::Backends;
 use freefall_client_core::media::{self, MediaKind};
 use freefall_client_core::protocol::{encode, ev};
-use freefall_client_core::runner::{FAKE_TARGET, LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output};
+use freefall_client_core::runner::{
+    FAKE_TARGET, LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output,
+};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::{fakes, voice};
 use serde_json::json;
