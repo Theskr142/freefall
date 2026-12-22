@@ -200,6 +200,7 @@ def test_the_time_is_read_from_each_place():
     assert said({"x-ratelimit-reset": "12"}) is None, "not a time of day"
     assert said(body=b'{"retryDelay": "36.5s"}') == 36.5
     assert said(body=b"* Quota exceeded, limit: 0, model: x") == math.inf
+    assert said({"retry-after": "30"}, b'{"details": {"error_code": "enforced_spend_limit_reached"}}') == math.inf
     assert said(body=b"requests per day (RPD): Limit 200. Please try again in 7m12s.") == 432
     assert said(body=b"Please try again in 1h2m3.5s") == 3723.5 and said(body=b"Please try again in 20ms.") == 0.02
     assert said(body=b"try again in a while") is None and said(body=b"try again in 5m") == 300

@@ -59,6 +59,9 @@ def test_a_blip_before_any_line_is_planned_once_more(exc):
 
 
 def test_retry_after_is_honoured_up_to_five_seconds():
+    # A 429 too: speech tries once more this way. The brain waits for as long as limit_delay says.
+    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=3)) == 3
+    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=120)) == 5
     assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=3)) == 3
     assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=120)) == 5
     _, _, _, waits = run(ProviderError("HTTP 503 from x", status=503, retry_after=2.5), "click 1 1\n", max_turns=1)

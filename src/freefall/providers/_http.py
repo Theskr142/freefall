@@ -97,9 +97,10 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
-# An OpenAI account without credit; Gemini's day limit and a model outside the
-# plan, both with a retryDelay of seconds.
-_USED_UP = re.compile(rb"insufficient_quota|PerDay|, limit: 0,")
+# An OpenAI account without credit; Anthropic's spend limit of the month;
+# Gemini's day limit and a model outside the plan, both with a retryDelay of
+# seconds.
+_USED_UP = re.compile(rb"insufficient_quota|enforced_spend_limit_reached|PerDay|, limit: 0,")
 _AGAIN_IN = re.compile(rb"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)(m?)s)?")  # "7m12s", "20ms"
 
 
