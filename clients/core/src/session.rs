@@ -1199,6 +1199,7 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
         self.record_action();
         if let Some(window) = current.window

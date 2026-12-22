@@ -3,8 +3,8 @@
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, `wheel delta=N` on vertical mouse-wheel events, `return in N of
-//! TITLE` when a Return reaches its control N,
-//! and exits by itself after two minutes. With `--second` it opens a second
+//! TITLE` when a Return reaches its control N, and exits by
+//! itself after two minutes. With `--second` it opens a second
 //! window like it at the right, which gets the keyboard. With `--dialog` it also
 //! opens a dialog that belongs to that window and reaches past its right edge;
 //! `--affinity=N` then gives that dialog this `SetWindowDisplayAffinity`.
