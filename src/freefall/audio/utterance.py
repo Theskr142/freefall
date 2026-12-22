@@ -39,7 +39,8 @@ def heard_speech(pcm: bytes, rate: int) -> bool:
 
 
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
-_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+# A digit between ( ) or * * is something that was said: "(212) 555-0100", "5 * 3 * 2".
+_TAGS = re.compile(r"\[[^\]]*\]|\([^()\d]*\)|\*[^*\d]*\*|[♪♫]+")
 
 # In 'type "Call (212) 555-0147"', the area code belongs to the text.
 # Match through the closing quote, past any apostrophes or inner quotes.

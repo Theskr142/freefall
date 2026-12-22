@@ -87,6 +87,20 @@ def test_noise_tags_are_not_a_request():
         assert clean_transcript(text) == "", text
     assert clean_transcript(" Open the notes. [BLANK_AUDIO]") == "Open the notes."
     assert clean_transcript("افتح الملاحظات") == "افتح الملاحظات"
+    assert clean_transcript("(upbeat music) open notes [inaudible 00:05]") == "open notes"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Text Sarah that my number is (212) 555-0100",
+        "Type 5 * 3 * 2 in the calculator",
+        "Set the title to Budget (2026)",
+    ],
+)
+def test_a_spoken_number_in_brackets_is_no_noise(said):
+    assert clean_transcript(said) == said
+    assert clean_transcript(f"[BLANK_AUDIO] {said} (coughing)") == said
 
 
 @pytest.mark.parametrize(
