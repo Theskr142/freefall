@@ -138,6 +138,104 @@ def test_a_field_that_is_not_there_gets_nothing(field):
     assert "'Name', 'Email'" in result["error"]
 
 
+def fields(*names):
+    return Form([control("field", name, 80 + 40 * i) for i, name in enumerate(names)])
+
+
+@pytest.mark.parametrize(
+    "said, names, number",
+    [
+        ("To", ["Topic", "To"], 2),
+        ("the to field", ["To", "Topic"], 1),
+        ("Name", ["First name", "Name"], 2),
+        ("confirm email field", ["Email", "Confirm email"], 2),
+        ("email field", ["Confirm email", "Email"], 2),
+        ("search box", ["Search", "Search in page"], 1),
+        # A word of the name, and a count.
+        ("last name", ["Your last name", "Your first name"], 1),
+        ("first name", ["Last name", "First name"], 2),
+        ("second Address", ["Address", "Address"], 2),
+        ("first address", ["Address", "Address"], 1),
+        ("subject", ["Subject line", "To"], 1),
+    ],
+)
+def test_the_field_that_was_named_gets_the_text(said, names, number):
+    form = fields(*names)
+    result = run(form, f'type @"{said}" "x"')
+    assert result["ok"] and form.sent == [f'type #{number} "x"']
+
+
+@pytest.mark.parametrize(
+    "said, names",
+    [
+        ("name", ["First name", "Last name"]),
+        ("the name field", ["First name", "Last name"]),
+        ("email", ["Confirm email", "Email address"]),
+        ("Address", ["Address", "Address"]),
+        ("first name", ["Billing first name", "Shipping first name"]),
+    ],
+)
+def test_a_name_that_fits_several_fields_writes_nothing(said, names):
+    form = fields(*names)
+    result = run(form, "press ctrl+a", f'type @"{said}" "x"')
+    assert not result["ok"] and form.sent == [] and result["done"] == []
+    assert ", ".join(map(repr, names)) in result["error"] and "second" in result["error"]
+    assert "press ctrl+a" in result["note"]
+
+
+class Moves(Form):
+    """The list changes right after the select-all."""
+
+    async def request(self, key, kind, timeout, **data):
+        answer = await super().request(key, kind, timeout, **data)
+        if self.sent == ["press ctrl+a"] and self.lists == 1:
+            self.show([control("field", "Phone", 60), *FORM])
+        return answer
+
+
+def test_live_is_told_to_select_again_when_only_that_got_through():
+    form = Moves()
+    result = run(form, "press ctrl+a", 'type @"Name" "Bob"')
+    assert not result["ok"] and form.texts["Name"] == "Ann" and form.sent == ["press ctrl+a"]
+    # The status keeps its own end, act_failed and act_denied read that.
+    assert result["error"] == 'type @"Name" "Bob" (error: stale_target)' and "press ctrl+a" in result["note"]
+
+
+def test_no_such_note_without_a_select_all_or_after_a_no():
+    gone = Form(FORM[:1])
+    assert "note" not in run(gone, 'type @"Name" "Bob"')
+    asked = Form([control("field", "Message", 80)])
+    result = run(asked, "press ctrl+a", 'type @"Message" "hi\\n"')
+    assert len(asked.questions) == 1 and not result["ok"] and "note" not in result
+
+
+def test_an_app_that_refuses_the_select_all_is_not_asked_for_it_again():
+    form = Form()
+    request = form.request
+
+    async def refuses(key, kind, timeout, **data):
+        if kind == "computer.commands" and data["cmds"][0]["line"] == "press ctrl+a":
+            return {"ok": False, "error": "denied: background_modifiers"}
+        return await request(key, kind, timeout, **data)
+
+    form.s.request = refuses
+    result = run(form, "press ctrl+a", 'type @"Name" "Bob"')
+    assert not result["ok"] and form.sent == [] and "note" not in result
+
+
+def test_a_line_that_may_have_run_is_told_in_lives_own_words():
+    form, told = Form(), []
+    request = form.request
+
+    async def cut(key, kind, timeout, **data):
+        told.append(form.s.live._what_ran()["unsure"])
+        return await request(key, kind, timeout, **data)
+
+    form.s.request = cut
+    assert run(form, 'type @"Email" "x"')["ok"]
+    assert told == ['type @"Email" "x": may have run, look first']
+
+
 def test_a_list_that_changed_meanwhile_gives_the_new_number():
     form = Form()
 

@@ -36,7 +36,7 @@ from ..providers.base import ProviderError
 from ..redact import MARK, error_text, redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .resolve import TEXT_INPUTS, Found, Resolver
+from .resolve import TEXT_INPUTS, Found, Resolver, SeveralFields
 
 _EXAMPLE_PATH = r"C:\new\test.txt"
 
@@ -157,6 +157,10 @@ RAW_TOLERANCE_PX = 16
 
 # How Live names what the planner writes as `type #N "text"`.
 INTO_FIELD = 'type @"the field" "text"'
+# The select-all counts only for a line sent with it.
+SELECT_AGAIN = {
+    "note": f"To send that line again, send press ctrl+a right before it again. {INTO_FIELD} alone adds text."
+}
 _SELECT_ALL = re.compile(r"press\s+(?:ctrl|control)\s*\+\s*a$", re.IGNORECASE)
 
 
@@ -1037,7 +1041,10 @@ class LiveAgent:
             if err:
                 return None, err, None
         else:
-            f = await self.resolver.find(desc, fields=True)
+            try:
+                f = await self.resolver.find(desc, fields=True)
+            except SeveralFields as exc:
+                return None, f'{desc!r} fits several text fields: {exc}. Say the whole name, or "second ..."', None
         table = self.s.elements.latest
         if f is None:
             fields = [el for el in table.elements.values() if el["role"] in TEXT_INPUTS] if table else []
@@ -1090,12 +1097,12 @@ class LiveAgent:
                     else:
                         resolved, err = await self._resolve_line(line)
                     if err:
-                        return {"ok": False, "done": done, "error": err}
+                        return {"ok": False, "done": done, "error": err} | (SELECT_AGAIN if select else {})
                     if _SELECT_ALL.match(line) and typed_into(after.strip()):
                         # In the background it counts only for a `type #N` in the same call.
                         select = [resolved]
                         continue
-                    ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
+                    ran["line"] = resolved if table is None else line, getattr(self.s, "sent_cmd_id", None)
                     if table is not None:
                         out = await self.s.live_act([*select, resolved], table=table)
                         out = [o.replace(resolved, line, 1) for o in out]
@@ -1106,7 +1113,7 @@ class LiveAgent:
                     else:
                         out = await self.s.live_act([resolved])
                     del ran["line"]
-                    select = []
+                    note, select = SELECT_AGAIN if select and len(out) > 1 else {}, []
                     # Live names its fields, it knows no numbers.
                     done += [o.replace("type #N", INTO_FIELD) for o in (out if table is not None else out[-1:])]
                     status = done[-1] if out else "no result"
@@ -1116,7 +1123,8 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
+                            note = {}
+                        return {"ok": False, "done": done, "error": status} | note
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
