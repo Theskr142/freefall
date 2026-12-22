@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::backend::Backends;
 use freefall_client_core::media::{self, MediaKind};
 use freefall_client_core::protocol::{encode, ev};
-use freefall_client_core::runner::{LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output};
+use freefall_client_core::runner::{FAKE_TARGET, LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::{fakes, voice};
 use serde_json::json;
@@ -44,6 +45,7 @@ enum Seen {
     AudioEnd,
     Audio(Duration),
     Frame,
+    LiveStop,
 }
 
 /// A loopback brain. It finishes a spoken task 300 ms after the audio ends
@@ -94,6 +96,7 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
                     say(&mut ws, ev::SAY, json!({"text": "hello"}));
                 }
                 Message::Text(t) if t.contains(ev::LIVE_STOP) => {
+                    let _ = seen.send(Seen::LiveStop);
                     say(&mut ws, ev::LIVE_STATE, json!({"on": false}));
                 }
                 _ => {}
@@ -113,11 +116,15 @@ struct Run {
 }
 
 fn run(extra: &[&str], finishes: bool, hooks: RunHooks) -> Run {
+    let (backends, handles) = fakes::backends(None);
+    run_on(extra, finishes, hooks, backends, &handles)
+}
+
+fn run_on(extra: &[&str], finishes: bool, hooks: RunHooks, backends: Backends, handles: &fakes::FakeHandles) -> Run {
     let (url, log) = brain(finishes);
     let mut args = vec!["--fake".to_string(), "--brain".into(), url];
     args.extend(extra.iter().map(|s| s.to_string()));
     let args = parse_args(&args).unwrap();
-    let (backends, handles) = fakes::backends(None);
     let mut lines = Vec::new();
     let start = Instant::now();
     let result = run_with_output("fixture", &args, backends, hooks, |l| lines.push(l));
@@ -298,6 +305,39 @@ fn a_microphone_that_fails_ends_live_and_says_why() {
     let run = run(&["--live", "--seconds", "20"], true, failing_mic(5));
     assert_eq!(run.result, Err("microphone: unplugged.".into()), "{:?}", run.lines);
     assert!(run.took < LIMIT, "{:?}", run.took);
+}
+
+#[test]
+fn live_ends_when_the_shared_app_has_closed() {
+    let wav = silent_wav("closed", 15_000);
+    let file = wav.to_str().unwrap();
+    let args = ["--live", "--voice-file", file, "--private", "app", "--seconds", "20"];
+    for (crashed, told) in [
+        (false, "The app you shared has closed."),
+        (true, "The app you shared crashed, so the request is not finished."),
+    ] {
+        let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+        handles.crashed.set(crashed);
+        let (start, alive) = (Instant::now(), handles.alive.clone());
+        let hooks = RunHooks {
+            // Live is on after 1.2 s; then the app goes away.
+            user_events: Box::new(move || {
+                if start.elapsed() > Duration::from_millis(2500) {
+                    alive.borrow_mut().clear();
+                }
+                Vec::new()
+            }),
+            ..RunHooks::fake()
+        };
+        let run = run_on(&args, true, hooks, backends, &handles);
+        assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+        let at = |line: &str| run.lines.iter().position(|l| l == line);
+        assert!(at(told).is_some() && at(told) < at("live: off"), "{:?}", run.lines);
+        assert!(run.seen.contains(&Seen::Frame), "{:?}", run.seen);
+        assert!(run.seen.contains(&Seen::LiveStop), "{:?}", run.seen);
+        assert!(run.took < LIMIT, "{:?}", run.took);
+    }
+    let _ = std::fs::remove_file(wav);
 }
 
 #[test]

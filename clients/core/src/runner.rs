@@ -796,7 +796,14 @@ fn live<T: Transport>(
             output(line);
         }
         if last_frame.is_none_or(|t| start.elapsed().saturating_sub(t) >= every) {
-            c.capture_once()?;
+            let shown = c.capture_once();
+            // Nothing is left to see, and the app opened again is another one.
+            // Only hidden or minimized, it can come back.
+            if c.app_closed() {
+                output(if c.app_crashed() { APP_CRASHED } else { APP_CLOSED }.into());
+                break;
+            }
+            shown?;
             last_frame = Some(start.elapsed());
         }
     }
