@@ -72,6 +72,22 @@ def test_malformed_link_is_rejected(address):
     assert isinstance(parse_line("open " + quote(address)), Rejected)
 
 
+@pytest.mark.parametrize(
+    ("request_text", "opened"),
+    [
+        ("Open Paint.NET", "Paint.NET"),
+        ("open paint.net.", "paint.net"),
+        ("please open Battle.net", "Battle.net"),
+        ("open www.paint.net", "https://www.paint.net"),
+        ("open paint.net/download", "https://paint.net/download"),
+        ("open https://paint.net", "https://paint.net"),
+        ("open example.net", "https://example.net"),
+    ],
+)
+def test_an_app_named_like_an_address_is_the_app(request_text, opened):
+    assert instant.plan(instant.match(request_text), 640, 400) == ["open " + quote(opened)]
+
+
 def test_app_folder_and_longer_tasks_keep_their_meaning():
     for name in ["Safari.app", "com.apple.Safari", "README.md", "Downloads", "~/example.com", "/tmp/example.org"]:
         assert instant.match("open " + name).text == name
