@@ -988,7 +988,7 @@ fn only_the_open_button_is_called_open() {
     }
     const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::EnableVisualStyles(); \
         $f = New-Object Windows.Forms.Form; \
-        $c = New-Object Windows.Forms.ComboBox; $c.AccessibleName = 'File name:'; $f.Controls.Add($c); \
+        $c = New-Object Windows.Forms.ComboBox; $c.AccessibleName = 'Size'; $f.Controls.Add($c); \
         $b = New-Object Windows.Forms.Button; $b.Text = 'Open'; $b.Top = 60; $f.Controls.Add($b); \
         $f.Add_Shown({ [Console]::Out.WriteLine('ready'); if ('DIALOG') { \
             $d = New-Object Windows.Forms.DIALOG; $d.Filter = 'Text|*.txt'; [void]$d.ShowDialog($f) } }); \
@@ -1028,8 +1028,13 @@ fn only_the_open_button_is_called_open() {
             // The form behind the dialog has its own "Open" button and list.
             let wanted = if dialog.is_empty() { (1, 1) } else { (1 + opens, 3) };
             if (open, arrows) == wanted {
-                let list = table.iter().rfind(|e| title(e).ends_with(": list")).unwrap();
                 // The new name is only for the model: the arrow is still found and pressed.
+                // While a dialog is open, the list of the form behind it is off.
+                let pressable = |e: &&AxElement| {
+                    let t = title(e);
+                    t.ends_with(": list") && (dialog.is_empty() || t != "Size: list")
+                };
+                let list = table.iter().rfind(pressable).unwrap();
                 b.ax.act(target, list, &AxAction::Press).unwrap();
                 break;
             }
