@@ -379,7 +379,8 @@ fn in_front(h: HWND) -> bool {
 
 /// With the app in front the next key, often Return, goes to the control with
 /// the keyboard: give it to the box that gets the text. With another app in
-/// front it stays there, and the key goes to the box used last.
+/// front it stays there, and the key goes to the box used last. A box in front
+/// that does not take it is behind a new dialog: a new picture shows it.
 unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), String> {
     if has_keyboard(field) || !in_front(field) {
         return Ok(());
@@ -392,7 +393,7 @@ unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), 
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    Err("uia: act: the box does not take the keyboard".into())
+    Err("stale_target".into())
 }
 
 /// Puts a text into a classic edit box the way typing does. A text set through

@@ -866,6 +866,20 @@ fn a_program_hears_of_the_text_typed_by_number() {
             wrong.push(format!("Return after {name}: posted {posted:?}, heard {heard:?}"));
         }
     }
+    // A dialog opens after the list was read and switches the form off: nothing
+    // is typed, and the task looks again.
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let line = table.iter().find(|e| e.title.as_deref() == Some("Line")).unwrap();
+    let windows = win::probe::windows();
+    let form = windows.iter().find(|(_, w)| w.owner == target).unwrap().0;
+    // SAFETY: the test's own form.
+    let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::probe::hwnd(form), false) };
+    let said = b.ax.act(target, line, &AxAction::Insert("x".into()));
+    let heard = out.recv_timeout(Duration::from_secs(1)).ok();
+    if said != Err("stale_target".into()) || heard.is_some() {
+        wrong.push(format!("switched off: said {said:?}, heard {heard:?}"));
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -1142,7 +1156,13 @@ fn the_picture_after_several_changes_shows_the_last_one() {
     if !enabled() {
         return;
     }
+    use windows::Win32::UI::WindowsAndMessaging::{GetCaretBlinkTime, SetCaretBlinkTime};
     let (_f, target, scope, mut running, first) = watched();
+    // The box has the keyboard while it gets text. Its caret must not blink:
+    // two pictures would differ, and each blink sends a new one.
+    // SAFETY: a setting of this session, given back below.
+    let blink = unsafe { GetCaretBlinkTime() };
+    unsafe { SetCaretBlinkTime(u32::MAX) }.unwrap();
     for _ in 0..5 {
         let tree = running
             .ax
@@ -1159,6 +1179,7 @@ fn the_picture_after_several_changes_shows_the_last_one() {
     std::thread::sleep(Duration::from_millis(700));
     let after = picture(&mut running, &scope);
     let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    let _ = unsafe { SetCaretBlinkTime(blink) };
     assert!(first.jpeg != fresh.jpeg, "the typed words can be seen");
     assert!(
         after.jpeg == fresh.jpeg,
