@@ -5,10 +5,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{Decision, InputArbiter, UserEvent};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -43,7 +43,27 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
+/// How often the user pressed Esc twice, by the session's own rule. Background
+/// mode reads it while it waits for an app: the user may work elsewhere then,
+/// so nothing else stops the text.
+static ESC_TWICE: AtomicU64 = AtomicU64::new(0);
+static ESC: LazyLock<Mutex<InputArbiter>> = LazyLock::new(|| Mutex::new(InputArbiter::new()));
+
+/// The Esc twice count; `u64::MAX` once the hooks are lost, as above.
+pub fn esc_twice_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    ESC_TWICE.load(Ordering::SeqCst)
+}
+
 fn forward(e: Option<UserEvent>) {
+    if let (Some(e), Ok(mut esc)) = (&e, ESC.lock())
+        && esc.observe(*e, false) == Decision::KillAll
+    {
+        esc.kill.reset();
+        ESC_TWICE.fetch_add(1, Ordering::SeqCst);
+    }
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
     {
@@ -161,5 +181,33 @@ impl Drop for Monitor {
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
+
+    use super::*;
+
+    #[test]
+    fn only_the_users_esc_twice_ends_background_typing() {
+        let esc = |t, tag| {
+            forward(Some(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag,
+                t,
+            }));
+            esc_twice_count()
+        };
+        let start = esc(1.0, EVENT_TAG);
+        assert_eq!(esc(1.1, EVENT_TAG), start, "the agent's own keys");
+        assert_eq!([esc(2.0, 0), esc(4.0, 0)], [start; 2], "too slow");
+        assert_eq!(esc(4.3, 0), start + 1);
+        assert_eq!(
+            [esc(4.4, 0), esc(4.5, 0)],
+            [start + 1, start + 2],
+            "counts from the start again"
+        );
     }
 }
