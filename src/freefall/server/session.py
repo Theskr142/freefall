@@ -19,6 +19,7 @@ from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.answer import SAY, AnswerEar, names, spoken_answer
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
@@ -314,6 +315,8 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # Hears a spoken yes or no while a question is open (hear_answer).
+        self.ear = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -531,6 +534,11 @@ class Session:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
             return
+        if kind == 2 and self.ear is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.ear.feed(payload)
+            return
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
@@ -608,6 +616,47 @@ class Session:
         if self.early is not None:
             self.early.cancel()
             self.early = None
+
+    def hear_answer(self, key, question):
+        """Take a spoken answer to the question `key`, from a client that opens
+        the microphone for it (capability voice.answer) after it has read the
+        question out. The words are written down on this computer or not at all."""
+        if "voice.answer" not in self.capabilities:
+            return
+        local = voice_stays_local(self.cfg) or split_spec(self.cfg.stt)[0] == "fake"
+        spec = self.cfg.stt if local else local_speech.downloaded()
+        word = names(question)
+
+        async def transcribe(pcm):
+            if spec is None:
+                return ""
+            try:
+                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+            except Exception as exc:
+                self.last_error = f"spoken answer: {type(exc).__name__}: {exc}"[:300]
+                return ""
+
+        async def heard(text):
+            if spec is None:
+                await self.emit("error", code="audio", message="No speech model here. Type yes or no.")
+                return True
+            answer = spoken_answer(text, word)
+            if answer == "stop":
+                self.ear = None  # the question closes, which must not cancel this
+                self.resolve(key, False)
+                await self.stop()
+            elif answer:
+                self.resolve(key, answer == "yes")
+            elif word and spoken_answer(text) == "yes":
+                await self.emit("say", text=f'Say "{SAY[word]}" to do this, or no.')
+            return bool(answer)
+
+        self.ear = AnswerEar(transcribe, heard)
+
+    def close_ear(self):
+        ear, self.ear = self.ear, None
+        if ear is not None:
+            ear.close()
 
     def feed_early(self, payload):
         if self.early is None:
