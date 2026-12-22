@@ -48,6 +48,24 @@ ROLE_WORDS: dict[str, set[str]] = {
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
 }
+# What the Windows and Linux clients call the same controls (CONTROLS and
+# CONTENT in clients/core/src/privacy.rs). "document" and "terminal" stay out:
+# a whole page or console is no text field to pick by name.
+SHORT_ROLES = {
+    "button": "AXButton",
+    "field": "AXTextField",
+    "link": "AXLink",
+    "tab": "AXTab",
+    "menuitem": "AXMenuItem",
+    "cell": "AXCell",
+    "row": "AXRow",
+    "checkbox": "AXCheckBox",
+    "radio": "AXRadioButton",
+    "combobox": "AXComboBox",
+    "slider": "AXSlider",
+    "text": "AXStaticText",
+    "image": "AXImage",
+}
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -100,6 +118,9 @@ STOP = {
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
+# Their value says whether they are on ("1") or off ("0"). It is no word on
+# them: "page 1" is not the open tab.
+SWITCHES = {"AXCheckBox", "AXRadioButton", "AXTab", "AXButton", "AXMenuItem"}
 
 
 def words(text: str) -> list[str]:
@@ -133,8 +154,46 @@ class Found:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
 
 
+def role_of(c: dict) -> str:
+    role = c.get("role", "")
+    return SHORT_ROLES.get(role, role)
+
+
+def named_in(target: str, c: dict) -> int:
+    """How well a request names a control: 3 when it is the name, 2 when it
+    holds the whole name, 1 when it holds every word of it, else 0. "Save
+    button" names "Save" but not "Save As"."""
+    name = str(c.get("title") or c.get("label") or c.get("placeholder") or "")
+    said, asked = " ".join(name.casefold().split()), " ".join(target.casefold().split()).removeprefix("the ")
+    if said and said == asked:
+        return 3
+    if said and f" {said} " in f" {asked} ":
+        return 2
+    return int(bool(words(name)) and set(words(name)) <= set(words(target)))
+
+
+def fits(toks: list[str], c: dict) -> bool:
+    """On Windows and Linux every word of a request must be in the control's
+    name or say its kind, so "Close dialog" is not the window's own Close."""
+    kind = c.get("role", "")
+    if kind not in SHORT_ROLES:
+        return True
+    name = words(candidate_text(c))
+    return all(
+        w in STOP
+        or w in ORDINALS
+        or SHORT_ROLES[kind] in ROLE_WORDS.get(w, ())
+        or (len(w) > 2 and kind.startswith(w))  # "row", or "combo" in "combo box"
+        or any(x.startswith(w) for x in name)
+        for w in toks
+    )
+
+
 def candidate_text(c: dict) -> str:
-    return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
+    keys = ("title", "label", "placeholder", "id")
+    if role_of(c) not in SWITCHES:
+        keys += ("value",)
+    return " ".join(str(c.get(k) or "") for k in keys)
 
 
 def describe(c: dict) -> str:
@@ -159,7 +218,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2):
                 hit += 1
         s = hit / len(target_words)
-    role = c.get("role", "")
+    role = role_of(c)
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
     if role == "AXStaticText":
@@ -183,7 +242,7 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
 
     matches = []
     for c in candidates:
-        role = c.get("role")
+        role = role_of(c)
         if role not in (roles or INTERACTIVE) or role == "AXStaticText":
             continue
         label = c.get("title") or c.get("label") or c.get("placeholder")
@@ -196,7 +255,8 @@ def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dic
 
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
-    toks = words(target)
+    toks = words(target.lower().replace("check box", "checkbox"))
+    candidates = [c for c in candidates if fits(toks, c)]
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
     for t in toks:
@@ -220,13 +280,14 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         for c in candidates:
             y = c.get("y", 0)
             numeric = isinstance(y, (int, float))
-            if numeric and perfect is not None and (bool(c.get("layer")), -y) <= perfect:
+            skip = not roles or c.get("role") not in SHORT_ROLES  # those have to be counted below
+            if skip and numeric and perfect is not None and (bool(c.get("layer")), -y) <= perfect:
                 continue
             s = score_candidate(content, roles, c)
             if s <= 0:
                 continue
             scored.append((s, c))
-            if numeric and s == 1.0:
+            if numeric and s == 1.0 and named_in(target, c) >= 2:
                 key = (bool(c.get("layer")), -y)
                 if perfect is None or key > perfect:
                     perfect = key
@@ -239,9 +300,25 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if best < threshold:
         return None
     if ordinal is None:
-        # Equal matches: what sits in an open menu, popover, sheet or dialog
-        # wins (it is on top; the one behind may be covered), then the higher.
-        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
+        # A control called just what was asked wins: the button "Close tab", not
+        # a tab "Closed". Then the best match. Between equal ones it is the one
+        # whose whole name was said, then what sits in an open menu, popover,
+        # sheet or dialog (it is on top; the one behind may be covered), then
+        # the higher.
+        def rank(sc: tuple[float, dict]) -> tuple:
+            s, c = sc
+            n = named_in(target, c)
+            called = n == 3 and s >= threshold and role_of(c) != "AXStaticText"
+            return called, s, n, bool(c.get("layer"))
+
+        ranks = [rank(sc) for sc in scored]
+        first = max(ranks)
+        top = [sc for sc, r in zip(scored, ranks) if r == first]
+        s, c = min(top, key=lambda sc: sc[1].get("y", 0))
+        if roles and len(top) > 1 and c.get("role") in SHORT_ROLES:
+            return None  # "Close button": the one in the page or the window's own above it?
+        if not content and c.get("role") in SHORT_ROLES and not named_in(target, c):
+            return None  # "Menu button" with no control called Menu: the highest one is Minimize or Close there
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
@@ -249,16 +326,14 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     group = [(s, c) for s, c in scored if s >= best - 0.15]
     counts: dict[str, int] = {}
     for _, c in group:
-        counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
+        counts[role_of(c)] = counts.get(role_of(c), 0) + 1
     role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
-    group = sorted(
-        (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
-    )
+    group = sorted((c for _, c in group if role_of(c) == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
     if not group:
         return None
     i = len(group) - 1 if ordinal == -1 else ordinal - 1
-    if i >= len(group):
-        return None
+    if i >= len(group) or (not content and group[i].get("role") == "button"):
+        return None  # On Windows "third button" would be Close
     return group[i], best
 
 
