@@ -1452,10 +1452,64 @@ TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", 
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
-# fields): Safari's and Firefox's identifiers, the Chromium browsers' name,
-# and Firefox's placeholder. Compared lowercase.
+# fields): Safari's and Firefox's identifiers, Firefox's placeholder, and the
+# names Chrome and Edge give theirs in each language Windows comes in (the two
+# often differ). Compared lowercase, with a straight apostrophe.
 ADDRESS_BAR_IDS = frozenset({"web_browser_address_and_search_field", "urlbar-input"})
-ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address"})
+ADDRESS_BAR_NAMES = frozenset(
+    {
+        "search or enter address",
+        "address and search bar",
+        "شريط العناوين والبحث",
+        "شريط العنوان والبحث",
+        "adresní a vyhledávací řádek",
+        "panel adresa a hledání",
+        "adresse og søgelinje",
+        "adresse- og søgelinje",
+        "adress- und suchleiste",
+        "γραμμή διευθύνσεων και αναζήτησης",
+        "barra de direcciones y de búsqueda",
+        "barra de direcciones y búsqueda",
+        "dirección y barra de búsqueda",
+        "osoite- ja hakupalkki",
+        "osoite- ja hakurivi",
+        "barre d'adresse et de recherche",
+        "पता और सर्च बार",
+        "पता और खोज पट्टी",
+        "cím- és keresősáv",
+        "cím és keresősáv",
+        "bilah penelusuran dan alamat",
+        "bilah alamat dan pencarian",
+        "barra degli indirizzi e di ricerca",
+        "indirizzo e barra di ricerca",
+        "שורת חיפוש וכתובות אתרים",
+        "כתובת ושורת חיפוש",
+        "アドレス検索バー",
+        "アドレスと検索バー",
+        "주소창 및 검색창",
+        "주소 표시줄 및 검색 창",
+        "adres- en zoekbalk",
+        "adresse- og søkefelt",
+        "pasek adresu i wyszukiwania",
+        "barra de endereço e de pesquisa",
+        "barra de pesquisa e endereços",
+        "barra de pesquisa e endereço",
+        "barra de endereço e pesquisa",
+        "bara de adrese și de căutare",
+        "адресная строка и строка поиска",
+        "адресная строка и панель поиска",
+        "adress- och sökfält",
+        "ที่อยู่และแถบค้นหา",
+        "แถบที่อยู่และการค้นหา",
+        "adres ve arama çubuğu",
+        "адресний і пошуковий рядок",
+        "рядок адреси та пошуку",
+        "thanh địa chỉ và tìm kiếm",
+        "地址和搜索栏",
+        "網址與搜尋列",
+        "地址和搜尋列",
+    }
+)
 
 
 def presses_return(cmd: Command) -> bool:
@@ -1480,7 +1534,7 @@ def search_or_address_field(el: dict) -> bool:
     ident = el.get("id")
     if isinstance(ident, str) and ident.strip().lower() in ADDRESS_BAR_IDS:
         return True
-    return any(n.lower() in ADDRESS_BAR_NAMES for n in element_names(el))
+    return any(n.lower().replace("’", "'") in ADDRESS_BAR_NAMES for n in element_names(el))
 
 
 # Document and editor apps (macOS bundle ids, lowercase), where Return in a
