@@ -729,7 +729,6 @@ impl<T: Transport> Client<T> {
                 self.labels.push(l.label.clone());
             }
             BrainEvent::Say(s) => {
-                self.spoke_last = true;
                 if self.reply_tx.is_some() {
                     self.queue_line(format!("say: {}", s.text));
                 } else {
@@ -739,10 +738,14 @@ impl<T: Transport> Client<T> {
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 // The brain sends what it says as a line too, behind the event.
-                self.spoke_last &= c.cmds.iter().all(|c| {
-                    let verb = c.line.split_whitespace().next();
-                    matches!(verb, Some("say" | "done" | "note" | "task"))
-                });
+                // A notice of Freefall itself is an event alone.
+                for c in &c.cmds {
+                    match c.line.split_whitespace().next() {
+                        Some("say") => self.spoke_last = true,
+                        Some("done" | "note" | "task") => {}
+                        _ => self.spoke_last = false,
+                    }
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 if self.wake.is_some() {
                     // A stop may already be behind this batch. Even an expired
