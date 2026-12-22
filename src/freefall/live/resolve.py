@@ -401,7 +401,7 @@ class ProviderGrounder:
             Message("system", "You are a GUI grounding model. Output one command line only."),
             Message("user", prompt),
         ]
-        text = ""
+        text, places = "", set()
         self.calls += 1
         async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
             text += chunk
@@ -416,9 +416,12 @@ class ProviderGrounder:
                 p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
             else:
                 p = parse_line(line, width=frame.width, height=frame.height)
-            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+            if isinstance(p, Command) and p.verb in POINTER:
+                left = p.verb == "click" and p.args["button"] == "left" and p.args["count"] == 1
+                places.add((int(p.args["x"]), int(p.args["y"])) if left else None)
+        # A scroll or a move names a place too, often the middle of the
+        # picture, when the model does not see the target. Two places are none.
+        return places.pop() if len(places) == 1 else None
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
