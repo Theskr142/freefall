@@ -27,7 +27,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow};
 use windows::core::BSTR;
 
 use super::probe;
@@ -69,7 +69,7 @@ fn click_forms_button(live: &IUIAutomationElement) -> Option<windows::core::Resu
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, GA_ROOT, GetAncestor, GetClassNameW, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
+        BM_CLICK, GetClassNameW, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
     };
     // SAFETY: a property read on a live element, a class name into our buffer,
     // and messages without pointers to the element's own window.
@@ -154,7 +154,8 @@ impl WinAx {
     }
 
     /// One cached element to the pure struct; its value read only when allowed.
-    /// `top_window`: the window whose tree this is.
+    /// `top_window`: the window whose tree this is. A dialog that UI Automation
+    /// lists under its owner is a window of its own, there as well.
     fn read(
         &mut self,
         e: &IUIAutomationElement,
@@ -167,9 +168,14 @@ impl WinAx {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
             let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
             let r = e.CachedBoundingRectangle().unwrap_or_default();
+            let window = e.CachedNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0);
+            let top_window = match GetAncestor(probe::hwnd(window), GA_ROOT) {
+                own if depth > 0 && window != 0 && !own.is_invalid() => own.0 as isize,
+                _ => top_window,
+            };
             let mut out = UiaElement {
                 handle: self.store.len(),
-                window: e.CachedNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0),
+                window,
                 control_type,
                 name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
                 automation_id: e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
