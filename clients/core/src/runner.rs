@@ -690,6 +690,12 @@ fn talk<T: Transport>(
     Ok(())
 }
 
+/// Pictures a second in Live. The brain passes on only as many as the model
+/// takes, but it checks an action on a picture taken within a second or so of it.
+fn live_rate(asked: Option<f64>) -> f64 {
+    asked.filter(|f| *f > 0.0).unwrap_or(1.0).clamp(1.0, 4.0)
+}
+
 /// Live: the screen and the microphone stream to the Live model, which
 /// talks back (transcripts, and its voice with `--speak`) and acts through
 /// the same commands as a task, until Enter, Esc twice, the brain ends it, or
@@ -713,7 +719,7 @@ fn live<T: Transport>(
                     "live: on with {} (Enter or Esc twice stops)",
                     s.provider.as_deref().unwrap_or("the brain's Live model")
                 ));
-                break s.fps.filter(|f| *f > 0.0).unwrap_or(1.0).min(4.0);
+                break live_rate(s.fps);
             }
             Some(BrainEvent::LiveState(s)) => {
                 return Err(format!(
@@ -1114,6 +1120,15 @@ fn wait_for_task<T: Transport>(
 mod tests {
     use super::*;
     use crate::safety::{UserEvent, UserEventKind};
+
+    #[test]
+    fn live_sends_a_picture_every_second_also_for_a_model_that_takes_fewer() {
+        assert_eq!(live_rate(Some(0.5)), 1.0); // OpenAI Realtime
+        assert_eq!(live_rate(Some(2.0)), 2.0);
+        assert_eq!(live_rate(Some(30.0)), 4.0);
+        assert_eq!(live_rate(Some(0.0)), 1.0);
+        assert_eq!(live_rate(None), 1.0);
+    }
 
     #[test]
     fn an_app_out_of_sight_is_said_once_and_once_when_it_is_back() {
