@@ -633,7 +633,10 @@ impl WinInput {
     /// action and took the keyboard belongs to the task now.
     fn keys_go_to(&mut self, target: TargetBinding) -> Result<HWND, String> {
         let mut titled = on_screen(target);
-        titled.retain(|(h, _)| has_title_bar(*h) && is_active(*h));
+        titled.retain(|(h, _)| {
+            let menu = winlist::is_open_menu(&probe::class_name(probe::hwnd(*h)));
+            (menu || has_title_bar(*h)) && is_active(*h)
+        });
         for main in winlist::opened(&titled, &self.seen) {
             self.works_in(main);
         }
