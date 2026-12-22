@@ -24,6 +24,15 @@ pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) 
     stale
 }
 
+/// The exit code of a process that crashed: an error Windows ended it with
+/// (0xC0000005 for a bad memory access, 0xCFFFFFFF when it did not respond), an
+/// exception nobody caught (.NET 0xE0434352, C++ 0xE06D7363) or a failed check
+/// (0x80000003, as Chromium uses it). A console window that is closed gives
+/// 0xC000013A, and -1 is what programs and tools use themselves.
+pub fn is_crash(exit_code: u32) -> bool {
+    matches!(exit_code, 0x8000_0003 | 0xC000_0000..=0xEFFF_FFFF) && exit_code != 0xC000_013A
+}
+
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
 pub fn filetime(low: u32, high: u32) -> u64 {
@@ -817,6 +826,27 @@ mod shell_tests {
         let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    #[test]
+    fn a_crash_is_told_from_an_ordinary_end() {
+        for code in [
+            0xC000_0005,
+            0xC000_0409,
+            0xCFFF_FFFF,
+            0xE043_4352,
+            0xE06D_7363,
+            0x8000_0003,
+        ] {
+            assert!(super::is_crash(code), "{code:#x}");
+        }
+        // Closed, ended in Task Manager, its console window closed, -1, signed out.
+        for code in [0, 1, 0xC000_013A, u32::MAX, 0x4001_0004] {
+            assert!(!super::is_crash(code), "{code:#x}");
+        }
     }
 }
 

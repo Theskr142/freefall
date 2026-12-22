@@ -18,7 +18,7 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -89,6 +89,13 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     pid: 4242,
     start_time: 1,
 };
+/// The shared app is gone, often because the request closed it.
+const APP_CLOSED: &str = "The app you shared has closed.";
+const APP_CRASHED: &str = "The app you shared crashed, so the request may not be finished.";
+const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
+/// Once the app is gone the brain may still have an answer on the way, and a
+/// model takes a while for each turn. After this long without a word it has none.
+const LAST_WORD: Duration = Duration::from_secs(30);
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
@@ -322,16 +329,44 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+/// The line reached the app; `say` and `wait` do not. An app that quits inside
+/// its own Exit button never answers the press, so that comes back as a failed act.
+fn reached_the_app(r: &CommandResult) -> bool {
+    let nothing = |o: &serde_json::Value| matches!(o["via"].as_str(), Some("noop" | "dry-run"));
+    match &r.error {
+        None => r.ok && !r.observed.as_ref().is_some_and(nothing),
+        Some(e) => e.starts_with("uia: act:"),
+    }
+}
+
+/// How a run ends once nothing of the shared app is left to see. "Close
+/// Notepad" did what was asked, so after a line that reached the app this is
+/// no error; the lines above it say what was done. A crash always is one.
+fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
+    if c.app_crashed() {
+        return Err(APP_CRASHED.into());
+    }
+    if c.results.iter().any(reached_the_app) {
+        c.said.push(why.into());
+        return Ok(());
+    }
+    Err(why.into())
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
 /// huge `--seconds` never overflows an `Instant`.
+/// When the shared app is gone there are no more pictures, but the brain still
+/// gets to say what it found out and to end the task itself.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    // The app is gone, and when the brain last sent something since then.
+    let mut gone: Option<Duration> = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -345,9 +380,18 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        let heard = event.is_some();
         match event {
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
+                "done" => {
+                    // The brain cannot see a crash.
+                    if c.app_crashed() {
+                        c.said.push(APP_CRASHED.into());
+                    }
+                    return Ok(());
+                }
+                "stopped" if c.app_closed() => return end_without_app(c, APP_CLOSED),
+                "stopped" if c.app_hidden() => return end_without_app(c, APP_HIDDEN),
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
             },
@@ -362,10 +406,24 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+        if let Some(since) = &mut gone {
+            if heard {
+                *since = now;
+            } else if now.saturating_sub(*since) >= LAST_WORD {
+                break;
+            }
+        } else if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            let captured = c.capture_once();
+            if c.app_closed() {
+                gone = Some(now);
+            } else {
+                captured?;
+            }
             last_frame = elapsed();
         }
+    }
+    if gone.is_some() {
+        return end_without_app(c, APP_CLOSED);
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -373,6 +431,9 @@ fn wait_for_task<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::AxAction;
+    use crate::privacy::AxNode;
+    use crate::protocol::AxElement;
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
@@ -748,6 +809,179 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    /// Reads nothing of an app that has ended, as on Windows.
+    struct ExitedAx(std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u32, u64>>>);
+
+    impl crate::backend::Accessibility for ExitedAx {
+        fn tree(&mut self, target: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            match self.0.borrow().get(&target.pid) {
+                Some(_) => Ok(Vec::new()),
+                None => Err("uia: the target app exited".into()),
+            }
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            Err("uia: the target app exited".into())
+        }
+    }
+
+    /// One run in Background: the brain sends `lines` (`say`: what it says), one
+    /// after the other. Once they have run, `after` happens to the shared app.
+    /// Then the brain sends `later`: a state of the task, `say`, or `ask` for
+    /// the app's elements.
+    fn end_of_task(lines: &str, later: &str, after: fn(&fakes::FakeHandles)) -> (Result<(), String>, Vec<String>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (mut backends, h) = fakes::backends(Some(FAKE_TARGET));
+        backends.ax = Box::new(ExitedAx(h.alive.clone()));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let mut send = |kind, id, data| brain.send_text(encode(kind, Some("s_1"), 1.0, id, &data)).unwrap();
+        send(ev::SESSION_CREATED, 1, json!({"session": "s_1", "brain": "test"}));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        for (i, line) in (1..).zip(lines.lines()) {
+            // The brain sends what it says as an event and then as a line.
+            let mut line = line.to_string();
+            if let Some(text) = line.strip_prefix("say ") {
+                send("say", i * 10, json!({"text": text}));
+                line = format!("say {}", json!(text));
+            }
+            let cmd = json!({"cmd_id": format!("c_{i}"), "line": line, "mode": "background", "frame_seq": 1});
+            send(ev::COMMANDS, i * 10 + 1, json!({"cmds": [cmd]}));
+            while c.results.len() < i as usize {
+                c.pump(Duration::from_secs(2)).unwrap();
+            }
+            assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
+        }
+        after(&h);
+        c.capture_once().ok();
+        for (i, line) in (1000..).zip(later.lines()) {
+            match line.strip_prefix("say ") {
+                Some(text) => send("say", i, json!({"text": text})),
+                None if line == "ask" => send("ax.query", i, json!({"query_id": "ax_1"})),
+                None => send(
+                    ev::TASK_UPDATED,
+                    i,
+                    json!({"task_id": 1, "state": line, "title": "test"}),
+                ),
+            }
+        }
+        // Five seconds pass between two looks at the clock.
+        let budget = Duration::from_secs(200);
+        let mut now = Duration::ZERO;
+        let outcome = wait_for_task(&mut c, budget, || {
+            now += Duration::from_secs(5);
+            now
+        });
+        if h.alive.borrow().is_empty() && !later.ends_with("done") && !later.ends_with("stopped") {
+            assert!(now >= LAST_WORD && now < budget, "a silent brain: {now:?}");
+        }
+        (outcome, c.said.clone())
+    }
+
+    #[test]
+    fn a_request_that_closes_the_app_ends_without_an_error() {
+        let closed = |h: &fakes::FakeHandles| h.alive.borrow_mut().clear();
+        for state in ["", "active", "stopped"] {
+            let got = end_of_task("click 200 200", state, closed);
+            assert_eq!(got, (Ok(()), vec![APP_CLOSED.to_string()]), "{state:?}");
+            // Nothing was done yet: somebody else closed it, or it crashed.
+            for (lines, said) in [("", vec![]), ("say One moment.", vec!["One moment.".to_string()])] {
+                let got = end_of_task(lines, state, closed);
+                assert_eq!(got, (Err(APP_CLOSED.to_string()), said), "{state:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_brain_says_after_the_app_closed_is_not_lost() {
+        let closed = |h: &fakes::FakeHandles| h.alive.borrow_mut().clear();
+        let crashed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.crashed.set(true);
+        };
+        let later = "active\nsay One moment.\nask\nsay The total is 42 euros.\n";
+        let said = |end: &[&str]| -> Vec<String> {
+            let words = ["One moment.", "The total is 42 euros."];
+            words.iter().chain(end).map(|s| s.to_string()).collect()
+        };
+        for (state, after, outcome, end) in [
+            ("done", closed as fn(&fakes::FakeHandles), Ok(()), vec![]),
+            ("stopped", closed, Ok(()), vec![APP_CLOSED]),
+            ("", closed, Ok(()), vec![APP_CLOSED]),
+            ("done", crashed, Ok(()), vec![APP_CRASHED]),
+            ("stopped", crashed, Err(APP_CRASHED.to_string()), vec![]),
+        ] {
+            let got = end_of_task("click 200 200", &format!("{later}{state}"), after);
+            assert_eq!(got, (outcome, said(&end)), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_of_the_app_is_an_error_also_after_a_line_that_reached_it() {
+        let crashed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.crashed.set(true);
+        };
+        for state in ["", "active", "stopped"] {
+            for lines in ["", "click 200 200"] {
+                let got = end_of_task(lines, state, crashed);
+                assert_eq!(got, (Err(APP_CRASHED.to_string()), vec![]), "{state:?} {lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_out_of_sight_is_named_when_the_task_stops() {
+        let hidden = |h: &fakes::FakeHandles| h.hide.set(true);
+        let got = end_of_task("click 200 200", "stopped", hidden);
+        assert_eq!(got, (Ok(()), vec![APP_HIDDEN.to_string()]));
+        // It may come back, so only the brain ends the task.
+        assert_eq!(
+            end_of_task("click 200 200", "active", hidden).0,
+            Err(TASK_TIMEOUT.into())
+        );
+        assert_eq!(
+            end_of_task("click 200 200", "stopped", |_| {}).0,
+            Err("task stopped".into())
+        );
+    }
+
+    #[test]
+    fn a_press_that_ends_the_app_before_it_answers_counts_as_done() {
+        let result = |ok, error: &str| CommandResult {
+            cmd_id: "c_1".into(),
+            ok,
+            at: 1.0,
+            error: (!ok).then(|| error.to_string()),
+            observed: ok.then(|| serde_json::json!({ "via": error })),
+        };
+        assert!(reached_the_app(&result(true, "pid-events")));
+        for nothing in ["noop", "dry-run"] {
+            assert!(!reached_the_app(&result(true, nothing)), "{nothing}");
+        }
+        assert!(reached_the_app(&result(
+            false,
+            "uia: act: Catastrophic failure (0x8000FFFF)"
+        )));
+        for refused in [
+            "stale_target",
+            "off_target_window",
+            "bad_command: the field is read-only",
+        ] {
+            assert!(!reached_the_app(&result(false, refused)), "{refused}");
+        }
     }
 
     #[test]
