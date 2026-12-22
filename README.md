@@ -132,7 +132,7 @@ git clone https://github.com/walidboulanouar/freefall && cd freefall && make app
 
 Steps for you, in the Freefall window that opens:
 
-1. Pick a model and paste its key, or pick **Demo** (no key) or **Local** (Ollama on this Mac).
+1. Pick a model and paste its key, or pick **Demo** (no key) or **Local** (Ollama on this Mac). For Local, set the context length to 16k or more in Ollama's Settings: a large window with many buttons needs the room. It takes more graphics memory.
 2. Read what is sent and to whom, and accept.
 3. Turn on **Freefall** under System Settings > Privacy & Security > Screen & System Audio Recording, then Accessibility (on macOS 27.3 and later this page is called System & App Protection Override), then Microphone. After Screen Recording, choose **Quit & Reopen**.
 4. Hold the talk shortcut (⌃Space by default) and speak, or click the menu bar icon and type.
