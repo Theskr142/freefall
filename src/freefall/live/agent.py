@@ -77,6 +77,18 @@ Here you see and act on one app only, in the background; the user may be working
 - No shortcut with ctrl, alt or win works, so you cannot replace the text that is in a field: say so.
 - What opens in another app does not show."""
 
+# The Windows and Linux apps show words and draw nothing.
+WORDS_ONLY = """- Nothing can be drawn or pointed at on this computer. The user reads your replies as text, and your voice may be off. To show where something is, name it exactly as it is written on the screen and say where it is ("Export, at the top right").
+"""
+# How much of a text is shown: the Mac has a small bubble, the others print
+# whole lines.
+SPOKEN_CHARS, SAY_CHARS, WORDS_CHARS = 400, 300, 4000
+
+
+def without_drawing(prompt: str) -> str:
+    return prompt[: prompt.index("- draw(lines)")] + WORDS_ONLY + prompt[prompt.index("- task(op, text)") :]
+
+
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # Agent voice counts as still playing this long after its estimated end:
@@ -433,10 +445,6 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
-# Only the last 400 characters reach the client. The trace needs just the last 200.
-TRANSCRIPT_CHARS = 400
-
-
 def named_target(found: Found) -> dict:
     """What a found target is called, as an element for the safety check. One
     found on the picture has only the words it was looked for with."""
@@ -491,6 +499,8 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        shows_words = getattr(session, "platform", None) in ("windows", "linux")
+        self.words_only = shows_words and "draw" not in getattr(session, "capabilities", ())
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -535,7 +545,10 @@ class LiveAgent:
     async def start(self) -> None:
         platform = resolve_platform(getattr(self.s, "platform", None))
         one_app = getattr(self.s, "mode", "") == "background" and platform in ("windows", "linux")
-        await self.backend.connect(live_prompt(platform) + (ONE_APP if one_app else ""), TOOLS)
+        prompt, tools = live_prompt(platform), TOOLS
+        if self.words_only:
+            prompt, tools = without_drawing(prompt), [t for t in TOOLS if t.name != "draw"]
+        await self.backend.connect(prompt + (ONE_APP if one_app else ""), tools)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -724,9 +737,18 @@ class LiveAgent:
             if ev.kind != "error":
                 why = ""
 
+    def _kept(self, text: str) -> str:
+        """As much of a growing text as can still be shown."""
+        return text[:WORDS_CHARS] if self.words_only else text[-SPOKEN_CHARS:]
+
     def _clear_reply(self) -> None:
         self.agent_text = ""
         self._reply_has_text = False
+
+    def _shown(self, text: str, final: bool) -> str:
+        """The end of what was said so far. All of it once it is final, where
+        it is printed as a line."""
+        return text[:WORDS_CHARS] if final and self.words_only else text[-SPOKEN_CHARS:]
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
@@ -767,19 +789,20 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (ev.text if ev.final else self.user_text + ev.text)[-TRANSCRIPT_CHARS:]
-            self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text, final=ev.final)
+            text = self._kept(ev.text if ev.final else self.user_text + ev.text)
+            self.user_text = "" if ev.final else text  # a final one is whole: the next words are new
+            self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
+            await s.emit("live.transcript", role="user", text=self._shown(text, ev.final), final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
-            self.agent_text = (self.agent_text + ev.text)[-TRANSCRIPT_CHARS:]
+            self.agent_text = self._kept(self.agent_text + ev.text)
             # The last non-space character can scroll out of the window before turn_complete.
             if not self._reply_has_text and ev.text and not ev.text.isspace():
                 self._reply_has_text = True
-            await s.emit("live.transcript", role="agent", text=self.agent_text, final=False)
+            await s.emit("live.transcript", role="agent", text=self._shown(self.agent_text, False), final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
@@ -800,10 +823,12 @@ class LiveAgent:
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
-        elif ev.kind == "turn_complete":
+        elif ev.kind == "turn_complete" or ev.kind == "answer_complete" and self.words_only and not self.speak:
+            # Without the voice there is nothing left to wait for, or to talk
+            # over, once the answer is whole.
             if self._reply_has_text:
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)
+                await s.emit("live.transcript", role="agent", text=self._shown(self.agent_text, True), final=True)
             self._clear_reply()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
@@ -1380,7 +1405,10 @@ class LiveAgent:
         return {"ok": True, "answer": "yes" if p > 0.5 else "no", "probability": p if rounded == 0.5 else rounded}
 
     async def tool_say(self, text: str = "") -> dict:
-        await self.s.emit("say", text=text[:300])
+        room = WORDS_CHARS if self.words_only else SAY_CHARS
+        await self.s.emit("say", text=text[:room])
+        if len(text) > room:
+            return {"ok": True, "note": f"only the first {room} characters are shown"}
         return {"ok": True}
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
