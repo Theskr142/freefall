@@ -136,6 +136,10 @@ TOOLS = [
     ),
 ]
 
+# How long after an action `check` waits for a screen that has not moved yet.
+SLOW_APP_S = 6.0
+# A client sends a picture every second, also when nothing moves.
+PICTURE_GAP_S = 2.5
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
 REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
@@ -1159,14 +1163,42 @@ class LiveAgent:
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
-        if self.act_lock.locked() or self.last_act_t is not None:
-            # A backend can send act and check together. Wait for the action
-            # to finish without holding the action lock while the screen catches up.
-            def ready(f: Frame) -> bool:
-                return not self.act_lock.locked() and (self.last_act_t is None or f.t > self.last_act_t + 0.15)
-
-            if await self.s.ring.wait_for(ready, timeout=1.2) is None:
+        # A backend can send act and check together: the action ends first.
+        while True:
+            async with self.act_lock:
+                pass
+            if self.last_act_t is None:
+                break
+            # Then a frame taken after it. The lock is free while the screen catches up.
+            acted = self.last_act_t
+            if await self.s.ring.wait_for(
+                lambda f: not self.act_lock.locked() and f.t > self.last_act_t + 0.15, timeout=1.2
+            ):
+                break
+            if not self.act_lock.locked() and self.last_act_t == acted:
                 return {"ok": False, "error": "no fresh screen frame after the action"}
+        out = await self._ask_check(question)
+        if out.get("answer") != "no" or self.last_act_t is None:
+            return out
+        now = self.s.clock.now()
+        soon = now - self.last_act_t < SLOW_APP_S
+        # A task's input after Live's own is not "your action".
+        times = getattr(self.s, "action_times", None)
+        since = min(times[-1]["decided_t"], self.last_act_t) if times else self.last_act_t
+        if (self.s.ring.last_changed_t or 0) <= since:
+            # Nothing moved since the input went out: the app may only be slow,
+            # and a model that hears "no" sends the message again.
+            left = max(0.0, self.last_act_t + SLOW_APP_S - now)
+            if await self.s.ring.wait_for(lambda f: f.changed and f.t > since, timeout=left):
+                out = await self._ask_check(question)
+            elif self.s.clock.now() - self.s.ring.newest().t < PICTURE_GAP_S:
+                return {**out, "note": "the screen has not changed since your action"}
+        if soon and out.get("answer") == "no":
+            # Typed text or a pressed button moved it, not yet the app's answer.
+            out["note"] = "the app may still be working: check again before you repeat an action"
+        return out
+
+    async def _ask_check(self, question: str) -> dict:
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}

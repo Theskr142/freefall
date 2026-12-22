@@ -663,6 +663,128 @@ def test_live_check_uses_the_newest_frame_when_it_overlaps_an_action(check_agent
     asyncio.run(run())
 
 
+OLD, NEW = b"before", b"after"
+STILL = "the screen has not changed since your action"
+SOON = "the app may still be working: check again before you repeat an action"
+
+
+def no(**note):
+    return {"ok": True, "answer": "no", "probability": 0.1, **note}
+
+
+@pytest.mark.parametrize(
+    "shown,want,asked",
+    [
+        # "Was it sent?" right after the click, in an app that needs a moment.
+        ("late", {"ok": True, "answer": "yes", "probability": 0.9}, 2),
+        ("never", no(note=STILL), 1),
+        # Typed text or a pressed button moved it first: no wait, but no "sent again" either.
+        ("something else", no(note=SOON), 1),
+        ("late, something else", no(note=SOON), 2),
+        # Controls: a yes, and a no long after the action.
+        ("at once", {"ok": True, "answer": "yes", "probability": 0.9}, 1),
+        ("long ago", no(), 1),
+    ],
+)
+def test_live_check_gives_a_slow_app_time_before_it_says_no(check_agent, monkeypatch, shown, want, asked):
+    from freefall.decide import Answer
+
+    monkeypatch.setattr("freefall.live.agent.SLOW_APP_S", 5 if shown.startswith("late") else 0.1, raising=False)
+
+    async def decide(questions, images):
+        return [Answer("check", "predicate", probability=0.9 if images[0].jpeg == NEW else 0.1)]
+
+    async def run():
+        agent, ring = check_agent, check_agent.s.ring
+        agent.decider.decide = AsyncMock(side_effect=decide)
+        agent.last_act_t = 1.0
+        # The input went out at 0.9. The app may answer before the client does.
+        agent.s.action_times.append({"decided_t": 0.9})
+        ring.push(Frame(OLD, 16, 16, 0.8))
+        if shown in ("at once", "something else", "long ago"):
+            ring.push(Frame(NEW if shown == "at once" else b"a tooltip", 16, 16, 0.95))
+        ring.push(Frame(ring.newest().jpeg, 16, 16, 1.2, changed=False))
+        if shown == "long ago":
+            agent.s.clock.now = lambda: 9.0
+        check = asyncio.create_task(agent.tool_check("Was it sent?"))
+        if shown.startswith("late"):
+            while not agent.metrics.decisions:
+                await asyncio.sleep(0)
+            ring.push(Frame(OLD, 16, 16, 2.2, changed=False))  # a repeat is no answer
+            await asyncio.sleep(0.02)
+            assert not check.done()
+            ring.push(Frame(NEW if shown == "late" else b"a tooltip", 16, 16, 2.6))
+        assert await asyncio.wait_for(check, 2) == want
+        assert agent.metrics.decisions == asked
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("why", ["pictures stopped", "a task acted later"])
+def test_live_check_does_not_say_unchanged_when_it_cannot_know(check_agent, monkeypatch, why):
+    from freefall.decide import Answer
+
+    monkeypatch.setattr("freefall.live.agent.SLOW_APP_S", 0.1, raising=False)
+
+    async def run():
+        agent, ring = check_agent, check_agent.s.ring
+        agent.decider.decide = AsyncMock(return_value=[Answer("check", "predicate", probability=0.1)])
+        agent.last_act_t = 1.0
+        agent.s.action_times.append({"decided_t": 0.9})
+        ring.push(Frame(OLD, 16, 16, 0.8))
+        if why == "pictures stopped":
+            ring.push(Frame(OLD, 16, 16, 1.2, changed=False))
+            times = iter([1.05])  # then the wait, with nothing coming in
+            agent.s.clock.now = lambda: next(times, 7.0)
+            assert await agent.tool_check() == no(note=SOON)
+        else:  # the screen moved after Live's own action, not after the task's
+            ring.push(Frame(NEW, 16, 16, 1.2))
+            ring.push(Frame(NEW, 16, 16, 5.05, changed=False))
+            agent.s.action_times.append({"decided_t": 5.0})
+            agent.s.clock.now = lambda: 5.1
+            assert await agent.tool_check() == no()
+
+    asyncio.run(run())
+
+
+def test_live_check_gives_the_next_action_its_own_time_for_a_picture(check_agent):
+    async def run():
+        agent, ring = check_agent, check_agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, 0.5))
+        agent.last_act_t = 1.0
+        wait_for, waits = ring.wait_for, []
+
+        async def wait(predicate, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                agent.last_act_t = 2.0  # another action began and ended meanwhile
+                return None
+            ring.push(Frame(jpeg(16, 16), 16, 16, 2.3))
+            return await wait_for(predicate, timeout=0)
+
+        ring.wait_for = wait
+        assert (await agent.tool_check())["answer"] == "yes" and waits == [1.2, 1.2]
+
+    asyncio.run(run())
+
+
+def test_live_check_sent_with_a_long_action_waits_for_its_end(check_agent):
+    async def run():
+        agent, ring = check_agent, check_agent.s.ring
+        ring.push(Frame(jpeg(16, 16), 16, 16, 0.5))
+        wait_for = ring.wait_for
+        ring.wait_for = lambda predicate, timeout: wait_for(predicate, timeout=0.05)
+        async with agent.act_lock:  # the action, longer than the wait for a picture
+            check = asyncio.create_task(agent.tool_check())
+            await asyncio.sleep(0.2)
+            assert not check.done()
+            agent.last_act_t = 1.0
+            ring.push(Frame(jpeg(16, 16), 16, 16, 1.3))
+        assert (await check)["answer"] == "yes"
+
+    asyncio.run(run())
+
+
 def test_act_rejects_raw_coordinates_and_unknown_refs():
     async def run():
         s, _ = local_session()
