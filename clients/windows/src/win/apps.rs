@@ -61,7 +61,7 @@ fn with_app<T: Send + 'static>(
     job: impl FnOnce(&StartApp, &IShellItem2) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Before anything is read: most refusals need no Start menu.
-    apps::allowed_name(asked, added).map_err(|r| r.to_string())?;
+    apps::app_name(asked).map_err(|r| r.to_string())?;
     if elevated {
         return Err(
             "open_failed: Freefall runs as administrator and would hand that on to the app. \

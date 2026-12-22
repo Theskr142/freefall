@@ -60,10 +60,7 @@ pub fn run(
     start_menu: &dyn StartMenu,
     ask: impl FnOnce(&str) -> Option<bool>,
 ) -> Result<String, String> {
-    if apps::allowed_name(name, added) == Err(Refusal::NotListed) {
-        return Err(not_listed());
-    }
-    let shown = start_menu.look_up(name, added)?;
+    let shown = start_menu.look_up(name, added).map_err(how_to_add)?;
     match ask(&format!("Open {shown} from the Start menu?")) {
         Some(true) => {}
         Some(false) => return Err("nothing opened: you did not say yes".into()),
@@ -77,7 +74,11 @@ pub fn run(
     Ok(format!("Opened {shown}."))
 }
 
-fn not_listed() -> String {
+/// What to do about an app that is not on the list; other notes as they are.
+fn how_to_add(note: String) -> String {
+    if note != Refusal::NotListed.to_string() {
+        return note;
+    }
     format!(
         "Freefall opens everyday apps, and this one is not on its list. To add it, write its Start menu name \
          on a line of its own in {}",
@@ -155,12 +156,9 @@ fn for_guide(
         } else {
             NotOpened::Refused
         };
-        (why, note)
+        (why, how_to_add(note))
     };
-    apps::allowed_name(name, added).map_err(|why| {
-        let listed = why != Refusal::NotListed;
-        (NotOpened::Refused, if listed { why.to_string() } else { not_listed() })
-    })?;
+    apps::app_name(name).map_err(|why| (NotOpened::Refused, why.to_string()))?;
     let shown = start_menu.look_up(name, added).map_err(failed)?;
     let question = format!(
         "Open {shown} from the Start menu?\n\nGuide can open an app you agree to. It never clicks or types: you do that."
@@ -223,10 +221,12 @@ mod tests {
     }
 
     impl StartMenu for Fake {
-        fn look_up(&self, name: &str, _: &[String]) -> Result<String, String> {
+        fn look_up(&self, name: &str, added: &[String]) -> Result<String, String> {
+            apps::app_name(name).map_err(|why| why.to_string())?;
             match name {
                 "edge" => Ok("Microsoft Edge".into()),
-                "Paint.NET" => Ok(name.into()),
+                "Paint.NET" if added.iter().any(|a| a == name) => Ok(name.into()),
+                "Paint.NET" => Err(Refusal::NotListed.to_string()),
                 _ => Err(Refusal::NotFound.to_string()),
             }
         }

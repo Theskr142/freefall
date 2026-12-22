@@ -90,8 +90,10 @@ freefall-windows --open Calculator
 ```
 
 It knows everyday apps such as Calculator, Notepad, Edge, Chrome, Word and
-Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. To add an
-app, write its Start menu name on a line of its own in
+Spotify. Use the exact Start menu name; `Edge` and `Calc` work too. On a
+Windows in another language, the apps that come with it open by their name
+there and by their English one (`Rechner` or `Calculator`). To add an app,
+write its Start menu name on a line of its own in
 `%USERPROFILE%\.freefall\open-apps.txt`. Command lines, system tools and File
 Explorer do not open, even when they are in that file. Nothing opens while
 Freefall runs as administrator, because the app would get the same rights.
