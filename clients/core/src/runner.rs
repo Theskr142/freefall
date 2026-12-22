@@ -168,8 +168,11 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 };
 /// The shared app is gone, often because the request closed it.
 const APP_CLOSED: &str = "The app you shared has closed.";
-const APP_CRASHED: &str = "The app you shared crashed, so the request is not finished.";
+const APP_CRASHED: &str = "The app you shared crashed, so the request may not be finished.";
 const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
+/// Once the app is gone the brain may still have an answer on the way, and a
+/// model takes a while for each turn. After this long without a word it has none.
+const LAST_WORD: Duration = Duration::from_secs(30);
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// This much sound missing between two reads of the Live microphone is told.
 const MISSED: Duration = Duration::from_millis(300);
@@ -1015,6 +1018,8 @@ fn wait_for_task<T: Transport>(
         }
     };
     let mut sight = Sight::default();
+    // The app is gone, and when the brain last sent something since then.
+    let mut gone: Option<Duration> = None;
     let mut title = String::new();
     let mut label = String::new();
     loop {
@@ -1035,7 +1040,10 @@ fn wait_for_task<T: Transport>(
                 .min(regular.saturating_add(REPAINT))
                 .max(last_frame.map_or(Duration::ZERO, |t| t.saturating_add(REPAINT)))
         };
-        let timeout = remaining.min(due(response).saturating_sub(now));
+        let timeout = match gone {
+            Some(_) => remaining,
+            None => remaining.min(due(response).saturating_sub(now)),
+        };
         let event = c.pump_while(timeout.min(Duration::from_millis(100)), || elapsed() < budget)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
@@ -1076,12 +1084,24 @@ fn wait_for_task<T: Transport>(
                 }
                 _ => {}
             }
+            // The brain cannot see a crash.
+            if outcome.is_ok() && c.app_crashed() {
+                c.said.push(APP_CRASHED.into());
+            }
             return outcome;
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
         if now >= budget {
             break;
+        }
+        if let Some(since) = &mut gone {
+            if event.is_some() {
+                *since = now;
+            } else if now.saturating_sub(*since) >= LAST_WORD {
+                break;
+            }
+            continue;
         }
         let actions = c.take_background_actions();
         if actions != 0 {
@@ -1101,7 +1121,10 @@ fn wait_for_task<T: Transport>(
             }
             let captured = c.capture_once();
             if c.app_closed() {
-                return end_without_app(c, APP_CLOSED);
+                // No more pictures, but the brain may still say what it found
+                // out and end the task itself.
+                gone = Some(now);
+                continue;
             }
             captured?;
             // A regular capture may have preceded the last action's repaint.
@@ -1112,6 +1135,9 @@ fn wait_for_task<T: Transport>(
                 regular = sent.saturating_add(PERIOD);
             }
         }
+    }
+    if gone.is_some() {
+        return end_without_app(c, APP_CLOSED);
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -1717,8 +1743,9 @@ mod tests {
     }
 
     /// One run in Background: the brain sends `line` (`say`: what it says; more
-    /// lines with a line break between), then `notes` with `state`. `after`
-    /// happens to the shared app once the lines have run.
+    /// lines with a line break between), then `notes` with `state`, which may
+    /// have `say` and `click` lines in front. `after` happens to the shared app once the
+    /// lines have run.
     fn end_of_task(
         lines: &str,
         state: &str,
@@ -1757,25 +1784,42 @@ mod tests {
             }
             let cmd = json!({"cmd_id": format!("c_{i}"), "line": line, "mode": "background", "frame_seq": 1});
             send(ev::COMMANDS, i * 10 + 1, json!({"cmds": [cmd]}));
-            c.pump(Duration::from_secs(1)).unwrap();
+            let before = c.results.len();
+            while c.results.len() == before {
+                c.pump(Duration::from_secs(2)).unwrap();
+            }
             assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
         }
         after(&h);
         c.capture_once().ok();
-        if !state.is_empty() {
-            let task = json!({"task_id": 1, "state": state, "title": "test", "notes": notes});
-            send(ev::TASK_UPDATED, 1000, task);
+        for (i, line) in (1000..).zip(state.lines()) {
+            match line.strip_prefix("say ") {
+                Some(text) => send("say", i, json!({"text": text})),
+                None if line.starts_with("click") => {
+                    let cmd = json!({"cmd_id": "late", "line": line, "mode": "background", "frame_seq": 1});
+                    send(ev::COMMANDS, i, json!({"cmds": [cmd]}));
+                }
+                None => send(
+                    ev::TASK_UPDATED,
+                    i,
+                    json!({"task_id": 1, "state": line, "title": "test", "notes": notes}),
+                ),
+            }
         }
-        let budget = Duration::from_secs(9);
-        let mut clock = (0..90).map(|n| Duration::from_millis(n * 100));
-        let outcome = wait_for_task(
-            &mut c,
-            "test",
-            budget,
-            || clock.next().unwrap_or(budget),
-            &mut |_| {},
-            false,
-        );
+        // Five seconds pass between two looks at the clock.
+        let budget = Duration::from_secs(200);
+        let mut now = Duration::ZERO;
+        let clock = || {
+            now += Duration::from_secs(5);
+            now
+        };
+        let outcome = wait_for_task(&mut c, "test", budget, clock, &mut |_| {}, false);
+        if h.alive.borrow().is_empty() && !state.ends_with("done") && !state.ends_with("stopped") {
+            assert!(now >= LAST_WORD && now < budget, "a silent brain: {now:?}");
+        }
+        if h.alive.borrow().is_empty() {
+            assert_eq!(c.frames_held(), None, "nobody can bring its window back");
+        }
         // What `report` prints as "say: ".
         (outcome, c.said.clone())
     }
@@ -1788,13 +1832,42 @@ mod tests {
             let got = end_of_task("click 200 200", state, none.clone(), closed);
             assert_eq!(got, (Ok(()), vec![APP_CLOSED.to_string()]), "{state:?}");
             // Nothing was done yet: somebody else closed it, or it crashed.
-            for (lines, said) in [
-                ("", vec![]),
-                ("wait 1\nsay One moment.", vec!["One moment.".to_string()]),
-            ] {
+            for (lines, said) in [("", vec![]), ("say One moment.", vec!["One moment.".to_string()])] {
                 let got = end_of_task(lines, state, none.clone(), closed);
                 assert_eq!(got, (Err(APP_CLOSED.to_string()), said), "{state:?}");
             }
+        }
+    }
+
+    #[test]
+    fn what_the_brain_says_after_the_app_closed_is_not_lost() {
+        let closed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.hide.set(true);
+        };
+        let crashed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.crashed.set(true);
+        };
+        let later = "active\nsay One moment.\nclick 200 200\nsay The total is 42 euros.\n";
+        let said = |end: &[&str]| -> Vec<String> {
+            let words = ["One moment.", "The total is 42 euros."];
+            words.iter().chain(end).map(|s| s.to_string()).collect()
+        };
+        for (state, after, outcome, end) in [
+            ("done", closed as fn(&fakes::FakeHandles), Ok(()), vec![]),
+            ("stopped", closed, Ok(()), vec![APP_CLOSED]),
+            ("", closed, Ok(()), vec![APP_CLOSED]),
+            ("done", crashed, Ok(()), vec![APP_CRASHED]),
+            ("stopped", crashed, Err(APP_CRASHED.to_string()), vec![]),
+        ] {
+            let got = end_of_task(
+                "click 200 200",
+                &format!("{later}{state}"),
+                serde_json::Value::Null,
+                after,
+            );
+            assert_eq!(got, (outcome, said(&end)), "{state:?}");
         }
     }
 

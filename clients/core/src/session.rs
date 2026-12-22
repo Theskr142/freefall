@@ -572,6 +572,9 @@ impl<T: Transport> Client<T> {
             return Ok(());
         };
         let windows = self.b.capture.windows();
+        if self.app_closed() {
+            return Err("off_target_window".into()); // no window to wait for
+        }
         match privacy::out_of_sight(&self.cfg.scope, bounds, &windows) {
             None => Ok(()),
             why => {
