@@ -634,13 +634,11 @@ class Session:
         computer or not at all, and never push to talk."""
         if "voice.answer" not in self.capabilities:
             raise ValueError("confirm.listen needs the voice.answer capability")
-        if self.live is not None:
-            return  # Live has the microphone
         self.close_ear()
         self.drop_audio()
         self.ear_open = True
-        if self.question is None or self.question[0] != key:
-            return  # it closed meanwhile: what the microphone still sends is dropped
+        if self.question is None or self.question[0] != key or self.live is not None:
+            return  # it closed meanwhile, or Live is on: what comes after that is dropped
         local = voice_stays_local(self.cfg) or split_spec(self.cfg.stt)[0] == "fake"
         spec = self.cfg.stt if local else local_speech.downloaded()
         if spec is None:
