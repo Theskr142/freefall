@@ -288,11 +288,11 @@ def app_run(monkeypatch, clicks, answer, mode="background"):
 def test_lines_after_a_click_the_client_refused_did_not_run(monkeypatch, clicks):
     """The client refuses the first click (no_target_app, nothing posted) and
     the app's brain drops the turn's other clicks unsent: none of them ran, so
-    the stop after three prose turns says nothing ran."""
+    this turn and two prose turns are three in a row in which nothing ran."""
     error, turns = app_run(monkeypatch, clicks, lambda ws, c: refuse(ws, c, "no_target_app"))
-    assert error["code"] == "stuck" and turns == 1 + REFUSED_TURNS_LIMIT
+    assert error["code"] == "stuck" and turns == REFUSED_TURNS_LIMIT
     assert "after earlier desktop actions ran" not in error["message"]
-    assert error["message"].endswith("so nothing ran on the desktop (only text, or lines it does not accept)")
+    assert error["message"].endswith("was refused or could not be read, so nothing ran on the desktop")
 
 
 def test_a_click_the_client_took_did_run(monkeypatch):
