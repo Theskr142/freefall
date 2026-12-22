@@ -159,7 +159,15 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
 
 
-def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatch):
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode",
+        # A click by position in an app that ignores mouse messages (Settings on Windows).
+        "background_click: this app ignores mouse messages in Background mode and there is no control at that point",
+    ],
+)
+def test_background_refusals_reach_the_planner_with_their_reason(monkeypatch, refusal):
     # #747: the Windows and Linux clients refuse a focus line (or a press on a
     # text field) in Background mode, since focusing would pull the app to the
     # front (clients/core/tests/session_fake.rs checks which lines). Nothing was
@@ -168,7 +176,6 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     as_brain_host(monkeypatch, "windows")
     seen = []
     planner(monkeypatch, [["click 10 10"], ['done "typed"']], seen)
-    refusal = "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode"
 
     async def run():
         async with client("background", platform="windows") as (ws, s):
@@ -185,8 +192,9 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
 
     asyncio.run(run())
     feedback = seen[1][1]
-    assert "click 10 10 did not run (background_focus)" in feedback
-    assert RECOVERY_HINTS["background_focus"] in feedback
+    code = refusal.split(":")[0]
+    assert f"click 10 10 did not run ({code})" in feedback
+    assert RECOVERY_HINTS[code] in feedback
 
 
 def test_linux_background_is_told_it_is_element_only_and_a_refused_click_is_feedback(monkeypatch):

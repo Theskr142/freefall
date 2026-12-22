@@ -17,23 +17,25 @@
 use freefall_client_core::backend::{Accessibility, AxAction, NOT_RESPONDING};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow, GetWindowThreadProcessId};
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::probe;
+use crate::surface::{self, Axis, Gesture};
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -53,6 +55,9 @@ const _: () = {
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
     assert!(UIA_NativeWindowHandlePropertyId.0 == property::NATIVE_WINDOW_HANDLE);
 };
+
+/// How far around its chosen entry a closed drop-down is looked for.
+const CLOSED_LIST_DEPTH: usize = 4;
 
 /// How long a press waits for a slow click; the brain gives a command 30 s.
 const CLICK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -418,6 +423,51 @@ impl WinAx {
     }
 }
 
+/// Do one chosen action on a live element of the bound target. A press that
+/// gets no answer may still happen: the error says so, and nobody presses twice.
+/// `adds`: the text goes in beside what the field holds.
+unsafe fn perform(live: &IUIAutomationElement, act: &UiaAct, slider: bool, adds: bool) -> Result<(), String> {
+    // SAFETY: pattern calls on a live element; the caller checked whose it is.
+    unsafe {
+        match act {
+            UiaAct::Invoke => live
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|p| p.Invoke()),
+            UiaAct::Toggle => live
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .and_then(|p| p.Toggle()),
+            UiaAct::Select => live
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .and_then(|p| p.Select()),
+            UiaAct::Expand => live
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.Expand()),
+            UiaAct::Collapse => live
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.Collapse()),
+            UiaAct::DefaultAction => live
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                .and_then(|p| p.DoDefaultAction()),
+            UiaAct::Focus => live.SetFocus(),
+            UiaAct::SetRange(n) => return set_range(live, *n, slider),
+            UiaAct::SetValue(v) => live
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+        }
+    }
+    .map_err(|e| match act {
+        // It may still happen. A number or a whole text set twice does no
+        // harm; text put in a second time, or a second press, does.
+        UiaAct::Focus | UiaAct::SetRange(_) if timed_out(&e) => NOT_RESPONDING.into(),
+        UiaAct::SetValue(_) if timed_out(&e) && !adds => NOT_RESPONDING.into(),
+        UiaAct::SetValue(_) if timed_out(&e) => {
+            "text sent, effect unknown: the app has not answered for 20 seconds".into()
+        }
+        _ if timed_out(&e) => "click sent, effect unknown: the app has not answered for 20 seconds".into(),
+        _ => err("act")(e),
+    })
+}
+
 fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     let r = e.rect;
     e.rect = uia::frame_rect([r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64], region, frame);
@@ -538,53 +588,195 @@ impl Accessibility for WinAx {
         {
             return clicked.map(|()| act.via());
         }
-        // SAFETY: pattern calls on a live element of the bound target.
+        let adds = matches!(action, AxAction::Insert(_));
+        // SAFETY: a live element of the bound target.
+        unsafe { perform(&live, &act, e.control_type == uia::control::SLIDER, adds) }?;
+        Ok(act.via())
+    }
+}
+
+/// `[left, top, width, height]` in screen pixels.
+fn rect_of(e: &IUIAutomationElement) -> Option<[f64; 4]> {
+    // SAFETY: a plain read on a live element.
+    let r = unsafe { e.CurrentBoundingRectangle() }.ok()?;
+    Some([r.left, r.top, r.right - r.left, r.bottom - r.top].map(f64::from))
+}
+
+/// The element at a screen point and the ones around it, for a click or a
+/// scroll by position where posted messages do nothing ([`crate::surface`]).
+pub struct AtPoint {
+    uia: IUIAutomation,
+    walker: IUIAutomationTreeWalker,
+}
+
+impl AtPoint {
+    pub fn new() -> Result<AtPoint, String> {
+        // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
-            match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
-                UiaAct::Toggle => live
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.Toggle()),
-                UiaAct::Select => live
-                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    .and_then(|p| p.Select()),
-                UiaAct::Expand => live
-                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                    .and_then(|p| p.Expand()),
-                UiaAct::DefaultAction => live
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|p| p.DoDefaultAction()),
-                UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetRange(n) => {
-                    return set_range(&live, *n, e.control_type == uia::control::SLIDER).map(|()| act.via());
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation8"))?;
+            // By default an action gives its app the keyboard, which brings
+            // the app to the front. Background mode never does that (#747).
+            uia.cast::<IUIAutomation2>()
+                .and_then(|u| u.SetAutoSetFocus(false))
+                .map_err(err("SetAutoSetFocus"))?;
+            let walker = uia.ControlViewWalker().map_err(err("walker"))?;
+            Ok(AtPoint { uia, walker })
+        }
+    }
+
+    /// Do the gesture through the control at its point. None: this surface
+    /// takes posted messages, or says nothing to UI Automation. `window` is
+    /// the target's window at the point, checked by the caller.
+    pub fn act(&self, gesture: Gesture, window: HWND, target: TargetBinding) -> Result<Option<&'static str>, String> {
+        let (x, y) = gesture.point();
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        // SAFETY: plain reads on this thread's UIA client and live elements.
+        unsafe {
+            let Ok(innermost) = self.uia.ElementFromPoint(point) else {
+                return Ok(None);
+            };
+            if innermost.CurrentProcessId().unwrap_or(0) as u32 != target.pid {
+                // Another app is on top there. What the app itself has on top,
+                // a page or an open list over it, cannot be told from outside.
+                return if surface::ignores_messages(&probe::class_name(window)) {
+                    Err(surface::refused("another window covers that point"))
+                } else {
+                    Ok(None)
+                };
+            }
+            if !innermost.CurrentFrameworkId().is_ok_and(|f| f == surface::FRAMEWORK) {
+                return Ok(None);
+            }
+            let mut next = Some(innermost);
+            for _ in 0..uia::MAX_DEPTH {
+                let Some(e) = next else { break };
+                if e.CurrentProcessId().unwrap_or(0) as u32 != target.pid {
+                    break; // the frame host around a Store app
                 }
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                let Some(rect) = rect_of(&e).filter(|r| surface::covers(*r, point.x as f64, point.y as f64)) else {
+                    break; // the elements around it are not under the point
+                };
+                let done = match gesture {
+                    Gesture::Click { .. } if self.shows_in_closed_list(&e) => None,
+                    Gesture::Click { .. } => self.click(&e)?,
+                    Gesture::Scroll { dx, dy, .. } => Self::scroll(&e, rect, dx, dy)?,
+                    Gesture::Other { .. } => {
+                        return Err(surface::refused(
+                            "only a plain left click or a scroll works by position there",
+                        ));
+                    }
+                };
+                if done.is_some() {
+                    return Ok(done);
+                }
+                next = self.walker.GetParentElement(&e).ok();
             }
         }
-        .map_err(|e| match &act {
-            // It may still happen. A number or a whole text set twice does no
-            // harm; text put in a second time, or a second press, does.
-            UiaAct::Focus | UiaAct::SetRange(_) if timed_out(&e) => NOT_RESPONDING.into(),
-            UiaAct::SetValue(_) if timed_out(&e) && !matches!(action, AxAction::Insert(_)) => NOT_RESPONDING.into(),
-            UiaAct::SetValue(_) if timed_out(&e) => {
-                "text sent, effect unknown: the app has not answered for 20 seconds".into()
+        Err(surface::refused(match gesture {
+            Gesture::Scroll { .. } => "nothing at that point scrolls that way",
+            _ => "there is no control at that point",
+        }))
+    }
+
+    /// The entry a closed drop-down shows as its choice. A click there is for
+    /// the drop-down around it: choosing the entry again would do nothing.
+    unsafe fn shows_in_closed_list(&self, e: &IUIAutomationElement) -> bool {
+        // SAFETY: plain reads on live elements.
+        unsafe {
+            if !e.CurrentControlType().is_ok_and(|c| c.0 == uia::control::LIST_ITEM) {
+                return false;
             }
-            _ if timed_out(&e) => "click sent, effect unknown: the app has not answered for 20 seconds".into(),
-            _ => err("act")(e),
-        })?;
-        Ok(act.via())
+            let around = std::iter::successors(self.walker.GetParentElement(e).ok(), |e| {
+                self.walker.GetParentElement(e).ok()
+            });
+            let list = around
+                .take(CLOSED_LIST_DEPTH)
+                .find(|e| e.CurrentControlType().is_ok_and(|c| c.0 == uia::control::COMBO_BOX));
+            list.is_some_and(|list| !Self::expanded(&list))
+        }
+    }
+
+    unsafe fn expanded(e: &IUIAutomationElement) -> bool {
+        // SAFETY: a plain read on a live element.
+        unsafe {
+            e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.CurrentExpandCollapseState())
+                .is_ok_and(|s| s == ExpandCollapseState_Expanded)
+        }
+    }
+
+    /// None: not a control, look at the element around it.
+    unsafe fn click(&self, e: &IUIAutomationElement) -> Result<Option<&'static str>, String> {
+        // SAFETY: reads and one pattern call on a live element of the target.
+        unsafe {
+            let control_type = e.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            if !surface::is_control(control_type) {
+                return Ok(None);
+            }
+            // Also a button inside a password field: it can show the password.
+            let around = std::iter::successors(self.walker.GetParentElement(e).ok(), |e| {
+                self.walker.GetParentElement(e).ok()
+            });
+            let in_password = around
+                .take(uia::MAX_DEPTH)
+                .any(|e| e.CurrentIsPassword().is_ok_and(|b| b.as_bool()));
+            let is_password = e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
+            let found = UiaElement {
+                control_type,
+                is_enabled: e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()),
+                is_password: is_password || in_password,
+                patterns: WinAx::patterns(e),
+                ..Default::default()
+            };
+            let expanded = e
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.CurrentExpandCollapseState())
+                .is_ok_and(|s| s == ExpandCollapseState_Expanded);
+            let act = surface::click(&found, expanded)?;
+            perform(e, &act, false, false)?;
+            Ok(Some(act.via()))
+        }
+    }
+
+    /// None: it does not scroll that way, look at the element around it.
+    unsafe fn scroll(
+        e: &IUIAutomationElement,
+        rect: [f64; 4],
+        dx: i64,
+        dy: i64,
+    ) -> Result<Option<&'static str>, String> {
+        // SAFETY: reads and one pattern call on a live element of the target.
+        unsafe {
+            let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else {
+                return Ok(None);
+            };
+            let horizontal = Axis {
+                scrollable: p.CurrentHorizontallyScrollable().is_ok_and(|b| b.as_bool()),
+                percent: p.CurrentHorizontalScrollPercent().unwrap_or(surface::NO_SCROLL),
+                view_size: p.CurrentHorizontalViewSize().unwrap_or(0.0),
+                length: rect[2],
+            };
+            let vertical = Axis {
+                scrollable: p.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()),
+                percent: p.CurrentVerticalScrollPercent().unwrap_or(surface::NO_SCROLL),
+                view_size: p.CurrentVerticalViewSize().unwrap_or(0.0),
+                length: rect[3],
+            };
+            let Some((h, v)) = surface::scroll(horizontal, vertical, dx, dy) else {
+                return Ok(None);
+            };
+            p.SetScrollPercent(h, v).map_err(err("scroll"))?;
+            Ok(Some("ax-value"))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::Accessibility::IUIAutomation2;
-    use windows::core::Interface;
-
     use super::*;
 
     #[test]

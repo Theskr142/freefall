@@ -1,7 +1,8 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the target's own window/control at the point, even when another app covers
 //! it; for keys the window Freefall last acted in), checked against the
-//! target's pid and start time; the pointer never moves.
+//! target's pid and start time; the pointer never moves. Where the app
+//! ignores mouse messages, the control at the point (`ax::AtPoint`).
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
@@ -32,9 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{ax, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::surface::{self, Gesture};
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -52,6 +54,8 @@ pub struct WinInput {
     /// The app's windows just before Freefall's last action, minimized ones too.
     seen: Vec<isize>,
     typist: Typist,
+    /// Made at the first click or scroll in background mode.
+    at_point: Option<ax::AtPoint>,
 }
 
 /// The keyboard is in a window of the app that Freefall did not act in.
@@ -433,6 +437,12 @@ fn background(
         n if n == esc && n != u64::MAX => Ok(()),
         _ => Err("interrupted: Esc twice while typing".to_string()),
     };
+    if let Some(gesture) = surface::gesture(events)
+        && let Some(via) = input.through_control(gesture, target)?
+    {
+        t.posted = Some(Instant::now());
+        return Ok(via);
+    }
     let mut focus: Option<HWND> = None;
     let mut asked = false;
     t.waited = Duration::ZERO;
@@ -564,6 +574,30 @@ impl WinInput {
         }
         self.before_action(target);
         focus_window(target, &self.used, self.clicked)
+    }
+
+    /// A click or a scroll in an app that ignores mouse messages. None: it takes them.
+    fn through_control(&mut self, gesture: Gesture, target: TargetBinding) -> Result<Option<&'static str>, String> {
+        let (x, y) = gesture.point();
+        let (h, _) = target_window_at(target, x, y)?;
+        if !matches!(gesture, Gesture::Scroll { .. }) {
+            answered(h)?; // a click that waits in a frozen app comes later
+        }
+        if self.at_point.is_none() {
+            self.at_point = ax::AtPoint::new().ok();
+        }
+        let before = std::mem::take(&mut self.seen);
+        self.before_action(target);
+        let done = match &self.at_point {
+            Some(at_point) => at_point.act(gesture, h, target),
+            None => Ok(None),
+        };
+        if matches!(done, Ok(Some(_))) && matches!(gesture, Gesture::Click { .. }) {
+            self.uses(h);
+        } else {
+            self.seen = before;
+        }
+        done
     }
 
     fn works_in(&mut self, main: isize) {
