@@ -69,6 +69,7 @@ _STOP_WORDS = {
     "halt",
     "never mind",
     "nevermind",
+    "that's enough",
     "freeze",
     # French
     "arrête",
@@ -81,6 +82,9 @@ _STOP_WORDS = {
     "stoppe",
     "annule",
     "annuler",
+    "arrêter",
+    "arrête maintenant",
+    "ça suffit",
     # Spanish, Portuguese
     "para",
     "pare",
@@ -89,11 +93,27 @@ _STOP_WORDS = {
     "cancela",
     "basta",
     "parar",
+    "para ya",
+    "detener",
+    "cancelar",
+    "ya basta",
+    "pare agora",
+    "chega",
     # German
     "stopp",
     "abbrechen",
     "aufhören",
     "hör auf",
+    "stoppen",
+    "anhalten",
+    "es reicht",
+    # Italian, Polish
+    "ferma",
+    "fermati",
+    "annulla",
+    "zatrzymaj",
+    "przestań",
+    "anuluj",
     # Arabic (with and without the article and hamza forms)
     "توقف",
     "وقف",
@@ -127,6 +147,10 @@ _STOP_WORDS = {
     "रुको",
     "बंद करो",
     "रुक जाओ",
+    "रुकिए",
+    "रोको",
+    "बस करो",
+    "रद्द करो",
     "停",
     "停止",
     "停下",
@@ -136,16 +160,37 @@ _STOP_WORDS = {
     "やめて",
     "ストップ",
     "止まれ",
+    "止まって",
+    "やめてください",
+    "止めてください",
+    "停止してください",
+    "キャンセル",
+    "中止",
     "멈춰",
     "그만",
     "정지",
+    "그만해",
+    "그만하세요",
+    "멈춰줘",
+    "멈추세요",
+    "취소",
+    "중지",
     "стоп",
     "остановись",
     "хватит",
     "отмена",
+    "остановитесь",
+    "стой",
+    "прекрати",
+    "перестань",
+    "отмени",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
-_POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك|בבקשה"
+_POLITE = "|".join(
+    _norm(w)
+    for w in "hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك|"
+    "בבקשה|пожалуйста|주세요|per favore|proszę".split("|")
+)
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
