@@ -344,7 +344,13 @@ class Resolver:
         self.max_choices = max_choices
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
-    def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+    def _found(self, c: dict, cands: list[dict], via: str, t0: float, score: float) -> Found:
+        # On Windows every row of a list can use the same id for its button,
+        # and an id of digits is a place in the list (File Explorer). Neither
+        # says which control it was, so the name has to.
+        own_id = str(c.get("id") or "")
+        if own_id.isdigit() or sum(str(o.get("id") or "") == own_id for o in cands) > 1:
+            own_id = ""
         name = next((str(c[k]) for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
         return Found(
             int(c["x"] + c["w"] / 2),
@@ -354,7 +360,7 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
-            str(c.get("id") or "") or None,
+            own_id or None,
             name or None,
         )
 
@@ -443,7 +449,7 @@ class Resolver:
             if m:
                 c, s = m
                 self.stats["ax"] += 1
-                return self._found(c, "ax", t0, s)
+                return self._found(c, cands, "ax", t0, s)
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
@@ -452,7 +458,7 @@ class Resolver:
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
-                return self._found(c, "ax+choice", t0, 0.8)
+                return self._found(c, cands, "ax+choice", t0, 0.8)
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
