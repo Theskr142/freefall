@@ -520,7 +520,12 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let frame = self.grab_planned(display, plan)?;
+        // A locked PC still gives pictures (seen on builds 20348 and 26100).
+        // When one fails there, the lock is the first thing to tell.
+        let frame = self.grab_planned(display, plan).map_err(|e| match probe::locked() {
+            true => format!("the PC is locked and Freefall can no longer see the screen ({e})"),
+            false => e,
+        })?;
         check_display(display, &self.monitors, &monitors())?;
         Ok(frame)
     }
