@@ -71,6 +71,7 @@ def test_every_turn_gets_the_time_of_that_turn_and_the_log_the_same(monkeypatch,
     monkeypatch.setattr(loop, "local_now", clock, raising=False)
     brain, provider, _, _ = make(["wait 50\n", 'done "ok"\n'], guide=guide)
     logged = []
+    brain.telemetry = object()  # a run without a log builds no text for it
     brain._log = lambda kind, **data: logged.append(data["context"]) if kind == "turn" else None
     asyncio.run(brain.run("fill in today's date"))
     seen = [call["messages"][-1].content.splitlines()[1] for call in provider.calls]
