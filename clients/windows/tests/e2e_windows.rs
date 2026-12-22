@@ -2090,7 +2090,13 @@ fn a_packaged_app_opens_from_the_start_menu() {
     win::init().unwrap();
     let added = ["Settings".to_string()];
     let pid = win::apps::open("Settings", &added, false, &Default::default())
-        .unwrap()
+        .unwrap_or_else(|e| {
+            let menu = win::apps::start_menu().unwrap();
+            panic!(
+                "{e}: {:?}",
+                menu.iter().filter(|a| a.name == "Settings").collect::<Vec<_>>()
+            )
+        })
         .expect("a process id");
     let listed = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])

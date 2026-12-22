@@ -251,10 +251,11 @@ pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Re
     if hits.iter().any(|app| !starts_an_app(app)) {
         return Err(Refusal::NeverOpened);
     }
-    if hits
-        .iter()
-        .any(|app| !SHORTCUT_ARGUMENTS.contains(&fold(&app.arguments).as_str()))
-    {
+    // A packaged app starts by its id, and nothing is passed on to it. On
+    // Windows Server 2022 the entry of Settings has arguments.
+    let passes_on =
+        |app: &StartApp| !app.target.is_empty() && !SHORTCUT_ARGUMENTS.contains(&fold(&app.arguments).as_str());
+    if hits.iter().any(|app| passes_on(app)) {
         return Err(Refusal::WithArguments);
     }
     // The same app can be listed twice: for the user and for everyone.
@@ -810,6 +811,14 @@ mod tests {
                 Err(Refusal::WithArguments)
             );
         }
+        // A packaged app starts by its id, without them.
+        let settings = [StartApp {
+            name: "Settings".into(),
+            id: "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
+            arguments: "page=Home".into(),
+            ..Default::default()
+        }];
+        assert_eq!(find("Settings", &settings, &["Settings".into()]), Ok(&settings[0]));
     }
 
     #[test]
