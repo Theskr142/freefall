@@ -147,8 +147,8 @@ _ONLY_WAITS = re.compile(rf"(?:(?:{_WAIT}|no|oh|ok|okay|hey|please|just|now|free
 
 
 def _means_stop_now(text: str) -> bool:
-    """True for "wait", "hold on" or "that's enough": a stop while a task runs,
-    when any other request is refused as busy. Whole utterances only, as in is_stop."""
+    """True for "wait", "hold on" or "that's enough": a stop when a task ran as it
+    was said, and any other request is refused as busy. Whole utterances only, as in is_stop."""
     s = _norm(text)
     return bool(_WAITS.search(s) and _ONLY_WAITS.fullmatch(s))
 
@@ -529,6 +529,7 @@ class Session:
         # later request can never move an earlier click and no other caller
         # (Control, Live) inherits one.
         self._start_pointer = None
+        self.spoken_during = None  # turn_owner() when the talk keys were released
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -852,7 +853,7 @@ class Session:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
             failure = "Speech recognized. Task did not start."
-            if is_stop(text) or (self.turn_busy() and _means_stop_now(text)):
+            if is_stop(text) or (_means_stop_now(text) and self.meant_for_this_turn()):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
@@ -983,6 +984,7 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 pointer = self.request_pointer = _point(d.get("pointer"))
+                self.spoken_during = self.turn_owner()
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, pointer=pointer))
                 self.audio.clear()
@@ -1309,6 +1311,17 @@ class Session:
     def turn_busy(self):
         """True while a planner task or a Live `act` owns the single turn."""
         return self.stopping or self.acting or (self.job is not None and not self.job.done())
+
+    def turn_owner(self):
+        """The task that has the single turn, None when nothing runs."""
+        if self.acting:
+            return self.acting_owner
+        return self.job if self.job is not None and not self.job.done() else None
+
+    def meant_for_this_turn(self):
+        """True for a "wait" said to what still runs, or to what ended before it
+        was understood. Never for a task that started since: a transcript can be late."""
+        return self.spoken_during is not None and self.turn_owner() in (self.spoken_during, None)
 
     def idle(self):
         if self.turn_busy():
