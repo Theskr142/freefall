@@ -367,6 +367,223 @@ fn the_pc_stays_awake_from_the_first_picture_to_the_end() {
 }
 
 #[test]
+fn an_open_modal_dialog_is_listed_first_and_marked() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, MB_YESNO, MessageBoxW, WINDOW_EX_STYLE, WS_BORDER, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    // A window of this process with a "Yes" button, and a modal message box
+    // it owns over it, whose own button is "Yes" too: on a UI thread of
+    // their own, which MessageBoxW keeps pumping while the box is open.
+    std::thread::spawn(|| {
+        // SAFETY: plain Win32 windows of this thread; MessageBoxW runs their message loop.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Freefall modal e2e"),
+                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                140,
+                140,
+                640,
+                420,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("window");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Yes"),
+                WS_CHILD | WS_VISIBLE,
+                20,
+                20,
+                120,
+                32,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+            .expect("button");
+            MessageBoxW(Some(window), w!("Save changes?"), w!("Freefall modal e2e"), MB_YESNO);
+        }
+    });
+    let pid = std::process::id();
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "e2e_windows".into(),
+    };
+    // Read as the client does each frame, until the box is up.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (table, roots) = loop {
+        let bounds = b.capture.display_bounds(1).unwrap();
+        if let Ok(plan) = privacy::plan_capture(&scope, bounds, &b.capture.windows()) {
+            let frame = [plan.region[2].round() as u32, plan.region[3].round() as u32];
+            let tree = b.ax.tree(target, plan.region, frame).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, frame);
+            let both = table.iter().filter(|e| e.title.as_deref() == Some("Yes")).count() >= 2;
+            if both || Instant::now() > deadline {
+                break (table, tree.len());
+            }
+        }
+        assert!(Instant::now() < deadline, "no window of this process to read");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let rows: Vec<_> = table
+        .iter()
+        .map(|e| (e.role.as_str(), e.title.as_deref(), e.enabled, e.layer.as_deref()))
+        .collect();
+    // Evidence for the log: how many top-level windows UI Automation gave,
+    // and what each row says (is the covered button reported enabled?).
+    eprintln!("modal e2e: {roots} top-level windows read; table {rows:?}");
+    let first_plain = table.iter().position(|e| e.layer.is_none()).unwrap_or(table.len());
+    assert!(first_plain > 0, "nothing marked as in the open dialog: {rows:?}");
+    assert!(
+        table[..first_plain]
+            .iter()
+            .all(|e| e.layer.as_deref() == Some("dialog")),
+        "{rows:?}"
+    );
+    let yes = |e: &&AxElement| e.role == "button" && e.title.as_deref() == Some("Yes");
+    assert!(
+        table[..first_plain].iter().any(|e| yes(&e)),
+        "the box's own Yes: {rows:?}"
+    );
+    assert!(
+        table[first_plain..].iter().any(|e| yes(&e)),
+        "the covered Yes behind it is still listed, after it: {rows:?}"
+    );
+}
+
+#[test]
+fn an_open_popup_menu_is_listed_first_and_marked() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, MF_POPUP, MF_STRING, SetForegroundWindow, SetMenu,
+        TPM_RETURNCMD, TrackPopupMenu, WINDOW_EX_STYLE, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::w;
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    // A window of this process with a "Copy" button and a menu bar (its
+    // "Edit" menu closed), and a context menu with "Copy" and "Paste" open
+    // over it: on a UI thread of their own, which TrackPopupMenu keeps
+    // pumping while the menu is open.
+    std::thread::spawn(|| {
+        // SAFETY: plain Win32 windows and menus of this thread; TrackPopupMenu runs their message loop.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Freefall menu e2e"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                140,
+                140,
+                640,
+                420,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("window");
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Copy"),
+                WS_CHILD | WS_VISIBLE,
+                20,
+                20,
+                120,
+                32,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+            .expect("button");
+            let edit = CreatePopupMenu().expect("edit menu");
+            AppendMenuW(edit, MF_STRING, 1, w!("Copy")).expect("edit item");
+            let bar = CreateMenu().expect("menu bar");
+            AppendMenuW(bar, MF_POPUP, edit.0 as usize, w!("Edit")).expect("bar item");
+            SetMenu(window, Some(bar)).expect("menu bar set");
+            let context = CreatePopupMenu().expect("context menu");
+            AppendMenuW(context, MF_STRING, 2, w!("Copy")).expect("context item");
+            AppendMenuW(context, MF_STRING, 3, w!("Paste")).expect("context item");
+            let _ = SetForegroundWindow(window);
+            let _ = TrackPopupMenu(context, TPM_RETURNCMD, 400, 300, None, window, None);
+        }
+    });
+    let pid = std::process::id();
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "e2e_windows".into(),
+    };
+    // Read as the client does each frame, until the menu is up.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (table, roots) = loop {
+        let bounds = b.capture.display_bounds(1).unwrap();
+        if let Ok(plan) = privacy::plan_capture(&scope, bounds, &b.capture.windows()) {
+            let frame = [plan.region[2].round() as u32, plan.region[3].round() as u32];
+            let tree = b.ax.tree(target, plan.region, frame).unwrap();
+            let (table, _) = privacy::element_table(&tree, target, frame);
+            let open = table.iter().any(|e| e.title.as_deref() == Some("Paste"));
+            if open || Instant::now() > deadline {
+                break (table, tree.len());
+            }
+        }
+        assert!(Instant::now() < deadline, "no window of this process to read");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let rows: Vec<_> = table
+        .iter()
+        .map(|e| (e.role.as_str(), e.title.as_deref(), e.layer.as_deref()))
+        .collect();
+    eprintln!("menu e2e: {roots} top-level windows read; table {rows:?}");
+    let first_plain = table.iter().position(|e| e.layer.is_none()).unwrap_or(table.len());
+    let open = &rows[..first_plain];
+    assert!(
+        open.iter().all(|(_, _, l)| *l == Some("menu")),
+        "only the open menu is marked: {rows:?}"
+    );
+    for name in ["Copy", "Paste"] {
+        assert!(
+            open.contains(&("menuitem", Some(name), Some("menu"))),
+            "the open menu's {name}, first: {rows:?}"
+        );
+    }
+    let behind = &rows[first_plain..];
+    assert!(
+        behind.contains(&("button", Some("Copy"), None)),
+        "the covered Copy is still listed, after it: {rows:?}"
+    );
+    assert!(
+        behind.contains(&("menuitem", Some("Edit"), None)),
+        "the menu bar is not an open menu: {rows:?}"
+    );
+}
+
+#[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
         return;

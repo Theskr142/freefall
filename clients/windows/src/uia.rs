@@ -16,6 +16,9 @@ pub mod control {
     pub const HYPERLINK: i32 = 50005;
     pub const IMAGE: i32 = 50006;
     pub const LIST_ITEM: i32 = 50007;
+    /// A menu: an open popup when it is a top-level window of its own (see
+    /// `layer`), but WPF's menu bar and a web page's role=menu are menus too.
+    pub const MENU: i32 = 50009;
     pub const MENU_ITEM: i32 = 50011;
     pub const RADIO_BUTTON: i32 = 50013;
     pub const SLIDER: i32 = 50015;
@@ -48,6 +51,25 @@ pub fn role(control_type: i32) -> &'static str {
         IMAGE => "image",
         WINDOW => "window",
         _ => "group",
+    }
+}
+
+/// The layer an element opens on top of the app, for itself and everything
+/// under it. The element table lists what is in it first, so a covered
+/// control with the same name behind it is not taken for it.
+/// - "menu": a menu that is a top-level window of its own, as an open popup
+///   is (a context menu, a menu bar's drop-down). A menu inside a window is
+///   never marked: it can be always on screen (WPF's menu bar, a web page's
+///   role=menu).
+/// - "dialog": a window that is modal (WindowPattern.IsModal: a message box,
+///   a "Save changes?" prompt, a file dialog), unless it is a top-level
+///   window with no owner window. That one is the app's own window (the main
+///   window of a dialog-based app), not something open on top of it.
+pub fn layer(e: &UiaElement) -> Option<&'static str> {
+    match e.control_type {
+        control::MENU if e.top_level => Some("menu"),
+        control::WINDOW if e.is_modal && (e.owned || !e.top_level) => Some("dialog"),
+        _ => None,
     }
 }
 
@@ -239,6 +261,10 @@ pub struct UiaElement {
     pub is_dialog: bool,
     /// UIA_WindowIsModalPropertyId.
     pub is_modal: bool,
+    /// The root of a top-level window read by the backend.
+    pub top_level: bool,
+    /// The top-level window has an owner window (GW_OWNER).
+    pub owned: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -265,6 +291,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        layer: layer(e).map(str::to_string),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -531,6 +558,200 @@ mod tests {
         let mut pane = el(50033, "x", [0, 0, 1, 1]);
         pane.class_name = DIALOG_CLASS.into();
         assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
+    fn an_open_modal_window_or_menu_is_listed_first_and_marked() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect, children| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            children,
+            ..Default::default()
+        };
+        let toolbar = vec![
+            el(control::BUTTON, "Save", [20, 40, 90, 26], vec![]),
+            el(control::BUTTON, "Delete", [120, 40, 90, 26], vec![]),
+        ];
+        // WinAx::tree reads the target's top-level windows topmost first:
+        // a modal prompt the main window owns, over the main window.
+        let top = |mut e: UiaElement, owned| {
+            e.top_level = true;
+            e.owned = owned;
+            e
+        };
+        let mut prompt = top(
+            el(
+                control::WINDOW,
+                "Save changes?",
+                [440, 220, 400, 180],
+                vec![
+                    el(control::BUTTON, "Save", [460, 300, 90, 26], vec![]),
+                    el(control::BUTTON, "Don't Save", [560, 300, 90, 26], vec![]),
+                ],
+            ),
+            true,
+        );
+        prompt.is_modal = true;
+        let main = top(el(control::WINDOW, "Report", [0, 0, 1280, 800], toolbar.clone()), false);
+        let rows = |roots: &[UiaElement]| {
+            let nodes: Vec<_> = roots.iter().map(|r| to_ax(r, &start)).collect();
+            element_table(&nodes, me, [1280, 800])
+                .0
+                .into_iter()
+                .map(|e| (e.title.unwrap(), e.layer, e.y))
+                .collect::<Vec<_>>()
+        };
+        let dialog = Some("dialog".to_string());
+        assert_eq!(
+            rows(&[prompt.clone(), main.clone()]),
+            vec![
+                ("Save".into(), dialog.clone(), 300),
+                ("Don't Save".into(), dialog, 300),
+                ("Save".into(), None, 40),
+                ("Delete".into(), None, 40),
+            ]
+        );
+        // The same modal window with no owner window is an app's own window
+        // (a dialog-based app), and one that is not modal is a palette:
+        // nothing is marked either way.
+        prompt.owned = false;
+        assert!(
+            rows(&[prompt.clone(), main.clone()])
+                .iter()
+                .all(|(_, l, _)| l.is_none())
+        );
+        prompt.owned = true;
+        prompt.is_modal = false;
+        assert!(rows(&[prompt, main.clone()]).iter().all(|(_, l, _)| l.is_none()));
+
+        // A context menu (a top-level popup) over a same-named button behind it.
+        let menu = top(
+            el(
+                control::MENU,
+                "Context",
+                [300, 200, 160, 60],
+                vec![
+                    el(control::MENU_ITEM, "Copy", [300, 205, 160, 24], vec![]),
+                    el(control::MENU_ITEM, "Delete", [300, 235, 160, 24], vec![]),
+                ],
+            ),
+            true,
+        );
+        let menu_layer = Some("menu".to_string());
+        assert_eq!(
+            rows(&[menu, main])[..3],
+            [
+                ("Copy".into(), menu_layer.clone(), 205),
+                ("Delete".into(), menu_layer, 235),
+                ("Save".into(), None, 40),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_menu_inside_a_window_is_never_taken_for_an_open_one() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect, children| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            children,
+            ..Default::default()
+        };
+        let item = |name: &str, x| el(control::MENU_ITEM, name, [x, 0, 50, 22], vec![]);
+        // A WPF window with no menu open: its menu bar is a Menu, not a
+        // MenuBar; a toolbar under it; a page with a role=menu nav in it.
+        let mut window = el(
+            control::WINDOW,
+            "Report",
+            [0, 0, 1280, 800],
+            vec![
+                el(
+                    control::MENU,
+                    "",
+                    [0, 0, 1280, 22],
+                    vec![item("File", 0), item("Edit", 50), item("View", 100)],
+                ),
+                el(control::BUTTON, "Save", [0, 30, 60, 26], vec![]),
+                el(control::BUTTON, "View", [70, 30, 60, 26], vec![]),
+                el(
+                    control::DOCUMENT,
+                    "Page",
+                    [0, 60, 1280, 740],
+                    vec![el(
+                        control::MENU,
+                        "Site",
+                        [0, 70, 200, 30],
+                        vec![el(control::MENU_ITEM, "Home", [0, 70, 80, 30], vec![])],
+                    )],
+                ),
+            ],
+        );
+        window.top_level = true;
+        let rows = |w: &UiaElement| {
+            element_table(&[to_ax(w, &start)], me, [1280, 800])
+                .0
+                .into_iter()
+                .map(|e| (e.title.unwrap(), e.layer))
+                .collect::<Vec<_>>()
+        };
+        let names = |r: &[(String, Option<String>)]| r.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+        let table = rows(&window);
+        assert!(table.iter().all(|(_, l)| l.is_none()), "nothing is open: {table:?}");
+        // Reading order, as without layers: the bar's View, then the toolbar's.
+        assert_eq!(names(&table), ["File", "Edit", "View", "Save", "View", "Page", "Home"]);
+
+        // A modal window inside the window (an in-app dialog) is open on top.
+        let mut sheet = el(
+            control::WINDOW,
+            "Rename",
+            [400, 300, 300, 120],
+            vec![el(control::BUTTON, "Save", [420, 380, 80, 26], vec![])],
+        );
+        sheet.is_modal = true;
+        window.children.push(sheet);
+        let table = rows(&window);
+        assert_eq!(table[0], ("Save".into(), Some("dialog".into())), "{table:?}");
+        assert!(table[1..].iter().all(|(_, l)| l.is_none()), "{table:?}");
+    }
+
+    #[test]
+    fn only_open_menus_and_modal_dialogs_open_a_layer() {
+        let at = |control_type, is_modal, top_level, owned| {
+            layer(&UiaElement {
+                control_type,
+                is_modal,
+                top_level,
+                owned,
+                ..Default::default()
+            })
+        };
+        // A popup menu is a top-level window of its own; one inside a window is not open.
+        assert_eq!(at(control::MENU, false, true, false), Some("menu"));
+        assert_eq!(at(control::MENU, false, true, true), Some("menu"));
+        assert_eq!(at(control::MENU, false, false, false), None);
+        // A modal window: owned at the top level, or inside a window.
+        assert_eq!(at(control::WINDOW, true, true, true), Some("dialog"));
+        assert_eq!(at(control::WINDOW, true, false, false), Some("dialog"));
+        assert_eq!(at(control::WINDOW, true, true, false), None, "an app's own window");
+        assert_eq!(at(control::WINDOW, false, true, true), None);
+        assert_eq!(at(control::BUTTON, true, true, true), None);
+        assert_eq!(at(control::MENU_ITEM, false, true, false), None);
+        assert_eq!(role(control::MENU), "group", "the menu itself is never a row");
     }
 
     #[test]
