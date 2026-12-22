@@ -255,7 +255,7 @@ def problem(spec: str) -> str | None:
             return str(cannot_start(spec, exc))
         return NO_RUNTIME
     if not installed(spec):
-        action = "Run" if sys.platform == "win32" else "Download it in Settings > Voice, or run:"
+        action = "In a terminal, run:" if sys.platform == "win32" else "Download it in Settings > Voice, or run:"
         return f"The speech model {spec} is not downloaded. {action} freefall speech-model install {spec}"
     return None
 

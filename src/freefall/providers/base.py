@@ -180,6 +180,10 @@ def next_step(exc: BaseException) -> str | None:
     for e in _chain(exc):
         status = _status(e)
         if status in (401, 403):
+            from ..config import from_tray
+
+            if from_tray():
+                return "Enter the key again in Settings (Freefall tray icon) and press Save."
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
         if status == 429:
             return "Wait a minute or pick another model."
