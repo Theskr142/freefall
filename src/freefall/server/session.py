@@ -125,11 +125,23 @@ def _fit(*lines: str) -> str:
     return next((line for line in lines if len(line) <= OVERLAY_CHARS), lines[-1][:OVERLAY_CHARS])
 
 
+# Push to talk's words for a refused call (providers/base.py, refusal).
+SPEECH_REFUSED = {
+    "credit": "Your speech account needs credit.",
+    "budget": "Your key's spending limit is used up.",
+    "key": "Speech key refused. See Settings.",
+    "plan": "Your plan has no such speech model.",
+    "today": "Speech limit for today is used up.",
+    "limit": "Speech limit reached. Wait a minute.",
+}
+
+
 def _transcription_error(spec: str, exc: Exception) -> str:
     """Keep the reason visible in the app's 40-character overlay."""
     import httpx
 
     from ..audio.voice import stt_failure_reason
+    from ..providers.base import WEB_PAGE, ProviderError, refusal
 
     if is_local(spec):
         return "On-device speech failed. Try typing."
@@ -137,6 +149,9 @@ def _transcription_error(spec: str, exc: Exception) -> str:
     if isinstance(exc.__cause__, httpx.TransportError):
         exc = exc.__cause__
     reason = stt_failure_reason(exc)
+    status = int(reason[5:]) if reason.startswith("HTTP ") else None
+    if WEB_PAGE not in str(exc) and (why := refusal(ProviderError(str(exc), status=status))) is not None:
+        return SPEECH_REFUSED[why]
     if reason.startswith("HTTP "):
         return f"Transcription failed ({reason})."
     return {

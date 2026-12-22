@@ -183,7 +183,40 @@ SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the w
 IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
 _NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
 _BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
+_NO_MODEL = re.compile(r"does not have access to model", re.I)  # OpenAI (403): the key works, for other models
 _FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
+
+
+REFUSED = {
+    "credit": "Your account with this provider does not have enough credit. Add credit on its website or pick "
+    "another model.",
+    "budget": "The spending limit of this key is used up. Raise it on the provider's website or pick another model.",
+    "key": "Re-enter the key in Settings > Models (or check the key variable for the command line).",
+    "plan": "Your plan with this provider does not include this model. Pick another model or check the plan on its "
+    "website.",
+    "today": "Today's limit for this model is used up. Pick another model or try again tomorrow.",
+    "limit": "Wait a minute or pick another model.",
+}
+
+
+def refusal(e: BaseException) -> str | None:
+    """Why the provider refused this call (a key of REFUSED), None for any other failure."""
+    status, text = _status(e), str(e)
+    if status == 402 and IN_FLIGHT in text:
+        return "limit"
+    if status in (402, 403) and SPENT in text:
+        return "budget"
+    if status == 402 or (status in (400, 429) and _NO_CREDIT.search(text)):
+        return "credit"
+    if status == 403 and _NO_MODEL.search(text):
+        return "plan"
+    if status in (401, 403) or (status == 400 and _BAD_KEY.search(text)):
+        return "key"
+    if status != 429:
+        return None
+    if NOT_IN_PLAN in text:
+        return "plan"
+    return "today" if _FOR_TODAY.search(text) else "limit"
 
 
 def next_step(exc: BaseException) -> str | None:
@@ -192,22 +225,8 @@ def next_step(exc: BaseException) -> str | None:
         status = _status(e)
         if step := _blocked_on_the_way(e, status):
             return step
-        if status == 402 and IN_FLIGHT in str(e):
-            return "Wait a minute or pick another model."
-        if status in (402, 403) and SPENT in str(e):
-            return (
-                "The spending limit of this key is used up. Raise it on the provider's website or pick another model."
-            )
-        if status == 402 or (status in (400, 429) and _NO_CREDIT.search(str(e))):
-            return "Your account with this provider does not have enough credit. Add credit on its website or pick another model."
-        if status in (401, 403) or (status == 400 and _BAD_KEY.search(str(e))):
-            return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
-        if status == 429 and NOT_IN_PLAN in str(e):
-            return "Your plan with this provider does not include this model. Pick another model or check the plan on its website."
-        if status == 429 and _FOR_TODAY.search(str(e)):
-            return "Today's limit for this model is used up. Pick another model or try again tomorrow."
-        if status == 429:
-            return "Wait a minute or pick another model."
+        if why := refusal(e):
+            return REFUSED[why]
         if status in BLIP_STATUS:
             return "Try again in a minute or pick another model."
         if _network(e):

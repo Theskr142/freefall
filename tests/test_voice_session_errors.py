@@ -8,7 +8,8 @@ import pytest
 
 from freefall.audio import local_speech, stt
 from freefall.config import Config
-from freefall.server.session import Session
+from freefall.providers.base import REFUSED
+from freefall.server.session import OVERLAY_CHARS, SPEECH_REFUSED, Session
 
 SPEECH = b"\x00\x10\x00\xf0" * 80
 
@@ -55,6 +56,53 @@ def test_transcription_failure_and_retry(session, monkeypatch, failure, reason):
             assert session.start.await_args.args[0] == "try again"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "status,error,words",
+    [
+        (401, dict(message="Incorrect API key provided", code="invalid_api_key"), "Speech key refused. See Settings."),
+        (400, dict(message="API key not valid. Please pass a valid API key."), "Speech key refused. See Settings."),
+        (
+            403,
+            dict(message="Project `proj_made_up` does not have access to model `gpt-4o-transcribe`"),
+            "Your plan has no such speech model.",
+        ),
+        (402, dict(message="Insufficient credits"), "Your speech account needs credit."),
+        (
+            429,
+            dict(message="You exceeded your current quota. " + "word " * 60, code="insufficient_quota"),
+            "Your speech account needs credit.",
+        ),
+        (429, dict(message="Rate limit reached for whisper-large-v3"), "Speech limit reached. Wait a minute."),
+        (404, dict(message="The model does not exist"), "Transcription failed (HTTP 404)."),
+    ],
+)
+def test_a_refused_speech_call_says_what_is_wrong(session, monkeypatch, status, error, words):
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(status, json={"error": error}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(stt, "client", lambda _: client)
+            await session.listen(SPEECH)
+        assert session.emit.await_args.kwargs["message"] == words
+
+    asyncio.run(run())
+
+
+def test_a_filters_page_is_not_a_refused_speech_key(session, monkeypatch):
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(403, text="<html>Blocked</html>"))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(stt, "client", lambda _: client)
+            await session.listen(SPEECH)
+        assert session.emit.await_args.kwargs["message"] == "Transcription failed (HTTP 403)."
+
+    asyncio.run(run())
+
+
+def test_every_refusal_has_words_that_fit_the_overlay():
+    assert SPEECH_REFUSED.keys() == REFUSED.keys()
+    assert max(map(len, SPEECH_REFUSED.values())) <= OVERLAY_CHARS
 
 
 def test_on_device_failure_hides_model_details_but_keeps_setup_advice(session):
