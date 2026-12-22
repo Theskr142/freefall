@@ -598,11 +598,14 @@ fn hear_answer<T: Transport>(
         CaptureScope::Private { name, .. } => name.as_str(),
         CaptureScope::FullScreen { .. } => "",
     };
-    let question = c
-        .question()
-        .map(|q| (q.id.clone(), spoken::line(&q.line, app, q.goes_ahead.is_some())));
+    let question = if answers.listening() {
+        c.heard_question()
+    } else {
+        c.question()
+    };
+    let question = question.map(|q| (q.id.clone(), spoken::line(&q.line, app, q.goes_ahead.is_some())));
     let mut hint = None;
-    if question.is_some() {
+    if c.question().is_some() {
         // Shown now, so not again with the results at the end.
         for text in c.said.drain(..) {
             output(format!("say: {text}"));
@@ -1366,6 +1369,97 @@ mod tests {
                     format!("asked k_1 {word}")
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn who_speaks_as_a_send_goes_ahead_is_still_heard() {
+        use crate::privacy::AxNode;
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        struct Silent;
+        impl spoken::Reader for Silent {
+            fn read(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn reading(&mut self) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn hush(&mut self) {}
+        }
+
+        const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+        // The count can end while the question is still read out: then no
+        // microphone opens after it.
+        for listening in [true, false] {
+            let (end, mut brain) = mem_pair();
+            let mut say = |kind: &str, data: serde_json::Value| {
+                brain.send_text(encode(kind, Some("s_1"), 0.0, 1, &data)).unwrap()
+            };
+            say(ev::SESSION_CREATED, json!({"session": "s_1", "brain": "test"}));
+            let (backends, h) = fakes::backends(Some(APP));
+            h.tree.borrow_mut().push(AxNode {
+                role: "field".into(),
+                title: Some("Message Sarah".into()),
+                value: Some("Hi".into()),
+                enabled: true,
+                owner: Some(APP),
+                rect: [100, 400, 400, 30],
+                ..Default::default()
+            });
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Background;
+            cfg.confirm = ConfirmPolicy::Ask;
+            (cfg.voice_answers, cfg.sends_as_asked) = (true, true);
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "Outlook".into(),
+            };
+            let mut c = Client::new(cfg, end, backends);
+            c.start(Duration::from_secs(1)).unwrap();
+            c.capture_once().unwrap();
+            say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+            let summary = "press #1 (button \"Send\"), Message Sarah: \"Hi\"";
+            let ask = json!({"confirm_id": "k_1", "cmd_id": "c1", "summary": summary, "countdown_s": 60,
+                             "about": "send", "goes_ahead_s": 3.0});
+            say(ev::CONFIRM_REQUEST, ask);
+            for _ in 0..2 {
+                c.pump(Duration::from_secs(1)).unwrap();
+            }
+            let open: spoken::OpenAnswerMic = Box::new(|| {
+                let chunk = || voice::Chunk {
+                    samples: vec![9; 480],
+                    done: false,
+                };
+                Ok(Box::new(move || Ok(chunk())))
+            });
+            let mut answers = Answers::new(Box::new(Silent), open);
+            let mut lines = Vec::new();
+            hear_answer(&mut c, &mut answers, &mut |line| lines.push(line)).unwrap();
+            if listening {
+                let start = Instant::now();
+                while !answers.listening() && start.elapsed() < Duration::from_secs(5) {
+                    hear_answer(&mut c, &mut answers, &mut |line| lines.push(line)).unwrap();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(c.answer("k_1", true).unwrap());
+            for _ in 0..3 {
+                hear_answer(&mut c, &mut answers, &mut |line| lines.push(line)).unwrap();
+            }
+            assert_eq!(answers.listening(), listening);
+            say(ev::LABEL_UPDATED, json!({"label": "Working"}));
+            c.pump(Duration::from_secs(1)).unwrap();
+            hear_answer(&mut c, &mut answers, &mut |line| lines.push(line)).unwrap();
+            assert!(!answers.busy());
+            let want: &[&str] = match listening {
+                true => &[spoken::LISTENING, spoken::MICROPHONE_OFF],
+                false => &[],
+            };
+            assert_eq!(lines, want);
         }
     }
 

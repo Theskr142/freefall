@@ -227,13 +227,9 @@ class WireGate(SafetyGate):
                 countdown_s=60,
                 **({"goes_ahead_s": asked.seconds} if asked else {}),
             )
-            # It may have gone ahead by itself: only while nothing has changed and
-            # nobody speaks. The microphone is late, so listen until the very end.
-            changed = (
-                asked
-                and approved is True
-                and (await self.as_asked(cmd, verdict) != asked or s.order is not order or s.speaking())
-            )
+            changed = False
+            if asked and approved is True:
+                approved, changed = await self.goes_ahead(key, cmd, verdict, asked, order)
         finally:
             s.question = None
             s.close_ear()
@@ -242,6 +238,26 @@ class WireGate(SafetyGate):
             return await self.ask(cmd, verdict)
         await s.label("Working")
         return approved is True
+
+    async def goes_ahead(self, key, cmd, verdict, asked, order):
+        """(approved, whether to ask again) for a send that may have gone ahead by
+        itself: only while nothing has changed and nobody speaks. The microphone
+        is late, so listen until the very end."""
+        s = self.s
+        about, *speaker = s.spoken_over
+        for _ in range(3):  # a room that is never quiet: ask
+            if about == key or s.speaking():
+                heard = await s.heard_out(*(speaker if about == key else (s.ear, s.ear_task)))
+                if heard in ("no", "stop"):
+                    return False, False
+                if not heard:
+                    return True, True
+            if await self.as_asked(cmd, verdict) != asked or s.order is not order:
+                return True, True
+            if not s.speaking():
+                return True, False
+            about = None
+        return True, True
 
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)

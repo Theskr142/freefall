@@ -323,6 +323,9 @@ MAX_LIVE_WAITING_CHUNKS = 500
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+# Somebody spoke as a send went ahead by itself: how long they are heard out. A
+# yes needs a second of quiet after it, and then the time to write it down.
+HEAR_OUT_S = 5.0
 
 
 class Session:
@@ -389,6 +392,8 @@ class Session:
         self.question = None
         self.ear = self.ear_task = None
         self.ear_open = False  # the microphone is open for a question, not for push to talk
+        # The question whose yes came while somebody spoke, its ear and its task.
+        self.spoken_over = (None, None, None)
         # The one send the user's own words ask for (safety/order.py), until it
         # is used, the user says anything else or the task ends (as_ordered).
         self.order = None
@@ -748,19 +753,35 @@ class Session:
         self.ear = AnswerEar(transcribe, self.question[1])
         self.ear_task = asyncio.create_task(self.take_answer(key, self.ear))
 
-    async def take_answer(self, key, ear):
+    async def take_answer(self, key, ear) -> str:
         answer = await ear.answer()
         # Closed first: a stop below must not cancel itself, and after a hint the
         # client opens the microphone again once it has read the hint out.
         self.ear = self.ear_task = None
         if answer == "hint":
             await self.emit("say", text=HINTS[ear.kind])
-            return
+            return answer
         if answer != "yes":
             self.order = None  # also when the question has just gone ahead by itself
         self.resolve(key, answer == "yes")
         if answer == "stop":
             await self.stop()
+        return answer
+
+    async def heard_out(self, ear, task) -> str:
+        """Let somebody finish who was speaking when a send went ahead by itself:
+        "yes", "no" or "stop", "" for anything else, and "nothing" when it was no
+        word at all. The client keeps the microphone open for it."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(HEAR_OUT_S):
+                while self.ear is ear and ear.busy:
+                    await asyncio.sleep(0.02)
+        if self.ear is None:
+            await asyncio.wait({task}, timeout=1)  # a "stop" ends this task from there
+        if task.done() and not task.cancelled() and task.exception() is None:
+            return task.result()
+        # With the microphone closed nobody knows how it ended.
+        return "" if self.ear is not ear or self.speaking() else "nothing"
 
     def speaking(self) -> bool:
         """Somebody has said something, or just begun to, while the question is open."""
@@ -1029,7 +1050,8 @@ class Session:
                         self.resolve(current, r)
             case "confirm.reply":
                 if self.speaking():
-                    self.order = None  # they were saying something while it went ahead
+                    # Something was being said as it went ahead.
+                    self.spoken_over = d["confirm_id"], self.ear, self.ear_task
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":

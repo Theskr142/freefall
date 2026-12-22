@@ -382,10 +382,80 @@ def test_a_no_said_as_it_goes_ahead_stops_it(monkeypatch, begun_ms, rest):
         return found
 
     monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+    monkeypatch.setattr("freefall.server.session.HEAR_OUT_S", 0.3)
     real = server.Session.ax_query
     monkeypatch.setattr(server.Session, "ax_query", ax_query)
     create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
     c = go(monkeypatch, create=create, show=show)
     silent = not begun_ms and rest == "none"
+    heard = not begun_ms and rest == "finished"
     assert len(c.went) == 1 and (PRESS in c.ran) is silent
-    assert c.asked == ([] if silent else ASKED)
+    assert c.asked == ([] if silent or heard else ASKED)
+
+
+@pytest.mark.parametrize("begun_ms", [40, 200])
+@pytest.mark.parametrize(
+    ("words", "sent", "asks"),
+    [
+        ("yes", True, False),
+        ("no", False, False),
+        ("stop", False, False),
+        ("hmm wait a moment", False, True),
+        ("yes, and then", False, True),
+        ("microphone closed", False, True),
+        ("still speaking", False, True),
+    ],
+)
+def test_who_speaks_as_it_goes_ahead_is_heard_out(monkeypatch, begun_ms, words, sent, asks):
+    """The count ends in the middle of a word, and the microphone stays open."""
+
+    async def transcribe(self, pcm, rate):
+        await asyncio.sleep(0.05)
+        return words
+
+    late = []
+
+    async def sound(c, first, *blocks):  # (loud, ms), in blocks of 20 ms
+        n = first
+        for loud, ms in blocks:
+            for _ in range(ms // 20):
+                await c.ws.send(HEADER.pack(2, 0.5, n) + (b"\0\x20\0\xe0" * 240 if loud else b"\0\0" * 480))
+                n += 1
+
+    async def rest(c):
+        await asyncio.sleep(0.1)  # the client's own yes went first
+        if words == "microphone closed":
+            await send(c.ws, "input.audio.end")
+        else:
+            await sound(c, 100, (True, 400), (False, 0 if words == "still speaking" else 2000))
+
+    async def show(c, key):
+        await send(c.ws, "confirm.listen", confirm_id=key)
+        await sound(c, 0, (False, 500), (True, begun_ms))
+        late.append(asyncio.create_task(rest(c)))
+
+    monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
+    monkeypatch.setattr("freefall.server.session.HEAR_OUT_S", 1.0)
+    create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
+    c = go(monkeypatch, create=create, show=show)
+    assert len(c.went) == 1 and (PRESS in c.ran) is sent
+    assert c.asked == (ASKED if asks else [])
+
+
+def test_a_sound_that_was_no_word_does_not_stop_it(monkeypatch):
+    late = []
+
+    async def show(c, key):
+        async def rest():
+            await asyncio.sleep(0.1)
+            for n in range(30, 80):
+                await c.ws.send(HEADER.pack(2, 0.5, n) + b"\0\0" * 480)
+
+        await send(c.ws, "confirm.listen", confirm_id=key)
+        for n in range(27):  # half a second of quiet, then 40 ms of sound
+            await c.ws.send(HEADER.pack(2, 0.5, n) + (b"\0\x20\0\xe0" * 240 if n > 24 else b"\0\0" * 480))
+        late.append(asyncio.create_task(rest()))
+
+    create = dict(capabilities=[*ON["capabilities"], "voice.answer"], stt="fake:")
+    c = go(monkeypatch, create=create, show=show)
+    assert len(c.went) == 1 and PRESS in c.ran and not c.asked

@@ -113,6 +113,7 @@ class AnswerEar:
         self.pieces = 0  # things said, also those that are no answer
         self.whole = False  # the current one began after a quiet moment
         self.said: list[tuple[int, int, bytes]] = []  # (which piece, where it ended, its sound)
+        self.deciding = False  # a piece is written down, or its last word waited for
         self.fed = asyncio.Event()
 
     def feed(self, pcm: bytes) -> None:
@@ -138,11 +139,18 @@ class AnswerEar:
         """A sound has begun that may still turn out to be a word."""
         return bool(self.vad._voiced_samples and not self.vad._active)
 
+    @property
+    def busy(self) -> bool:
+        """What was said may still turn out to be the answer."""
+        return bool(self.said or self.deciding or self.vad._active or self.begun)
+
     async def answer(self) -> str:
         """ "yes", "no", "stop", or "hint" for a yes that does not say enough."""
         while True:
+            self.deciding = False
             while not self.said:
                 await self._more()
+            self.deciding = True
             piece, end, pcm = self.said.pop(0)
             text = await self.transcribe(pcm)
             answer = spoken_answer(text, self.kind)

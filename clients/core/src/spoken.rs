@@ -79,6 +79,10 @@ impl Answers {
         !matches!(self.state, State::Off)
     }
 
+    pub fn listening(&self) -> bool {
+        matches!(self.state, State::Listening(_))
+    }
+
     /// Call often. `question`: the open one, its ID and its [`line`]. `hint`:
     /// what the brain said since the last call, when the answer it heard was
     /// not enough.

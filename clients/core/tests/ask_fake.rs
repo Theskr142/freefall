@@ -423,6 +423,79 @@ fn a_question_the_brain_closed_is_a_yes_only_where_the_brain_listens() {
 }
 
 #[test]
+fn a_spoken_yes_that_has_to_be_asked_again_opens_the_second_question() {
+    // The brain heard the yes, read the app again and found it changed or slow.
+    let again = json!({"confirm_id": "k_2", "cmd_id": "c1", "summary": ASKS, "countdown_s": 60, "about": "send"});
+    for (listens, goes) in [(true, true), (true, false), (false, true)] {
+        let mut s = start_with(Mode::Background, |cfg| {
+            cfg.sends_as_asked = true;
+            cfg.voice_answers = listens;
+        });
+        s.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+        let more = if goes {
+            json!({"about": "send", "goes_ahead_s": 3.0})
+        } else {
+            json!({"about": "send"})
+        };
+        s.ask_as("c1", more);
+        assert_eq!(s.c.question().unwrap().goes_ahead.is_some(), goes);
+        s.say(ev::CONFIRM_REQUEST, again.clone());
+        if listens && goes {
+            assert_eq!(s.c.question().unwrap().id, "k_2");
+            assert_eq!(s.replies(), [], "nobody said no");
+            assert!(s.c.answer("k_2", true).unwrap());
+            assert_eq!(s.replies(), [("k_2".to_string(), true)]);
+            assert_eq!(s.run("c1", "press #1"), "ok");
+        } else {
+            // Nothing else is ever asked about twice.
+            assert_eq!(s.c.question(), None);
+            assert_eq!(s.replies().last().unwrap(), &("k_2".to_string(), false));
+            assert_eq!(s.run("c1", "press #1"), NOT_YES);
+        }
+    }
+}
+
+#[test]
+fn the_microphone_stays_with_a_send_that_went_ahead_until_the_brain_goes_on() {
+    let heard = |s: &Chat| s.c.heard_question().map(|q| q.id.clone());
+    let went = |more: Value, yes: bool| {
+        let mut s = start_with(Mode::Background, |cfg| {
+            cfg.sends_as_asked = true;
+            cfg.voice_answers = true;
+        });
+        s.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+        s.ask_as("c1", more);
+        assert_eq!(heard(&s).as_deref(), Some("kc1"));
+        s.c.answer("kc1", yes).unwrap();
+        assert_eq!(s.c.question(), None);
+        s
+    };
+    let goes = json!({"about": "send", "goes_ahead_s": 3.0});
+    let next: [(&str, fn(&mut Chat)); 4] = [
+        ("Working", |s| s.say(ev::LABEL_UPDATED, json!({"label": "Working"}))),
+        ("Paused", |s| s.say(ev::LABEL_UPDATED, json!({"label": "Paused"}))),
+        ("the command", |s| assert_eq!(s.run("c1", "press #1"), "ok")),
+        ("the end of the run", |s| s.c.close_question(Outcome::Gone).unwrap()),
+    ];
+    for (what, next) in next {
+        let mut s = went(goes.clone(), true);
+        s.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+        assert_eq!(heard(&s).as_deref(), Some("kc1"), "{what}: not yet");
+        next(&mut s);
+        assert_eq!(heard(&s), None, "{what}");
+    }
+    let mut s = went(goes.clone(), true);
+    s.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k_2", "cmd_id": "c1", "summary": ASKS, "countdown_s": 60, "about": "send"}),
+    );
+    assert_eq!(heard(&s).as_deref(), Some("k_2"), "the second question has it now");
+    // After a no, or an answer to a question that waits for one, it closes at once.
+    assert_eq!(heard(&went(goes, false)), None);
+    assert_eq!(heard(&went(json!({"about": "send"}), true)), None);
+}
+
+#[test]
 fn an_app_that_changed_after_the_question_gets_nothing() {
     type Change = fn(&Chat);
     let changes: [(&str, Change, &[&str]); 10] = [

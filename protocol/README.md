@@ -72,7 +72,10 @@ on one side and not here fails the tests.
   such as "text Sarah that I am late", needs no yes for that one send. Its
   `confirm.request` has `goes_ahead_s`: once the user can see it, or has heard
   it, the client counts these seconds down, shows how to stop it, and then
-  answers yes by itself. A client that cannot show it does not answer.
+  answers yes by itself. A client that cannot show it does not answer. An open
+  microphone stays open after that yes until the label is no longer "Waiting
+  for you", a command or a new question arrives: who was speaking just then is
+  heard out for up to 5 seconds. A yes goes on, a no or stop is a no.
   When the user typed or said anything else meanwhile, or the app changed, the
   brain asks once more about the same command, without `goes_ahead_s`. What does
   not match the request word for word is asked about as always

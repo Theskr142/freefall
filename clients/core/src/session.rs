@@ -917,6 +917,11 @@ impl<T: Transport> Client<T> {
     /// Open the brain's question, or answer no when it cannot be asked here.
     fn ask(&mut self, r: &ConfirmRequest) -> Result<(), String> {
         // The brain asks one thing at a time: the one before is over for it.
+        // About the same command: it heard a yes, found the app changed and
+        // asks again (`ask_again`).
+        if self.cfg.voice_answers && r.cmd_id.as_deref().is_some_and(|c| self.asks.is_open_for(c)) {
+            self.asks.closed_by_brain(true, Instant::now());
+        }
         self.close_question(Outcome::Gone)?;
         let asked = if self.stopped {
             Err("stopped by the user".to_string())
@@ -976,6 +981,13 @@ impl<T: Transport> Client<T> {
     /// The question that waits for an answer now.
     pub fn question(&self) -> Option<&Question> {
         self.asks.current()
+    }
+
+    /// The question the microphone is open for: the one that waits, or one that
+    /// went ahead by itself until the brain goes on. The person may have been
+    /// speaking just then.
+    pub fn heard_question(&self) -> Option<&Question> {
+        self.asks.current().or_else(|| self.asks.still_heard(Instant::now()))
     }
 
     /// The person's answer to the question with this ID, spoken or typed.

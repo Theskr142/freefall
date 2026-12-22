@@ -38,6 +38,9 @@ const MAX_S: f64 = 55.0;
 const MAX_TEXT: usize = 1000;
 /// The longest wait before a command goes ahead by itself.
 const MAX_WAIT_S: f64 = 30.0;
+/// The microphone stays open this long after a send went ahead by itself, when
+/// the brain says nothing. It hears a person out for 5 s and reads the app again.
+const STILL_HEARD: Duration = Duration::from_secs(8);
 /// The longest window title in a question, in characters, and how many titles.
 const MAX_TITLE: usize = 60;
 const MAX_TITLES: usize = 2;
@@ -356,6 +359,8 @@ pub(crate) struct Asks {
     answers: VecDeque<(String, Option<Look>)>,
     /// The command whose question last went ahead by itself.
     went_ahead: Option<String>,
+    /// It went ahead by itself just now: the brain may still hear the person.
+    still_heard: Option<(Question, Instant)>,
     /// The command that last used its yes.
     used: Option<String>,
     events: Vec<AskEvent>,
@@ -420,6 +425,7 @@ impl Asks {
     /// Open `question`; the one before must be closed.
     pub(crate) fn open(&mut self, question: Question, cmd_id: String, look: Look, now: Instant) {
         debug_assert!(self.open.is_none());
+        self.still_heard = None;
         if question.goes_ahead.is_some() {
             self.went_ahead = Some(cmd_id.clone());
         }
@@ -453,6 +459,13 @@ impl Asks {
         }
     }
 
+    /// The question whose microphone stays open: a send went ahead by itself,
+    /// and the brain has not gone on yet.
+    pub(crate) fn still_heard(&self, now: Instant) -> Option<&Question> {
+        let (question, until) = self.still_heard.as_ref()?;
+        (now < *until).then_some(question)
+    }
+
     pub(crate) fn current(&self) -> Option<&Question> {
         self.open.as_ref().map(|o| &o.question)
     }
@@ -473,10 +486,14 @@ impl Asks {
     }
 
     fn close_with(&mut self, how: Outcome, yes: bool, now: Instant) -> Option<Question> {
+        self.still_heard = None;
         let o = self.open.take()?;
         self.waited += now.saturating_duration_since(o.since);
         self.remember(o.cmd_id, yes.then_some(o.look));
         self.events.push(AskEvent::Closed(o.question.id.clone(), how));
+        if how == Outcome::Yes && o.question.goes_ahead.is_some() {
+            self.still_heard = Some((o.question.clone(), now + STILL_HEARD));
+        }
         Some(o.question)
     }
 
@@ -488,6 +505,7 @@ impl Asks {
     /// Use the answer for a command. None: it was never asked about. The yes
     /// is used up here, whatever happens to the command next.
     pub(crate) fn take(&mut self, cmd_id: &str) -> Option<Option<Look>> {
+        self.still_heard = None;
         if self.is_open_for(cmd_id) {
             return Some(None);
         }
