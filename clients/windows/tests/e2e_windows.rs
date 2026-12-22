@@ -1076,6 +1076,7 @@ fn text_typed_by_number_is_what_a_windows_forms_program_saves() {
 
 /// A window that opens because of what the task did gets the next keys, with
 /// another app in front and the person's own window of the same program open.
+/// One that opens without taking the keyboard does not.
 #[test]
 fn background_keys_reach_a_window_the_task_opened() {
     if !enabled() {
@@ -1117,10 +1118,12 @@ fn background_keys_reach_a_window_the_task_opened() {
         let ours = windows.filter(|(_, w)| w.owner == target && w.on_screen);
         ours.map(|(h, _)| h).collect()
     };
+    let text = || vec![PlannedEvent::Unicode { text: "x".into() }];
     for (button, line, got) in [
+        ("Quiet", text(), "Task x"),
         ("Box", key("return"), "Box OK"),
         ("Save", key("escape"), "Save Cancel"),
-        ("New", vec![PlannedEvent::Unicode { text: "x".into() }], "New x"),
+        ("New", text(), "New x"),
     ] {
         let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 260.0], [400, 260]).unwrap();
         let (table, _) = privacy::element_table(&tree, target, [400, 260]);

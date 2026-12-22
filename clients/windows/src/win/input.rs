@@ -78,6 +78,28 @@ fn has_title_bar(h: isize) -> bool {
     style & WS_CAPTION.0 == WS_CAPTION.0
 }
 
+/// The focus, the caret's window and the active window of the thread `h`
+/// belongs to; 0 for none.
+fn keyboard_of(h: HWND) -> [isize; 3] {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; both fail for a stale handle.
+    match unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) } {
+        Ok(()) => [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize),
+        Err(_) => [0; 3],
+    }
+}
+
+/// The active window of its thread, also with another app in front. One that
+/// opens without the keyboard, such as a reminder, is not.
+fn is_active(h: isize) -> bool {
+    // A Store app's input thread is its CoreWindow's, not the frame host's.
+    let own = probe::owner_of(probe::hwnd(h)).1;
+    [h, own].iter().any(|w| keyboard_of(probe::hwnd(*w))[2] == *w)
+}
+
 /// The target's control that takes keys (`winlist::window_for_keys`, then
 /// `winlist::control_for_keys`). With nothing in `used` yet it is wherever
 /// the app's topmost window has the keyboard. It must belong to the target.
@@ -100,27 +122,14 @@ fn focus_window(target: TargetBinding, used: &[isize], clicked: isize) -> Result
     let clicked = if root == window { clicked } else { 0 };
     // A Store app's input thread is its CoreWindow's, not the frame host's.
     let window = probe::hwnd(probe::owner_of(probe::hwnd(window)).1);
-    // SAFETY: plain queries on a window of the target.
-    unsafe {
-        let thread = GetWindowThreadProcessId(window, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let reported = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
-        } else {
-            [0; 3]
-        };
-        let h = winlist::control_for_keys(reported, clicked, window.0 as isize, &|h| {
-            used.is_empty() || !elsewhere(h)
-        });
-        let h = probe::hwnd(h.ok_or(OTHER_WINDOW)?);
-        if !owned_by(h, target) {
-            return Err("off_target_window".into());
-        }
-        Ok(h)
+    let h = winlist::control_for_keys(keyboard_of(window), clicked, window.0 as isize, &|h| {
+        used.is_empty() || !elsewhere(h)
+    });
+    let h = probe::hwnd(h.ok_or(OTHER_WINDOW)?);
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
     }
+    Ok(h)
 }
 
 /// While a dialog is open its app switches the window behind it off: the user
@@ -341,10 +350,10 @@ impl WinInput {
     }
 
     /// The control the next keys go to. A window that opened since the last
-    /// action belongs to the task now.
+    /// action and took the keyboard belongs to the task now.
     fn keys_go_to(&mut self, target: TargetBinding) -> Result<HWND, String> {
         let mut titled = on_screen(target);
-        titled.retain(|(h, _)| has_title_bar(*h));
+        titled.retain(|(h, _)| has_title_bar(*h) && is_active(*h));
         for main in winlist::opened(&titled, &self.seen) {
             self.works_in(main);
         }
