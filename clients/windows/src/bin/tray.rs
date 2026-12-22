@@ -1317,7 +1317,7 @@ mod app {
         let key = text_of(item(app.settings, ID_KEY));
         if !key.trim().is_empty() {
             let Some(env) = t::key_env(&spec) else {
-                return Err("Pick a vendor first: the key is saved for the planner's vendor.".into());
+                return Err(t::KEY_FOR_WHOM.into());
             };
             write_key(env, key.trim())?;
             set_text(item(app.settings, ID_KEY), "");
