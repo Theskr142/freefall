@@ -175,10 +175,9 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
-    async def ask(self, cmd, verdict):
+    def question(self, cmd, verdict):
+        """The line the user is asked about, and what it is about."""
         s = self.s
-        key = uuid.uuid4().hex
-        await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
         # (button "Delete selected")`, `press #2 (button "OK" in dialog ...)`.
         target = (
@@ -191,7 +190,19 @@ class WireGate(SafetyGate):
         # What a line types never decides which spoken yes is enough.
         box = None if cmd.verb in {"press", "click", "double", "el_press"} else f"{element_text(cmd)} {target}"
         app = s.target_app or s.state.get("frontmost_app") or ""
-        s.question = (key, question_kind(summary, verdict.reason, box=box, app=str(app)))
+        return summary, question_kind(summary, verdict.reason, box=box, app=str(app))
+
+    async def ask(self, cmd, verdict):
+        s = self.s
+        key = uuid.uuid4().hex
+        summary, about = self.question(cmd, verdict)
+        # The send the user asked for in so many words, still only a question here.
+        asked = about == "send" and await self.as_asked(cmd, verdict)
+        if about in ("send", "send key"):
+            summary += await s.text_to_send(cmd.args.get("element"))
+        await s.label("Waiting for you")
+        s.question = (key, about)
+        order = s.order
         try:
             approved = await s.request(
                 key,
@@ -199,12 +210,21 @@ class WireGate(SafetyGate):
                 60,
                 confirm_id=key,
                 cmd_id=s.cmd_id,
+                about=about,
                 summary=summary,
                 countdown_s=60,
+                **({"goes_ahead_s": asked.seconds} if asked else {}),
+            )
+            # It may have gone ahead by itself: only while nothing has changed.
+            changed = (
+                asked and approved is True and (s.order is not order or await self.as_asked(cmd, verdict) != asked)
             )
         finally:
             s.question = None
             s.close_ear()
+            s.order = None  # one request is one press, and a task that had to ask asks again
+        if changed:
+            return await self.ask(cmd, verdict)
         await s.label("Working")
         return approved is True
 
@@ -219,6 +239,21 @@ class WireGate(SafetyGate):
             reason=v.reason,
         )
         return await super().finalize(cmd, v)
+
+    async def as_asked(self, cmd, v):
+        """The Fit when this press is exactly the send the user asked for in
+        this request (safety/order.py), else None. Only where the gate asks
+        because of the button's name or the risk score, with no key held."""
+        s = self.s
+        if cmd.verb != "el_press" or not v.reason.startswith(("target is ", "risk ")):
+            return None
+        if self.held_keys() or self.mouse_held():
+            return None
+        try:
+            return await s.as_ordered(cmd.args["element"])
+        except Exception as exc:  # what the client sent cannot be read: ask
+            s.last_error = f"send as asked: {type(exc).__name__}: {exc}"[:300]
+            return None
 
 
 class DryRunOnly(ValueError):
@@ -346,9 +381,13 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
+        if cmd.verb in MUTATING:
+            s.typed_box = None
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if cmd.verb == "el_type":
+            s.typed_box = cmd.args["element"]
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
