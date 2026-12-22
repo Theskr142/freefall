@@ -104,6 +104,7 @@ def _run(s, script, task="fill the form"):
 
 
 def test_a_1001_character_line_never_reaches_the_client_and_the_model_splits_it(monkeypatch):
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 0.7}')
     over, half = "a" * 1_001, "a" * 500
     script = [
         f'type "{over}"\npress return\n',
@@ -121,6 +122,7 @@ def test_a_1001_character_line_never_reaches_the_client_and_the_model_splits_it(
 
 
 def test_a_1000_character_line_is_sent_whole(monkeypatch):
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"step_done": 0.7}')
     line = "a" * 1_000
     result, brain, sent = _run(_session(monkeypatch), [f'type "{line}"\ndone "typed"\n'])
     assert sent == [f'type "{line}"']
