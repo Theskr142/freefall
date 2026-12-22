@@ -17,16 +17,18 @@
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId,
-    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
 use windows::core::BSTR;
@@ -173,6 +175,116 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// The window of a classic slider. UI Automation offers it as a text value that
+/// says it worked and moves nothing.
+unsafe fn trackbar(e: &IUIAutomationElement) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    // SAFETY: a property read on a live element and a class name into our buffer.
+    unsafe {
+        let hwnd = e.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid())?;
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+        class.contains("msctls_trackbar32").then_some(hwnd)
+    }
+}
+
+/// Moves a classic slider and tells its program, as a drag does.
+unsafe fn set_trackbar(hwnd: HWND, to: f64) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetParent, GetWindowLongW, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_HSCROLL, WM_USER, WM_VSCROLL,
+    };
+    const TBM_GETPOS: u32 = WM_USER;
+    const TBM_GETRANGEMIN: u32 = WM_USER + 1;
+    const TBM_GETRANGEMAX: u32 = WM_USER + 2;
+    const TBM_SETPOS: u32 = WM_USER + 5;
+    const TBS_VERT: i32 = 2;
+    const TB_THUMBPOSITION: usize = 4;
+    const TB_ENDSCROLL: usize = 8;
+    // SAFETY: messages without pointers, to the slider's own window and its parent.
+    unsafe {
+        let send = |message: u32, w: usize, l: isize| {
+            let mut out = 0usize;
+            let done = SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut out),
+            );
+            if done.0 == 0 {
+                return Err("bad_command: the slider does not answer".to_string());
+            }
+            Ok(out as i32)
+        };
+        let (low, high) = (send(TBM_GETRANGEMIN, 0, 0)?, send(TBM_GETRANGEMAX, 0, 0)?);
+        if !(f64::from(low)..=f64::from(high)).contains(&to) {
+            return Err(format!("value_refused: this slider goes from {low} to {high}"));
+        }
+        send(TBM_SETPOS, 1, to.round() as isize)?;
+        let at = send(TBM_GETPOS, 0, 0)?;
+        if f64::from(at) != to.round() {
+            return Err("value_refused: the value did not change".into());
+        }
+        let vertical = GetWindowLongW(hwnd, GWL_STYLE) & TBS_VERT != 0;
+        let scroll = if vertical { WM_VSCROLL } else { WM_HSCROLL };
+        let owner = |w| {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            pid
+        };
+        // Posted: what the program does about it may take a while.
+        if let Ok(parent) = GetParent(hwnd)
+            && owner(parent) == owner(hwnd)
+        {
+            for word in [TB_THUMBPOSITION | (at as usize & 0xffff) << 16, TB_ENDSCROLL] {
+                let _ = PostMessageW(Some(parent), scroll, WPARAM(word), LPARAM(hwnd.0 as isize));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sets a slider or number box, and says so when its value did not change.
+unsafe fn set_range(e: &IUIAutomationElement, to: f64, slider: bool) -> Result<(), String> {
+    // SAFETY: pattern calls on a live element of the bound target.
+    unsafe {
+        if let Some(hwnd) = trackbar(e) {
+            return set_trackbar(hwnd, to);
+        }
+        let range = e
+            .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            .map_err(err("act"))?;
+        let value = || range.CurrentValue().map_err(err("act"));
+        let (low, high) = (
+            range.CurrentMinimum().map_err(err("act"))?,
+            range.CurrentMaximum().map_err(err("act"))?,
+        );
+        // A number box need not have limits, and then says 0 for them.
+        if slider && !(low..=high).contains(&to) {
+            return Err(format!("value_refused: this slider goes from {low} to {high}"));
+        }
+        let before = value()?;
+        range.SetValue(to).map_err(err("act"))?;
+        // Set all the same: an empty number box says 0 too.
+        if before == to {
+            return Ok(());
+        }
+        // A browser moves it a moment later.
+        for _ in 0..20 {
+            if value()? != before {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err("value_refused: the value did not change".into())
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -265,6 +377,10 @@ impl WinAx {
                 value: e
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .is_ok(),
+                range: e
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .is_ok()
+                    || trackbar(e).is_some(),
                 default_action: e
                     .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                     .and_then(|p| p.CurrentDefaultAction())
@@ -380,6 +496,9 @@ impl Accessibility for WinAx {
                     .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                     .and_then(|p| p.DoDefaultAction()),
                 UiaAct::Focus => live.SetFocus(),
+                UiaAct::SetRange(n) => {
+                    return set_range(&live, *n, e.control_type == uia::control::SLIDER).map(|()| act.via());
+                }
                 UiaAct::SetValue(v) => live
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),

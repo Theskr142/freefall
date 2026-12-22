@@ -456,7 +456,10 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
     # Windows, Background mode: refused before anything was sent to the app.
-    "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
+    "value_refused": "that control did not take the value and still shows the old one. Write a plain number in its "
+    "range, or click it by its position and use the arrow keys.",
+    "element_no_press": "that control has no press action, so nothing was pressed. A slider or number box takes its "
+    'number with type #N "8". Otherwise click it by its position, use '
     "another listed element that leads to the same place, or say so with say.",
     "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
     "or say so with say.",
