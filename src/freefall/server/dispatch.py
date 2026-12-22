@@ -16,6 +16,7 @@ from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
 from ..platforms import resolve_platform
+from ..providers.base import BLIP_MAX_WAIT_S
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
@@ -36,6 +37,7 @@ def target(cmd, frame):
 
 
 CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
+LIMIT_NOTICE = "The model takes no more requests for now, so I wait {:.0f} seconds."
 
 # Windows Drive types one character per SendInput call with a 15 ms pause
 # (keys.rs TYPE_GAP_MS, public #939, #1129): 1,000 characters take about 15 s,
@@ -421,6 +423,13 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    async def _waits_for_model(self, seconds):
+        s = self.executor.s
+        if s.time_limit is not None:  # the task's time limit is for the task
+            s.time_limit.reschedule(s.time_limit.when() + seconds)
+        if seconds > BLIP_MAX_WAIT_S:
+            await s.emit("say", text=LIMIT_NOTICE.format(seconds))
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when

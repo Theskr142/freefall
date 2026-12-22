@@ -77,9 +77,14 @@ class ProviderError(RuntimeError):
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
 # not retried.
-BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
+BLIP_STATUS = frozenset({500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
+# A limit of so many requests a minute (free models, new accounts): the turn
+# waits until the service takes requests again. A day's limit is not waited for.
+LIMIT_MAX_WAIT_S = 60.0
+LIMIT_TOTAL_WAIT_S = 120.0  # in a row, for one turn
+LIMIT_WAITS_S = (1.0, 5.0, 15.0, 30.0)  # at least, by try; services often do not say how long
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
 
 
@@ -119,6 +124,41 @@ def _network(e: BaseException) -> bool:
     return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
 
 
+def _limit(e: BaseException) -> bool:
+    """The service takes no more requests from this account for now. A 402 with
+    a time is OpenRouter holding a small balance back while requests still run."""
+    status = _status(e)
+    return status == 429 or (status == 402 and getattr(e, "retry_after", None) is not None)
+
+
+def limited(exc: BaseException) -> bool:
+    return any(_limit(e) for e in _chain(exc))
+
+
+def limit_delay(exc: BaseException, tries: int = 0, waited: float = 0.0) -> float | None:
+    """Seconds until the service that limits this account takes the turn, or
+    None: no limit, not over within LIMIT_MAX_WAIT_S, or waited for long enough
+    (`tries` waits of `waited` seconds together)."""
+    for e in _chain(exc):
+        if not _limit(e):
+            continue
+        stated = getattr(e, "retry_after", None) or 0.0
+        if tries >= len(LIMIT_WAITS_S) or stated > LIMIT_MAX_WAIT_S:
+            return None
+        wait = max(LIMIT_WAITS_S[tries], stated + 1 if stated else 0.0)
+        return wait if waited + wait <= LIMIT_TOTAL_WAIT_S else None
+    return None
+
+
+def _limit_step(wait: float) -> str:
+    if wait <= LIMIT_MAX_WAIT_S:
+        return "Wait a minute or pick another model."
+    if not math.isfinite(wait):
+        return "The limit of this model is used up. Pick another model, add credit or try again tomorrow."
+    left = f"{math.ceil(wait / 60)} minutes" if wait < 5400 else f"{round(wait / 3600)} hours"
+    return f"The limit of this model is used up for about {left}. Pick another model or try again then."
+
+
 def blip_delay(exc: BaseException) -> float | None:
     """Seconds to wait before planning the turn once more, or None when the
     failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
@@ -137,8 +177,8 @@ def next_step(exc: BaseException) -> str | None:
         status = _status(e)
         if status in (401, 403):
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
-        if status == 429:
-            return "Wait a minute or pick another model."
+        if _limit(e):
+            return _limit_step(getattr(e, "retry_after", None) or 0.0)
         if status in BLIP_STATUS:
             return "Try again in a minute or pick another model."
         if _network(e):

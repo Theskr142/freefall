@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -94,6 +97,35 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
+# An OpenAI account without credit; Gemini's day limit and a model outside the
+# plan, both with a retryDelay of seconds.
+_USED_UP = re.compile(rb"insufficient_quota|PerDay|, limit: 0,")
+_AGAIN_IN = re.compile(rb"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)(m?)s)?")  # "7m12s", "20ms"
+
+
+def stated_wait(resp: httpx.Response, body: bytes) -> float | None:
+    """Seconds the service asks to wait, inf when waiting does not help today,
+    None when it does not say: Retry-After, OpenRouter's X-RateLimit-Reset
+    (milliseconds since 1970), or the text of Gemini and OpenAI."""
+    wait = parse_retry_after(resp.headers.get("retry-after"))
+    if resp.status_code != 429:
+        return wait
+    if _USED_UP.search(body):
+        return math.inf
+    if wait is not None:
+        return wait
+    reset = parse_retry_after(resp.headers.get("x-ratelimit-reset"))
+    if reset is not None and reset > 1e12:
+        return max(0.0, reset / 1000 - time.time())
+    delay = re.search(rb'"retryDelay"\s*:\s*"([\d.]+)s"', body)
+    if delay:
+        return parse_retry_after(delay[1].decode())
+    if (said := _AGAIN_IN.search(body)) and any(said.groups()):
+        hours, minutes, seconds = (float(n or 0) for n in said.groups()[:3])
+        return hours * 3600 + minutes * 60 + seconds / (1000 if said[4] else 1)
+    return math.inf if b"per-day" in body else None
+
+
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
@@ -148,7 +180,7 @@ async def sse_json(
             raise ProviderError(
                 text,
                 status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                retry_after=stated_wait(resp, body),
             )
         pending: list[str] = []
         async for data in _sse_data(resp):
@@ -183,6 +215,6 @@ async def post_json(
         raise ProviderError(
             f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",
             status=resp.status_code,
-            retry_after=parse_retry_after(resp.headers.get("retry-after")),
+            retry_after=stated_wait(resp, resp.content),
         )
     return resp.json()
