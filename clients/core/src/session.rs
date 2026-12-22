@@ -157,6 +157,13 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct SavedTable {
+    id: String,
+    size: [u32; 2],
+    truncated: Option<bool>,
+    entries: Vec<privacy::TableEntry>,
+}
+
 /// `press ctrl+a` (also `control+a`, in either order).
 fn is_select_all(line: &Line) -> bool {
     match line {
@@ -187,19 +194,17 @@ pub struct Client<T: Transport> {
     /// Consecutive capture failures (`grab` errors), reset by a good frame.
     capture_failures: u32,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
+    /// Only full tables, newest last. An unchanged update reuses the last ID.
+    tables: VecDeque<SavedTable>,
     /// What a field holds after a `type #N`, by list and number, and the number of
     /// that line in `lines`. The lines of one turn all carry the list from its
     /// start, so the next one finds our own text.
     typed: HashMap<(String, u32), (String, u64)>,
     lines: u64,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
     /// The picture (JPEG) the last table was read for.
     listed_for: Vec<u8>,
     table_serial: u32,
     arbiter: InputArbiter,
-    /// The last table named only a part of the app's controls.
-    list_cut: bool,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -263,11 +268,9 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             typed: HashMap::new(),
             lines: 0,
-            last_table: None,
             listed_for: Vec::new(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
-            list_cut: false,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -712,8 +715,8 @@ impl<T: Transport> Client<T> {
             Err(why) if why == NOT_RESPONDING => {
                 self.log.push(why);
                 return match self.tables.back() {
-                    Some((table, _)) if self.listed_for == picture => {
-                        let table = table.clone();
+                    Some(last) if self.listed_for == picture => {
+                        let table = last.id.clone();
                         self.send_unchanged(table, seq, size)
                     }
                     _ => Ok(()),
@@ -722,39 +725,43 @@ impl<T: Transport> Client<T> {
             tree => tree?,
         };
         self.listed_for = picture;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let (entries, truncated) = privacy::table_entries(&tree, target, size);
         // A read that stopped early lists a part too: the planner and a saved
-        // routine must not take it for all there is. Say so when that changes.
-        let truncated = truncated || self.b.ax.cut_short();
-        if std::mem::replace(&mut self.list_cut, truncated) != truncated {
-            self.last_table = None;
-        }
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        // routine must not take it for all there is.
+        let truncated = (truncated || self.b.ax.cut_short()).then_some(true);
+        if let Some(last) = self.tables.back()
+            && last.size == size
+            && last.truncated == truncated
+            && last.entries == entries
         {
-            let table = table.clone();
+            let table = last.id.clone();
             return self.send_unchanged(table, seq, size);
         }
         self.table_serial += 1;
-        let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
-        while self.tables.len() > KEEP_TABLES {
-            if let Some((old, _)) = self.tables.pop_front() {
-                self.typed.retain(|(t, _), _| *t != old);
-            }
-        }
-        self.last_table = Some((elements.clone(), size));
+        let id = format!("t{}", self.table_serial);
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
-                table,
+                table: id.clone(),
                 frame_seq: seq,
                 frame: size,
-                elements: Some(elements),
-                truncated: truncated.then_some(true),
+                elements: Some(entries.iter().map(|e| e.element.clone()).collect()),
+                truncated,
                 unchanged: None,
             },
-        )
+        )?;
+        self.tables.push_back(SavedTable {
+            id,
+            size,
+            truncated,
+            entries,
+        });
+        while self.tables.len() > KEEP_TABLES {
+            if let Some(old) = self.tables.pop_front() {
+                self.typed.retain(|(t, _), _| *t != old.id);
+            }
+        }
+        Ok(())
     }
 
     /// Reading the WebSocket answers pings. Borrow just the transport while
@@ -1321,13 +1328,18 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let table = self.tables.iter().find(|t| t.id == r.table).ok_or("stale_target")?;
+        let planned = table
+            .entries
+            .iter()
+            .find(|e| e.element.n == Some(n))
+            .ok_or("stale_target")?;
+        let el = &planned.element;
         // Re-read: the element must still be there with the same role, name
         // and frame, in the same window. Two windows of one app can look alike.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, _) = privacy::table_entries(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && e.window == el.window
@@ -1347,14 +1359,19 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let mut live = now.into_iter().filter(same);
-        let current = live.next().ok_or("stale_target")?;
+        let mut lives = now.iter().filter(|e| same(&e.element));
+        let live = lives.next().ok_or("stale_target")?;
         // A row has to name one control. Twins with the same role, names and
         // frame cannot be told apart, in the table the planner read or on
         // this re-read, so the line is refused before anything is acted on.
-        if live.next().is_some() || table.iter().filter(|e| same(e)).count() > 1 {
+        if lives.next().is_some() || table.entries.iter().filter(|e| same(&e.element)).count() > 1 {
             return Err("off_target_element: more than one element matches".into());
         }
+        // A list can reuse the same button and bounds for a different item.
+        if privacy::other_item(planned, live, &table.entries, &now) {
+            return Err("stale_target".into());
+        }
+        let current = live.element.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
