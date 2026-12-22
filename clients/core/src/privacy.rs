@@ -152,6 +152,25 @@ pub(crate) fn window_at(windows: &[[f64; 4]], [x, y]: [f64; 2]) -> Option<&[f64;
         .find(|[wx, wy, w, h]| x >= *wx && x < wx + w && y >= *wy && y < wy + h)
 }
 
+/// Why an app that is still open cannot be seen on this display. None: it can
+/// be seen, or it has no window left (a task that closed the app ends as done).
+pub fn out_of_sight(scope: &CaptureScope, display_bounds: [f64; 4], windows: &[WindowInfo]) -> Option<&'static str> {
+    let binding = scope.binding()?;
+    let mine = windows
+        .iter()
+        .filter(|w| w.owner == binding && w.rect[2] > 0.0 && w.rect[3] > 0.0);
+    let (shown, hidden): (Vec<_>, Vec<_>) = mine.partition(|w| w.on_screen);
+    if shown.iter().any(|w| intersect(w.rect, display_bounds).is_some()) {
+        None
+    } else if !shown.is_empty() {
+        Some("its window is on another display")
+    } else if !hidden.is_empty() {
+        Some("its window is minimized or on another desktop")
+    } else {
+        None
+    }
+}
+
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;

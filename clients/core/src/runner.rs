@@ -653,6 +653,7 @@ fn live<T: Transport>(
     let (mut last_frame, mut mic_done_at) = (None, None);
     let mut heard_at: Option<Instant> = None;
     let mut ended_by_brain = false;
+    let mut sight = Sight::default();
     loop {
         let now = start.elapsed();
         if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
@@ -702,6 +703,9 @@ fn live<T: Transport>(
             Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
             _ => {}
         }
+        if let Some(line) = sight.changed(c.frames_held()) {
+            output(line);
+        }
         if last_frame.is_none_or(|t| start.elapsed().saturating_sub(t) >= every) {
             c.capture_once()?;
             last_frame = Some(start.elapsed());
@@ -743,6 +747,24 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+/// Tells the user once when the app they put away holds the task up, so they
+/// can bring it back in time, and once when it can be seen again.
+#[derive(Default)]
+struct Sight(Option<&'static str>);
+
+impl Sight {
+    fn changed(&mut self, now: Option<&'static str>) -> Option<String> {
+        if self.0 == now {
+            return None;
+        }
+        self.0 = now;
+        Some(match now {
+            Some(why) => format!("waiting: the app cannot be seen ({why}); bring it back to go on"),
+            None => "the app can be seen again".into(),
+        })
+    }
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
@@ -761,6 +783,7 @@ fn wait_for_task<T: Transport>(
     // After talking a fresh frame goes out at once, not a second later.
     let mut regular = if spoken { Duration::ZERO } else { PERIOD };
     let mut last_frame = (!spoken).then_some(Duration::ZERO);
+    let mut sight = Sight::default();
     let mut title = String::new();
     let mut label = String::new();
     loop {
@@ -789,6 +812,9 @@ fn wait_for_task<T: Transport>(
         }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
+        }
+        if let Some(line) = sight.changed(c.frames_held()) {
+            output(line);
         }
         match event {
             Some(BrainEvent::Label(l)) if l.label != label => {
@@ -857,6 +883,16 @@ fn wait_for_task<T: Transport>(
 mod tests {
     use super::*;
     use crate::safety::{UserEvent, UserEventKind};
+
+    #[test]
+    fn an_app_out_of_sight_is_said_once_and_once_when_it_is_back() {
+        let mut sight = Sight::default();
+        assert_eq!(sight.changed(None), None);
+        let line = sight.changed(Some("its window is minimized")).unwrap();
+        assert!(line.contains("(its window is minimized)"), "{line}");
+        assert_eq!(sight.changed(Some("its window is minimized")), None);
+        assert_eq!(sight.changed(None).unwrap(), "the app can be seen again");
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
