@@ -99,6 +99,8 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("Hey Freefall, can you zoom in, please?", "press", dict(keys=("cmd", "="))),
         ("open example.com/a?", "open", dict(text="https://example.com/a?")),
         ('Can you type "ready?"', "type", dict(text="ready?")),
+        ("Can you press enter?", "press", dict(keys=("return",))),
+        ("Can you press ctrl+/?", "press", dict(keys=("control", "/"))),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -137,6 +139,10 @@ def test_grammar_matches(text, kind, extra):
         "Scroll down?",
         "Please open Chrome?",
         "Can you type are you there?",
+        "Can you press ctrl+?",
+        "Can you press Command+?",
+        "Can you press ctrl++?",
+        "Could you press shift ?",
         "Can you scroll down to the prices?",
         "Can you open Settings and turn on dark mode?",
         "Can you open it up?",
