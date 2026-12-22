@@ -7,7 +7,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use freefall_client_core::backend::{Input, NOT_RESPONDING};
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -23,9 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GA_ROOTOWNER,
     GUITHREADINFO, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    SendNotifyMessageW, WM_NULL, WS_CAPTION, WindowFromPoint,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WS_CAPTION, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -47,7 +46,6 @@ pub struct WinInput {
     clicked: isize,
     /// The app's windows just before Freefall's last action, minimized ones too.
     seen: Vec<isize>,
-    typist: Typist,
 }
 
 /// The keyboard is in a window of the app that Freefall did not act in.
@@ -213,14 +211,6 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-/// How long an app gets to take what was posted to it before it is asked.
-const TAKE: Duration = Duration::from_millis(50);
-/// An app that answers this fast is not busy.
-const AT_ONCE: Duration = Duration::from_millis(2);
-/// The longest wait for an app that is busy but answers: after one key, and in
-/// one line. The brain gives a line 30 s.
-const BUSY: Duration = Duration::from_secs(1);
-const BUSY_LINE: Duration = Duration::from_secs(10);
 /// Windows itself calls an app that does not answer this long "Not Responding".
 const FROZEN: Duration = Duration::from_secs(5);
 
@@ -241,147 +231,26 @@ fn answered(h: HWND) -> Result<(), String> {
     }
 }
 
-/// The window is still there.
-fn alive(h: HWND) -> bool {
-    // SAFETY: a plain query; false for a stale handle.
-    unsafe { IsWindow(Some(h)) }.as_bool()
-}
-
-/// Text for the target, as a person types it: the next key or character only
-/// goes out once the app has taken the last one.
-///
-/// Keys are posted, because dialogs and many toolkits look for Return and Tab
-/// in their message loop. The app makes the character of a posted key itself,
-/// behind everything already waiting, and some throw waiting characters away
-/// (WPF after a key it used, Chromium takes them for the key's own). So nothing
-/// may wait while a key is taken, not even its own release: Firefox looks for
-/// the character right behind the key. Characters are sent, one at a time: Qt
-/// takes a second one inside the first, and they come out backwards.
-#[derive(Default)]
-struct Typist {
-    /// When something was last posted, until a wait for it.
-    posted: Option<Instant>,
-    /// The app did not answer when it was last asked.
-    stuck: bool,
-    /// How long this line has waited for a busy app.
-    waited: Duration,
-}
-
-impl Typist {
-    /// The window that takes the next key or character, once the app has taken
-    /// what was posted: `TAKE` after that, or after a busy app answers again.
-    /// A Return or Tab may move the focus, so `window` is asked after the wait.
-    /// An app that does not answer gets nothing more.
-    fn ready(&mut self, window: &mut Window, go_on: &GoOn) -> Result<HWND, String> {
-        let Some(mut from) = self.posted else {
-            let h = window()?;
-            return answered(h).map(|()| h);
-        };
-        let (start, mut again) = (Instant::now(), false);
-        let patience = BUSY.min(BUSY_LINE.saturating_sub(self.waited));
-        loop {
-            std::thread::sleep(TAKE.saturating_sub(from.elapsed()));
-            go_on()?;
-            let h = window()?;
-            let asked = Instant::now();
-            answered(h).inspect_err(|_| self.stuck = true)?;
-            // An app that has just come back answers before it takes the key.
-            let slow = std::mem::take(&mut self.stuck) || asked.elapsed() > AT_ONCE;
-            if !slow || (again && start.elapsed() > patience) {
-                self.waited += start.elapsed();
-                self.posted = None;
-                return Ok(h);
-            }
-            (from, again) = (Instant::now(), true);
-        }
-    }
-
-    /// Post one key message to `h`.
-    fn key(&mut self, h: HWND, msg: u32, vk: u16) -> Result<(), String> {
-        // SAFETY: a pure mapping call.
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-        let extended = keys::EXTENDED_VKS.contains(&vk);
-        post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
-        self.posted = Some(Instant::now());
-        Ok(())
-    }
-
-    /// Release a key where it went down, once the app has taken it.
-    fn key_up(&mut self, focus: &mut Option<HWND>, h: HWND, vk: u16, go_on: &GoOn) -> Result<(), String> {
-        let taken = match self.posted {
-            Some(_) => self.ready(&mut || Ok(h), go_on).map(|_| ()),
-            None => Ok(()),
-        };
-        if !alive(h) {
-            // The key closed its window.
-            (self.posted, self.stuck, *focus) = (None, false, None);
-            return Ok(());
-        }
-        self.key(h, background::WM_KEYUP, vk)?;
-        if taken.is_ok() && [keys::VK_RETURN, keys::VK_TAB].contains(&vk) {
-            // They act when they go down, so there is nothing to wait for.
-            (self.posted, *focus) = (None, None);
-        }
-        taken
-    }
-
-    /// Send one character to `h`. As a notification: the app may call out
-    /// while it handles one, which Windows refuses during an ordinary send.
-    fn char(&mut self, h: HWND, unit: u16) -> Result<(), String> {
-        // SAFETY: the values are copied; the window was checked to be the target's.
-        unsafe { SendNotifyMessageW(h, background::WM_CHAR, WPARAM(unit as usize), LPARAM(1)) }.map_err(err("send"))?;
-        let taken = answered(h);
-        if alive(h) {
-            return taken;
-        }
-        // A box that closes with its last character: the rest goes elsewhere.
-        self.posted = Some(Instant::now());
-        Ok(())
-    }
-}
-
-type Window<'a> = dyn FnMut() -> Result<HWND, String> + 'a;
-type GoOn<'a> = dyn Fn() -> Result<(), String> + 'a;
-
-/// Type keys and characters; `focus` is the window they go to, kept until a
-/// key may have moved it.
-fn type_one(
-    t: &mut Typist,
-    m: &Msg,
-    focus: &mut Option<HWND>,
-    window: &mut Window,
-    go_on: &GoOn,
-) -> Result<(), String> {
-    let up = matches!(m, Msg::Key { msg, .. } if *msg == background::WM_KEYUP);
-    let h = match *focus {
-        Some(h) if up || t.posted.is_none() => h,
-        _ => *focus.insert(t.ready(window, go_on)?),
-    };
+/// Post one key or character to `h`.
+fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
+    // SAFETY: a pure mapping call.
+    let scan = |vk: u16| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
     match *m {
-        Msg::Key { vk, .. } if up => t.key_up(focus, h, vk, go_on),
-        Msg::Key { msg, vk } => t.key(h, msg, vk),
-        Msg::Char { unit } => {
-            go_on()?; // a slow app takes seconds for a long text
-            t.char(h, unit)
+        Msg::Key { msg, vk } => {
+            let extended = keys::EXTENDED_VKS.contains(&vk);
+            post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
         }
+        Msg::TypedKey { vk } => background::typed_key(vk, scan(vk))
+            .into_iter()
+            .try_for_each(|(msg, w, l)| post(h, msg, w, l)),
+        Msg::Char { unit } => post(h, background::WM_CHAR, unit as usize, 1),
         _ => Ok(()),
     }
 }
 
-fn background(
-    input: &mut WinInput,
-    events: &[PlannedEvent],
-    target: TargetBinding,
-    t: &mut Typist,
-) -> Result<&'static str, String> {
+fn background(input: &mut WinInput, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
-    let esc = monitor::esc_twice_count();
-    let go_on = || match monitor::esc_twice_count() {
-        n if n == esc && n != u64::MAX => Ok(()),
-        _ => Err("interrupted: Esc twice while typing".to_string()),
-    };
     let mut focus: Option<HWND> = None;
-    t.waited = Duration::ZERO;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -404,7 +273,6 @@ fn background(
                     input.uses(h);
                 }
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
-                t.posted = Some(Instant::now());
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let (h, screen) = target_window_at(target, x, y)?;
@@ -414,10 +282,13 @@ fn background(
                     ((delta as u16) as usize) << 16,
                     background::point_lparam(screen.x, screen.y),
                 )?;
-                t.posted = Some(Instant::now());
             }
-            Msg::Key { .. } | Msg::Char { .. } => {
-                type_one(t, &m, &mut focus, &mut || input.keys_go_to(target), &go_on)?
+            Msg::Key { .. } | Msg::TypedKey { .. } | Msg::Char { .. } => {
+                let h = match focus {
+                    Some(h) => h,
+                    None => *focus.insert(input.keys_go_to(target)?),
+                };
+                post_typed(h, &m)?;
             }
             Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
         }
@@ -600,12 +471,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => {
-                let mut typist = std::mem::take(&mut self.typist);
-                let done = background(self, events, target.ok_or("no_target_app")?, &mut typist);
-                self.typist = typist;
-                done
-            }
+            Mode::Background => background(self, events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -661,14 +527,13 @@ impl WinInput {
 mod tests {
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
-    use windows::Win32::Foundation::LRESULT;
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW,
-        IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WM_KEYFIRST, WM_KEYLAST, WNDCLASSW, WS_POPUP,
+        CreateWindowExW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW, IsWindowVisible,
+        MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -705,22 +570,6 @@ mod tests {
         HWND(rx.recv().unwrap() as *mut _)
     }
 
-    /// Type the lines as `background` does, one right behind the other.
-    fn try_lines(t: &mut Typist, h: HWND, lines: &[&str]) -> Result<(), String> {
-        for line in lines {
-            t.waited = Duration::ZERO;
-            let mut focus = None;
-            for m in background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap() {
-                type_one(t, &m, &mut focus, &mut || Ok(h), &|| Ok(()))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn type_lines(h: HWND, lines: &[&str]) {
-        try_lines(&mut Typist::default(), h, lines).unwrap();
-    }
-
     /// The text once the app has all `n` characters (or 30 s went by).
     fn arrived(h: HWND, n: usize) -> String {
         let start = Instant::now();
@@ -745,7 +594,10 @@ mod tests {
             for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
                 for lines in [&["one line"][..], &["line one\nline two"], &["Name\tValue"], &mail] {
                     let h = editor(class, each, Arc::default());
-                    type_lines(h, lines);
+                    for line in lines {
+                        let msgs = background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap();
+                        msgs.iter().for_each(|m| post_typed(h, m).unwrap());
+                    }
                     let want = lines.concat();
                     assert_eq!(arrived(h, want.chars().count()), want, "{name}, {each:?} a message");
                 }
@@ -754,138 +606,31 @@ mod tests {
     }
 
     #[test]
-    fn a_line_waits_for_the_last_key_of_the_line_before_while_the_app_is_busy() {
-        // The app takes nothing from `after` ms on, for 200 ms.
-        for (after, lines) in [
-            (0, ["a\n", "b"]),
-            (0, ["a\n", "\tb"]),
-            (0, ["a\t", "\nb"]),
-            // Busy only once the text has started, reported in #2761.
-            (25, ["\n\tH2\n", "OK"]),
+    fn a_line_that_starts_with_a_key_waits_behind_the_last_key_of_the_line_before() {
+        // A rich edit takes a Return before the characters waiting in front of it,
+        // so its Tab and Return change places whatever is posted: not tried here.
+        let both = [["a\n", "\tb"], ["a\t", "\nb"]];
+        for (name, class, pairs) in [
+            ("EDIT", w!("EDIT"), &both[..]),
+            ("rich edit", w!("RICHEDIT50W"), &both[..1]),
         ] {
-            for (name, class) in [("EDIT", w!("EDIT")), ("rich edit", w!("RICHEDIT50W"))] {
+            for lines in pairs {
                 let busy = Arc::new(Mutex::new(()));
                 let h = editor(class, Duration::ZERO, busy.clone());
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(after));
-                    let _held = busy.lock();
-                    let _ = tx.send(());
-                    std::thread::sleep(Duration::from_millis(200));
-                });
-                if after == 0 {
-                    rx.recv().unwrap();
+                let mut held = Some(busy.lock().unwrap());
+                for (n, line) in lines.iter().enumerate() {
+                    for m in background::messages(&[PlannedEvent::Unicode { text: (*line).into() }]).unwrap() {
+                        if n == 1 && matches!(m, Msg::Char { unit } if unit == b'b' as u16) {
+                            // The app takes everything it has before the b comes.
+                            held = None;
+                            arrived(h, 3);
+                        }
+                        post_typed(h, &m).unwrap();
+                    }
                 }
-                type_lines(h, &lines);
-                let want = lines.concat();
-                assert_eq!(arrived(h, want.chars().count()), want, "{name}");
+                drop(held);
+                assert_eq!(arrived(h, 4), lines.concat(), "{name}");
             }
         }
-    }
-
-    #[test]
-    fn a_frozen_app_is_reported_and_gets_no_more_text() {
-        let busy = Arc::new(Mutex::new(()));
-        let h = editor(w!("EDIT"), Duration::ZERO, busy.clone());
-        let held = busy.lock().unwrap();
-        let mut t = Typist::default();
-        let start = Instant::now();
-        assert_eq!(try_lines(&mut t, h, &["a\n", "b"]), Err(NOT_RESPONDING.into()));
-        assert!(
-            start.elapsed() < FROZEN + Duration::from_secs(3),
-            "{:?}",
-            start.elapsed()
-        );
-        // The planner tries again: still nothing goes in.
-        for _ in 0..2 {
-            assert_eq!(try_lines(&mut t, h, &["b"]), Err(NOT_RESPONDING.into()));
-        }
-        drop(held);
-        try_lines(&mut t, h, &["b"]).unwrap();
-        assert_eq!(arrived(h, 3), "a\nb");
-    }
-
-    #[test]
-    fn a_line_for_an_app_that_is_always_busy_ends_in_time() {
-        let h = editor(w!("EDIT"), Duration::from_millis(30), Arc::default());
-        let start = Instant::now();
-        type_lines(h, &["a\n".repeat(40).as_str()]);
-        assert!(
-            start.elapsed() < BUSY_LINE + Duration::from_secs(10),
-            "{:?}",
-            start.elapsed()
-        );
-        assert_eq!(arrived(h, 80), "a\n".repeat(40));
-    }
-
-    /// The text of `toolkit`, as its window procedure puts it together.
-    static TEXT: Mutex<String> = Mutex::new(String::new());
-
-    /// Takes a letter as Qt does: it looks into its queue again before the letter
-    /// is in place. And a Return as Firefox does: it wants the character right
-    /// behind the key and adds a line break itself if there is something else.
-    extern "system" fn toolkit(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        let mut next = MSG::default();
-        // SAFETY: plain message calls on this thread's own window.
-        unsafe {
-            if msg == background::WM_CHAR {
-                let _ = PeekMessageW(&mut next, Some(h), 0, 0, PM_NOREMOVE);
-                TEXT.lock()
-                    .unwrap()
-                    .push((w.0 as u8 as char).to_string().replace('\r', "\n").remove(0));
-            } else if msg == background::WM_KEYDOWN {
-                let any = PeekMessageW(&mut next, Some(h), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE).as_bool();
-                if !any || next.message != background::WM_CHAR {
-                    TEXT.lock().unwrap().push('\n');
-                }
-            }
-            DefWindowProcW(h, msg, w, l)
-        }
-    }
-
-    #[test]
-    fn letters_and_line_breaks_come_once_and_in_order_in_other_toolkits() {
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(toolkit),
-            lpszClassName: w!("FreefallToolkit"),
-            ..Default::default()
-        };
-        // SAFETY: a class with a procedure of this process.
-        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
-        let h = editor(class.lpszClassName, Duration::ZERO, Arc::default());
-        type_lines(h, &["Dear team,\nsee", " you\n\nMe"]);
-        answered(h).unwrap();
-        assert_eq!(*TEXT.lock().unwrap(), "Dear team,\nsee you\n\nMe");
-    }
-
-    #[test]
-    fn text_after_a_key_goes_where_the_key_moved_the_focus() {
-        let [first, second] = [(); 2].map(|()| editor(w!("EDIT"), Duration::ZERO, Arc::default()));
-        let (mut t, mut focus) = (Typist::default(), None);
-        let asked = std::cell::Cell::new(0);
-        for m in background::messages(&[PlannedEvent::Unicode { text: "a\tb".into() }]).unwrap() {
-            let mut window = || {
-                asked.set(asked.get() + 1);
-                Ok(if asked.get() == 1 { first } else { second })
-            };
-            type_one(&mut t, &m, &mut focus, &mut window, &|| Ok(())).unwrap();
-        }
-        assert_eq!((arrived(first, 2), arrived(second, 1)), ("a\t".into(), "b".into()));
-    }
-
-    #[test]
-    fn a_stop_ends_the_text_at_the_next_letter() {
-        let h = editor(w!("EDIT"), Duration::ZERO, Arc::default());
-        let (mut t, mut focus) = (Typist::default(), None);
-        let got = background::messages(&[PlannedEvent::Unicode { text: "abcd".into() }])
-            .unwrap()
-            .iter()
-            .enumerate()
-            .try_for_each(|(i, m)| {
-                let go_on = || if i < 2 { Ok(()) } else { Err("interrupted".to_string()) };
-                type_one(&mut t, m, &mut focus, &mut || Ok(h), &go_on)
-            });
-        assert_eq!(got, Err("interrupted".into()));
-        assert_eq!(arrived(h, 2), "ab");
     }
 }
