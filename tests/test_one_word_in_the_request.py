@@ -25,7 +25,11 @@ UNNAMED = el(7, "row", "")
 PAGE = el(8, "document", "Inbox")
 # File Explorer: a file name is a field inside its row.
 BIN = el(9, "field", "Recycle Bin")
-ELEMENTS = [NOTE, SEARCH, MAIL, REMEMBER, SEND, OK, UNNAMED, PAGE, BIN]
+CODE = el(10, "field", "Verification code")
+DIGIT = el(11, "field", "")
+MAC_MAIL = el(12, "AXRow", "Invoice March")
+CELL = el(13, "cell", "B2")
+ELEMENTS = [NOTE, SEARCH, MAIL, REMEMBER, SEND, OK, UNNAMED, PAGE, BIN, CODE, DIGIT, MAC_MAIL, CELL]
 
 
 def action(monkeypatch, request, line, *under):
@@ -43,6 +47,8 @@ def action(monkeypatch, request, line, *under):
         ("Find the payment email", 'type #2 "invoice"', []),
         ("Open the email about my password", "press #3", []),
         ("Tick remember me on the sign in page", "press #4", []),
+        ("Delete the first email", "press #12", []),
+        ("Add what I pay for rent", 'type #13 "Rent 900"', []),
     ],
 )
 def test_a_step_that_names_what_it_does_runs(monkeypatch, request_, line, under):
@@ -67,6 +73,14 @@ def test_a_step_that_names_what_it_does_runs(monkeypatch, request_, line, under)
         ("Send Bob the report", "click 5 5", [NOTE, SEND]),
         ("Send Bob the report", "press return", [NOTE]),
         ("Add a line", 'type #1 "pay now"', []),  # the text itself has the word
+        # A code box can send the form at its last digit.
+        ("Pay the rent, my code is 482913", 'type #10 "482913"', []),
+        ("Pay the rent, my code is G-482913", 'type #10 "G-482913"', []),
+        ("Pay the rent, my code is 7KQ2XD", 'type #10 "7KQ2XD"', []),
+        ("Pay the rent, my code is 482913", 'type #11 "4"', []),
+        # The Mac app types into a row with real keys: in web mail "#" deletes.
+        ("Delete the first email", 'type #12 "#"', []),
+        ("Delete the first email", 'type #12 "remove"', []),
     ],
 )
 def test_these_still_ask(monkeypatch, request_, line, under):
