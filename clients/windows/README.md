@@ -143,7 +143,9 @@ would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Shift+Space) records from the moment the status says
 Listening until it is pressed again, which sends it. Nothing else sends it:
 after 110 s it is dropped. When another program has that key, a notice says
-so; Talk is in the icon's menu too. Live runs until it is pressed again; Drive is not
+so; Talk is in the icon's menu too. "Open an app" in that menu lists the apps
+`--open` knows that are on this PC, and asks before it opens one; Enter alone
+answers Cancel. It needs no brain and no model. Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for is denied, as in the headless
 client. Settings also hold the Live model and its key, and the speech-to-text
 for Talk. For a follow-up ("April" after "March or April?") the tray sends

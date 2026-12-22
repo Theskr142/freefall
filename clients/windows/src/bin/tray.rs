@@ -50,9 +50,11 @@ mod app {
     use freefall_client_core::owner::{self, Place};
     use freefall_windows::brain::{self, StartedBrain};
     use freefall_windows::follow_up::{Conversation, FollowUps};
+    use freefall_windows::open_app as opener;
     use freefall_windows::runs::{Client, Runs, Start};
     use freefall_windows::starts::Brains;
     use freefall_windows::tray as t;
+    use freefall_windows::win::{apps, question};
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
@@ -91,6 +93,9 @@ mod app {
     const ID_STATUS: usize = 5;
     const ID_BRAIN_LOG: usize = 6;
     const ID_SIGN_IN: usize = 7;
+    /// The first app in "Open an app"; the others follow. The menu gives these
+    /// back to `WM_TRAY`; as a WM_COMMAND from elsewhere they open nothing.
+    const ID_APPS: usize = 300;
     const ID_TEXT: usize = 101;
     const ID_MODE: usize = 102;
     const ID_PRIVATE: usize = 103;
@@ -123,6 +128,10 @@ mod app {
         NoAnswer(u64),
         /// The request with this number is over: how, and the line for the log.
         Done(u64, t::End, String),
+        /// The apps the menu can offer.
+        Apps(Vec<String>),
+        /// What opening one of them came to.
+        Opened(Result<String, String>),
     }
 
     /// A brain to run on. The tray keeps one it started in `App::brains`.
@@ -204,6 +213,10 @@ mod app {
         reused: bool,
         /// The last requests and answers, in memory only.
         follow_ups: FollowUps,
+        /// The apps the menu offers, as last read.
+        apps: Vec<String>,
+        /// The question about one of them is open, or it is starting.
+        opening: bool,
     }
 
     /// The hidden tray window, for WM_CLOSE and WM_DESTROY (which may come
@@ -1155,9 +1168,9 @@ mod app {
         }
     }
 
-    fn tray_menu(hwnd: HWND, status: &str, talk: &str, running: bool, sign_in: bool) {
+    fn menu(status: &str, talk: &str, running: bool, sign_in: bool, apps: &[String]) -> Option<HMENU> {
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
+            let menu = CreatePopupMenu().ok()?;
             let s = wide(status);
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, PCWSTR(s.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -1166,18 +1179,54 @@ mod app {
             let _ = AppendMenuW(menu, MF_STRING, ID_TALK, PCWSTR(talk.as_ptr()));
             let stop = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, stop, ID_STOP, w!("Stop task"));
+            if apps.is_empty() {
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Open an app"));
+            } else if let Ok(list) = CreatePopupMenu() {
+                for (n, name) in apps.iter().enumerate() {
+                    let name = wide(name);
+                    let _ = AppendMenuW(list, MF_STRING, ID_APPS + n, PCWSTR(name.as_ptr()));
+                }
+                // It goes with the menu it is in.
+                let _ = AppendMenuW(menu, MF_POPUP, list.0 as usize, w!("Open an app"));
+            }
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings..."));
             let _ = AppendMenuW(menu, MF_STRING, ID_BRAIN_LOG, w!("Show brain log"));
             let check = if sign_in { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, check, ID_SIGN_IN, w!("Start when I sign in"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit Freefall"));
+            Some(menu)
+        }
+    }
+
+    /// Show the menu at the pointer. The id of what was picked, 0 for nothing.
+    fn pick(hwnd: HWND, menu: HMENU) -> usize {
+        unsafe {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+            let picked = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, None, hwnd, None);
             let _ = DestroyMenu(menu);
+            picked.0 as usize
         }
+    }
+
+    /// Look for the apps "Open an app" offers when the menu opens next.
+    fn read_apps(app: &App) {
+        let (hwnd, send) = (app.tray.0 as isize, app.send.clone());
+        std::thread::spawn(move || post(hwnd, Event::Apps(apps::choices(&opener::added())), &send));
+    }
+
+    /// Ask, and open the app on a yes: the user's own pick, with no brain and
+    /// no task. The tray goes on meanwhile, and offers no other app until then.
+    fn open_app(app: &mut App, name: String) {
+        app.opening = true;
+        let (hwnd, send) = (app.tray.0 as isize, app.send.clone());
+        std::thread::spawn(move || {
+            let ask = |text: &str| Some(question::ask(text, &opener::Start::default()));
+            let said = opener::run(&name, &opener::added(), &apps::Real, ask);
+            post(hwnd, Event::Opened(said), &send);
+        });
     }
 
     /// The Ready line. On a brain this tray did not start, it says so: the log
@@ -1505,6 +1554,15 @@ mod app {
                 append_log(app.task, STOPPED_FIRST);
             }
             Event::NoAnswer(_) => no_answer(app),
+            Event::Apps(apps) => app.apps = apps,
+            Event::Opened(said) => {
+                app.opening = false;
+                match said {
+                    Ok(said) => append_log(app.task, &said),
+                    Err(why) if why == opener::DECLINED => append_log(app.task, "No app opened."),
+                    Err(why) => nothing_started(app, &t::not_opened(&why)),
+                }
+            }
         }
     }
 
@@ -1570,9 +1628,22 @@ mod app {
                 if what == WM_LBUTTONUP || what == NIN_BALLOONUSERCLICK {
                     with_app(|a| show(a.task));
                 } else if what == WM_RBUTTONUP || what == WM_CONTEXTMENU {
-                    let (status, talk, running) =
-                        with_app(|a| (a.status.clone(), talk_item(a), a.runs.busy())).unwrap_or_default();
-                    tray_menu(hwnd, &status, &talk, running, starts_at_sign_in());
+                    let (status, talk, running, apps) = with_app(|a| {
+                        let apps = if a.opening { Vec::new() } else { a.apps.clone() };
+                        (a.status.clone(), talk_item(a), a.runs.busy(), apps)
+                    })
+                    .unwrap_or_default();
+                    let menu = menu(&status, &talk, running, starts_at_sign_in(), &apps);
+                    let picked = menu.map_or(0, |menu| pick(hwnd, menu));
+                    // By the list this menu showed: `App::apps` may be newer.
+                    if let Some(name) = picked.checked_sub(ID_APPS).and_then(|n| apps.get(n)) {
+                        with_app(|a| open_app(a, name.clone()));
+                    } else if picked != 0 {
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(picked), LPARAM(0));
+                        }
+                    }
+                    with_app(|a| read_apps(a));
                 }
                 LRESULT(0)
             }
@@ -1798,6 +1869,8 @@ mod app {
                     talk_key: false,
                     reused: false,
                     follow_ups: FollowUps::default(),
+                    apps: Vec::new(),
+                    opening: false,
                 })
             });
             append_log(
@@ -1818,6 +1891,7 @@ mod app {
                 with_app(|a| tell_taken_key(a));
             }
             with_app(start_brain);
+            with_app(|a| read_apps(a));
             SetTimer(Some(tray), TIMER_BRAIN, t::BRAIN_CHECK_MS, None);
 
             let mut msg = MSG::default();
@@ -1904,6 +1978,26 @@ mod app {
             );
             assert!(text.ends_with(&format!("{}\r\n", line(5_999))));
             unsafe { DestroyWindow(parent) }.unwrap();
+        }
+
+        /// Real menus, never shown.
+        #[test]
+        fn the_menu_lists_the_apps_it_can_open() {
+            let entry = 5;
+            let apps = ["Calculator", "Paint"].map(String::from);
+            let shown = menu("Ready", "Talk", false, false, &apps).unwrap();
+            let none = menu("Ready", "Talk", false, false, &[]).unwrap();
+            unsafe {
+                let list = GetSubMenu(shown, entry);
+                assert_eq!(GetMenuItemCount(Some(list)), 2);
+                let ids = [0, 1].map(|n| GetMenuItemID(list, n) as usize);
+                assert_eq!(ids, [ID_APPS, ID_APPS + 1]);
+                assert!(GetSubMenu(none, entry).is_invalid());
+                let state = GetMenuState(none, entry as u32, MF_BYPOSITION);
+                assert_eq!(state & MF_GRAYED.0, MF_GRAYED.0);
+                DestroyMenu(shown).unwrap();
+                DestroyMenu(none).unwrap();
+            }
         }
 
         /// Tests that open real boxes: only with FREEFALL_WINDOWS_E2E=1, as
@@ -2025,6 +2119,8 @@ mod app {
                         talk_key: true,
                         reused: false,
                         follow_ups: FollowUps::default(),
+                        apps: Vec::new(),
+                        opening: false,
                     })
                 });
                 let open = || unsafe { IsWindowVisible(task) }.as_bool();

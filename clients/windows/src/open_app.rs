@@ -18,6 +18,9 @@ pub const OPEN: &str = "--open";
 /// `~/.freefall`: one Start menu name a line, `#` for notes.
 pub const ADDED_FILE: &str = "open-apps.txt";
 
+/// What [`run`] says after a no.
+pub const DECLINED: &str = "nothing opened: you did not say yes";
+
 /// What the Start menu does for [`run`]; the tests stand in for it.
 pub trait StartMenu {
     /// The name on the Start menu of the app that `name` means.
@@ -63,7 +66,7 @@ pub fn run(
     let shown = start_menu.look_up(name, added).map_err(how_to_add)?;
     match ask(&format!("Open {shown} from the Start menu?")) {
         Some(true) => {}
-        Some(false) => return Err("nothing opened: you did not say yes".into()),
+        Some(false) => return Err(DECLINED.into()),
         None => {
             return Err(
                 "nothing opened: Freefall asks before it opens an app, and no one could answer (no terminal)".into(),

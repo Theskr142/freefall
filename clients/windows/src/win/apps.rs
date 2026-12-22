@@ -83,6 +83,15 @@ pub fn start_menu() -> Result<Vec<StartApp>, String> {
     in_the_shell(&Start::default(), || entries().map(|(menu, _)| menu).map_err(failed))
 }
 
+/// The apps a menu can offer: those [`open`] would open now. None with
+/// administrator rights, or when Windows does not give the Start menu.
+pub fn choices(added: &[String]) -> Vec<String> {
+    if elevated() {
+        return Vec::new();
+    }
+    start_menu().map_or_else(|_| Vec::new(), |menu| apps::choices(&menu, added))
+}
+
 /// Whether this process runs with administrator rights. Yes when Windows
 /// does not say.
 pub fn elevated() -> bool {

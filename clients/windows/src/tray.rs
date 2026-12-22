@@ -448,6 +448,14 @@ pub fn end_notice(end: End) -> &'static str {
     }
 }
 
+/// Why an app did not open, without the word that is there for the brain.
+pub fn not_opened(note: &str) -> String {
+    let why = ["bad_command: ", "open_failed: "]
+        .iter()
+        .find_map(|word| note.strip_prefix(word));
+    format!("The app did not open: {}.", why.unwrap_or(note).trim_end_matches('.'))
+}
+
 /// How often the tray looks whether its brain still runs.
 pub const BRAIN_CHECK_MS: u32 = 2000;
 
@@ -668,6 +676,14 @@ pub fn forget_sign_in(entry: &mut impl SignInEntry, tray_exe: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_an_app_did_not_open_is_said_in_plain_words() {
+        let note = crate::apps::Refusal::NotFound.to_string();
+        let said = "The app did not open: no app on the Start menu has this name.";
+        assert_eq!(not_opened(&note), said);
+        assert_eq!(not_opened("open_failed: slow."), "The app did not open: slow.");
+    }
 
     #[test]
     fn listening_shows_only_when_the_client_says_the_microphone_is_on() {

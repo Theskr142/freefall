@@ -267,6 +267,16 @@ pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Re
     Ok(first)
 }
 
+/// The apps [`find`] opens, by the names on the Start menu, for a menu to
+/// choose from: in order, each once.
+pub fn choices(start_menu: &[StartApp], added: &[String]) -> Vec<String> {
+    let opens = |app: &&StartApp| find(&app.name, start_menu, added).is_ok();
+    let mut names: Vec<String> = start_menu.iter().filter(opens).map(|app| app.name.clone()).collect();
+    names.sort_by_key(|name| fold(name));
+    names.dedup_by_key(|name| fold(name));
+    names
+}
+
 /// `asked`, folded, when it is written like the name of an app and is none of
 /// `NEVER`. This needs no Start menu; [`find`] checks the rest.
 pub fn app_name(asked: &str) -> Result<String, Refusal> {
@@ -413,6 +423,19 @@ mod tests {
         ] {
             assert_eq!(open(asked, &[]).as_deref(), Ok(app), "{asked:?}");
         }
+    }
+
+    #[test]
+    fn a_menu_offers_only_apps_that_open() {
+        let mut menu = start_menu();
+        // For the user and for everyone; and a second, different Notepad++.
+        menu.push(menu[0].clone());
+        let added = ["paint.net", "Notepad++", "Terminal", "Command Prompt"].map(String::from);
+        assert_eq!(choices(&menu, &[]), ["Calculator", "Microsoft Edge", "Notepad"]);
+        let all = ["Calculator", "Microsoft Edge", "Notepad", "Notepad++", "Paint.NET"];
+        assert_eq!(choices(&menu, &added), all);
+        menu.push(program("Notepad++", r"C:\Apps\other.exe"));
+        assert_eq!(choices(&menu, &added), [all[0], all[1], all[2], all[4]]);
     }
 
     #[test]
