@@ -101,7 +101,9 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// One frame goes out a second, and a line names the frame it was planned on:
+/// two minutes, for a slow model.
+const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
