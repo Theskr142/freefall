@@ -17,6 +17,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..act.keys import MODIFIERS, normalize_key
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -945,6 +946,9 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
+                # And a hold that ended: the planner reads this state.
+                self.state.pop("frames_held", None)
+                self.state.pop("frames_held_since", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
@@ -1298,7 +1302,7 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
-            if intent is not None:
+            if intent is not None and not self.needs_drive(intent, mode or self.mode):
                 return self.start_instant(text, intent, mode, decider, user=user, pointer=pointer)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
@@ -1580,6 +1584,18 @@ class Session:
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
+
+    def needs_drive(self, intent, mode):
+        """The Windows app refuses every shortcut with Ctrl, Alt, Shift or Win
+        in Background, so "undo" or "next tab" run here could only fail. The
+        model can do the same through the app's own buttons and menus."""
+        return (
+            mode == "background"
+            and not self.local
+            and intent.kind == "press"
+            and any(normalize_key(k) in MODIFIERS for k in intent.keys)
+            and self.platform == "windows"
+        )
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
