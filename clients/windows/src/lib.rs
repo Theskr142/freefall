@@ -61,6 +61,11 @@ pub fn disclosure(a: &Args) -> String {
     } else {
         what
     };
+    let what = if a.ask_aloud {
+        format!("{what}, and your microphone while it waits for your answer to a question,")
+    } else {
+        what
+    };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
@@ -383,6 +388,18 @@ mod tests {
         assert!(disclosure(&talk).contains("your microphone until you press Enter"));
         let live = runner::parse_args(&["--live".to_string()]).unwrap();
         assert!(disclosure(&live).contains("your microphone (Live)"));
+        assert!(!disclosure(&talk).contains("your answer"));
+        let asks = [
+            "--tray-asks",
+            "--mode",
+            "background",
+            "--private",
+            "notepad",
+            "--text",
+            "hi",
+        ]
+        .map(String::from);
+        assert!(disclosure(&runner::parse_args(&asks).unwrap()).contains("while it waits for your answer"));
     }
 
     #[test]

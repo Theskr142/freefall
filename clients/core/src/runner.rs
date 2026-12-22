@@ -13,6 +13,8 @@
 //! or `--seconds`). Drive is refused in this build.
 //! Confirmations are denied: this build refuses `--confirm ask`, which prints
 //! each one as an `ask` line and takes `answer <id> yes` on stdin (`crate::ask`).
+//! `--tray-asks` is the tray's: it shows those lines in a window, and says
+//! itself when something goes ahead that the person asked for.
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
@@ -72,6 +74,9 @@ pub struct Args {
     pub earlier: Earlier,
     /// Read each question aloud and take a spoken answer too.
     pub ask_aloud: bool,
+    /// What the person asked for goes ahead unless they stop it: the launcher
+    /// shows it and counts (`crate::ask`).
+    pub sends_as_asked: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -104,7 +109,9 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
         confirm_ask: false,
         earlier: Earlier::None,
         ask_aloud: false,
+        sends_as_asked: false,
     };
+    let mut tray_asks = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -124,6 +131,7 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
             "--speak" => a.speak = true,
             "--drive-consent" => a.drive_consent = true,
             "--ask-aloud" => a.ask_aloud = true,
+            "--tray-asks" => tray_asks = true,
             "--confirm" => {
                 a.confirm_ask = match value()?.as_str() {
                     "ask" => true,
@@ -154,6 +162,13 @@ fn parse_options(args: &[String], locals: &[&str]) -> Result<Args, String> {
     }
     if a.ask_aloud {
         return Err("--ask-aloud goes with --confirm ask, which is off in this build".into());
+    }
+    // The tray's questions, when its user turned them on in Settings.
+    if tray_asks {
+        if a.mode != Mode::Background || a.live {
+            return Err("--tray-asks goes with a request in background mode".into());
+        }
+        (a.confirm_ask, a.ask_aloud, a.sends_as_asked) = (true, true, true);
     }
     // With --live, --voice-file stands in for the microphone.
     let tasks = [a.text.is_some(), a.voice.is_some() && !a.live, a.live]
@@ -366,6 +381,10 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    if a.sends_as_asked && !verified {
+        return Err("--tray-asks needs the brain the tray started".into());
+    }
+    cfg.sends_as_asked = a.sends_as_asked;
     cfg.mode = a.mode;
     cfg.drive_consent = a.drive_consent;
     if a.confirm_ask {
@@ -1096,6 +1115,19 @@ mod tests {
         assert!(parse_args(&s(&["--speak"])).is_err(), "--speak goes with --live");
         assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
         assert!(parse_args(&s(&["--ask-aloud"])).is_err(), "off in this build");
+        // The tray's own way to ask: Background in one app, and never Live.
+        let tray = |more: &[&str]| parse_args(&s(&[&["--tray-asks", "--private", "notepad"], more].concat()));
+        let asks = tray(&["--mode", "background", "--text", "hi"]).unwrap();
+        assert!(asks.confirm_ask && asks.ask_aloud && asks.sends_as_asked);
+        for other in [
+            &["--text", "hi"][..],
+            &["--mode", "guide", "--text", "hi"],
+            &["--mode", "background", "--live"],
+        ] {
+            assert!(tray(other).is_err(), "{other:?}");
+        }
+        let plain = parse_args(&s(&["--mode", "background", "--private", "notepad", "--text", "hi"])).unwrap();
+        assert!(!plain.confirm_ask && !plain.ask_aloud && !plain.sends_as_asked);
         assert!(
             !parse_args(&s(&[])).unwrap().confirm_ask,
             "a client without UI denies by default"
