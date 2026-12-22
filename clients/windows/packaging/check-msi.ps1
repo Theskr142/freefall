@@ -292,6 +292,11 @@ try {
     }
   }
 
+  if ($Replay) {
+    . (Join-Path $PSScriptRoot "check-journey.ps1")
+    Invoke-Journey $InstallDir
+  }
+
   # The install never turns "Start when I sign in" on. Then the entry is
   # written as the tray's menu item writes it, for the uninstall to take away.
   if ($null -ne (Get-SignInEntry)) { throw "the install wrote a sign-in entry: $(Get-SignInEntry)" }
