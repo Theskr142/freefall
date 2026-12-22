@@ -239,6 +239,8 @@ pub struct AxNode {
     pub dialog: bool,
     /// The nearest open menu or dialog supplies the layer for its subtree.
     pub layer: Option<String>,
+    /// The top-level window this node was read from; None when unknown.
+    pub window: Option<i64>,
     pub children: Vec<AxNode>,
 }
 
@@ -351,6 +353,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             enabled: (!n.enabled).then_some(false),
             dialog,
             layer: layer.map(str::to_string),
+            window: n.window,
             x: n.rect[0],
             y: n.rect[1],
             w: n.rect[2],
