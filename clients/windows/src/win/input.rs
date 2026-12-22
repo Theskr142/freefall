@@ -16,13 +16,14 @@ use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -80,9 +81,29 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     }
 }
 
-/// The target's deepest visible, enabled control at global point `(x, y)`,
-/// ignoring any other app's window covering it.
+/// While a dialog is open its app switches the window behind it off: the user
+/// could not click there either.
+fn takes_input(h: HWND) -> Result<(), String> {
+    // SAFETY: plain queries on a window handle.
+    let on = unsafe { IsWindowEnabled(h).as_bool() && IsWindowEnabled(GetAncestor(h, GA_ROOT)).as_bool() };
+    if on { Ok(()) } else { Err("off_target_window".into()) }
+}
+
+/// The target's control at global point `(x, y)`: the window Windows finds
+/// there, or, when another app's window covers it, the target's deepest
+/// visible, enabled one.
 fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POINT), String> {
+    let screen = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: a plain query; the result is checked before use. It knows the
+    // target's own click-through and shaped windows, which a rectangle does not.
+    let found = unsafe { WindowFromPoint(screen) };
+    if owned_by(found, target) {
+        takes_input(found)?;
+        return Ok((found, screen));
+    }
     let windows = probe::windows();
     let top = winlist::window_at(&windows, target, x, y).ok_or("off_target_window")?;
     // A Store app's controls live under its CoreWindow, not the frame host.
@@ -94,10 +115,8 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
     if !owned_by(h, target) {
         return Err("off_target_window".into());
     }
-    let screen = POINT {
-        x: x.floor() as i32,
-        y: y.floor() as i32,
-    };
+    takes_input(probe::hwnd(top))?;
+    takes_input(h)?;
     let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
     for _ in 0..32 {
         let mut client = screen;

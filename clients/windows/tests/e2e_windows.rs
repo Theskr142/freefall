@@ -1030,7 +1030,7 @@ fn background_mouse_and_wheel_reach_occluded_target_window() {
         .out
         .recv_timeout(Duration::from_secs(5))
         .expect("occluded target fixture saw no wheel");
-    assert_eq!(wheeled, "wheel delta=-120");
+    assert_eq!(wheeled, "wheel delta=-40"); // one line
     assert!(
         cover_fx.out.recv_timeout(Duration::from_millis(200)).is_err(),
         "covering fixture must not receive the background wheel"
@@ -1048,4 +1048,83 @@ fn background_mouse_and_wheel_reach_occluded_target_window() {
             .unwrap_err()
             .contains("off_target_window")
     );
+}
+
+#[test]
+fn background_clicks_are_refused_where_the_app_takes_none() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow, WindowFromPoint};
+
+    win::init().unwrap();
+    let fx = fixture();
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let frame = [bounds[2].round() as u32, bounds[3].round() as u32];
+    let tree = b.ax.tree(target, bounds, frame).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, frame);
+    let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+    let x = bounds[0] + button.x as f64 + button.w as f64 / 2.0;
+    let y = bounds[1] + button.y as f64 + button.h as f64 / 2.0;
+    let click = [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    let wheel = [PlannedEvent::MouseMove { x, y }, PlannedEvent::Scroll { dx: 0, dy: -1 }];
+    let quiet = |f: &Fixture| f.out.recv_timeout(Duration::from_millis(300)).is_err();
+
+    // Nothing covers it: the button gets the click, as before.
+    b.input.post(&click, Mode::Background, Some(target)).unwrap();
+    assert_eq!(fx.out.recv_timeout(Duration::from_secs(5)).unwrap(), "pressed name=");
+
+    // Behind a dialog the app switches its window off, covered or not.
+    let windows = win::probe::windows();
+    let hwnd = win::probe::hwnd(windows.iter().find(|(_, w)| w.owner == target).unwrap().0);
+    let mut cover = None;
+    for covered in [false, true] {
+        if covered {
+            let other = fixture();
+            let point = POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // SAFETY: a plain hit test on screen coordinates.
+            while win::probe::pid_of(unsafe { WindowFromPoint(point) }) != other.pid {
+                assert!(Instant::now() < deadline, "the second window did not cover the button");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cover = Some(other);
+        }
+        // SAFETY: the fixture's own window.
+        let _ = unsafe { EnableWindow(hwnd, false) };
+        for events in [&click[..], &wheel[..]] {
+            let refused = b.input.post(events, Mode::Background, Some(target));
+            assert_eq!(refused, Err("off_target_window".into()), "covered: {covered}");
+        }
+        assert!(quiet(&fx), "covered: {covered}");
+        // Control: switched on again, it takes the click.
+        // SAFETY: as above.
+        let _ = unsafe { EnableWindow(hwnd, true) };
+        b.input.post(&click, Mode::Background, Some(target)).unwrap();
+        assert_eq!(fx.out.recv_timeout(Duration::from_secs(5)).unwrap(), "pressed name=");
+    }
+
+    // Minimized: another app's window is at the point, and nothing gets the click.
+    // SAFETY: as above.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+    std::thread::sleep(Duration::from_millis(500));
+    for events in [&click[..], &wheel[..]] {
+        let refused = b.input.post(events, Mode::Background, Some(target));
+        assert_eq!(refused, Err("off_target_window".into()));
+    }
+    assert!(quiet(&fx) && quiet(cover.as_ref().unwrap()));
 }

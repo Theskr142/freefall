@@ -188,8 +188,8 @@ WINDOWS_BACKGROUND_HINT = (
     "win are refused here, except press ctrl+a just before type #N. " + EDIT_TEXT_HINT + " Write a key once per "
     "press (press backspace, press backspace): xN repeats clicks only. Pressing an element can bring the app to "
     "the front, typed keys never do. So in a calculator never press its buttons: type the whole sum as keys in "
-    'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks land only '
-    "where no other window covers the app."
+    'one line, digits, operators and = (type "7*6="), and read the result from the screen. Clicks and scrolls '
+    "also reach a part of the app that another window covers."
 )
 
 # The same hints for a client that refused press ctrl+a (NO_REPLACE_HINT).
