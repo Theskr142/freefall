@@ -229,6 +229,8 @@ pub struct Patterns {
     pub selection_item: bool,
     pub expand_collapse: bool,
     pub value: bool,
+    /// RangeValuePattern, or a classic slider: set to a number.
+    pub range: bool,
     /// LegacyIAccessiblePattern: classic Win32 controls that offer none of
     /// the patterns above still have a default action (from public #75).
     pub default_action: bool,
@@ -369,7 +371,7 @@ pub fn locate<'a>(
 }
 
 /// What the backend does through UI Automation for one action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiaAct {
     Invoke,
     Toggle,
@@ -380,6 +382,8 @@ pub enum UiaAct {
     Focus,
     /// ValuePattern.SetValue with the whole new value.
     SetValue(String),
+    /// RangeValuePattern.SetValue: the slider or number box holds this number.
+    SetRange(f64),
 }
 
 impl UiaAct {
@@ -388,7 +392,7 @@ impl UiaAct {
         match self {
             UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
             UiaAct::Focus => "ax-focus",
-            UiaAct::SetValue(_) => "ax-value",
+            UiaAct::SetValue(_) | UiaAct::SetRange(_) => "ax-value",
         }
     }
 }
@@ -436,6 +440,15 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
+        // Before the text value: "3" after a "1" is 13, and a classic slider
+        // accepts text and does not move.
+        AxAction::Insert(text) | AxAction::Replace(text)
+            if p.range && matches!(e.control_type, control::SLIDER | control::SPINNER) =>
+        {
+            let number = text.trim().trim_end_matches('%').trim_end();
+            let number = number.parse().ok().filter(|n: &f64| n.is_finite());
+            UiaAct::SetRange(number.ok_or("value_refused: a slider or number box takes a plain number")?)
+        }
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
             UiaAct::SetValue(format!("{current}{}", crlf(text)))
@@ -1024,6 +1037,34 @@ mod tests {
         };
         other.patterns.default_action = true;
         assert!(plan_act(&other, &AxAction::Insert("x".into()), None, false).is_err());
+    }
+
+    #[test]
+    fn a_slider_or_number_box_is_set_to_the_typed_number() {
+        let mut slider = UiaElement {
+            control_type: control::SLIDER,
+            ..Default::default()
+        };
+        slider.patterns.range = true;
+        // A classic slider also claims to take text: "0" and "8" must not become "08".
+        slider.patterns.value = true;
+        let set = |e: &UiaElement, text: &str| plan_act(e, &AxAction::Insert(text.into()), Some("0"), true);
+        for kind in [control::SLIDER, control::SPINNER] {
+            slider.control_type = kind;
+            for (text, number) in [("8", 8.0), (" 40 %", 40.0), ("-2.5", -2.5)] {
+                let act = set(&slider, text).unwrap();
+                assert_eq!((act.via(), act), ("ax-value", UiaAct::SetRange(number)));
+            }
+            for text in ["loud", "", "inf", "NaN"] {
+                assert!(set(&slider, text).is_err(), "{text}");
+            }
+        }
+        // After ctrl+a it is the same number.
+        let replace = plan_act(&slider, &AxAction::Replace("3".into()), Some("12"), true);
+        assert_eq!(replace.unwrap(), UiaAct::SetRange(3.0));
+        // A text field keeps its text.
+        slider.control_type = control::EDIT;
+        assert_eq!(set(&slider, "8").unwrap(), UiaAct::SetValue("08".into()));
     }
 
     #[test]
