@@ -1,6 +1,6 @@
 """One retry for a model blip, only before any line of the turn ran.
 
-A single 5xx, timeout or dropped stream used to end the task with "That
+A single 429, 5xx, timeout or dropped stream used to end the task with "That
 did not work". The brain now plans the same turn once more after a short wait
 (1 s, or the server's Retry-After up to 5 s) when nothing of the turn went to
 the dispatcher, and a failure that ends the task says what to do next.
@@ -59,8 +59,8 @@ def test_a_blip_before_any_line_is_planned_once_more(exc):
 
 
 def test_retry_after_is_honoured_up_to_five_seconds():
-    assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=3)) == 3
-    assert blip_delay(ProviderError("HTTP 503 from x", status=503, retry_after=120)) == 5
+    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=3)) == 3
+    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=120)) == 5
     _, _, _, waits = run(ProviderError("HTTP 503 from x", status=503, retry_after=2.5), "click 1 1\n", max_turns=1)
     assert waits == [2.5]
     assert parse_retry_after("7") == 7 and parse_retry_after(" 1.5 ") == 1.5
@@ -70,23 +70,15 @@ def test_retry_after_is_honoured_up_to_five_seconds():
 
 def test_two_blips_in_a_row_stop_with_a_next_step():
     result, provider, backend, waits = run(
-        ProviderError("HTTP 503 from api.example.com: overloaded", status=503),
-        ProviderError("HTTP 503 from api.example.com: overloaded", status=503),
+        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
+        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
         'click 1 1\ndone "never"\n',
     )
     assert len(provider.calls) == 2, "one retry, never a second"
     assert _clicks(backend) == 0
     assert result.status == "error"
-    assert result.error.startswith("Try again in a minute or pick another model.")
-    assert "after one retry" in result.error and "HTTP 503" in result.error
-
-
-def test_a_limit_that_stays_ends_the_task_after_four_waits():
-    limit = ProviderError("HTTP 429 from api.example.com: rate limited", status=429)
-    result, provider, _, waits = run(*[limit] * 9)
-    assert len(provider.calls) == 5 and waits == [1, 5, 15, 30]
-    assert result.status == "error" and result.error.startswith("Wait a minute or pick another model.")
-    assert "after 4 retries" in result.error and "HTTP 429" in result.error
+    assert result.error.startswith("Wait a minute or pick another model.")
+    assert "after one retry" in result.error and "HTTP 429" in result.error
 
 
 @pytest.mark.parametrize(
@@ -112,14 +104,15 @@ def test_a_refused_key_says_where_to_fix_it():
 
 def test_never_again_once_a_line_of_the_turn_went_out():
     result, provider, backend, waits = run(
-        ["click 100 200\n", ProviderError("HTTP 503 from x", status=503)], 'done "opened"\n'
+        ["click 100 200\n", ProviderError("HTTP 503 from x", status=503)], 'click 100 200\ndone "twice"\n'
     )
-    # A line of the turn was handed on: planning the turn again could repeat
-    # it. The line runs and the next turn goes on (test_reply_breaks_off.py).
-    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 4", "Turn 2 of 4"]
-    assert _clicks(backend) == 1
+    assert len(provider.calls) == 1, "a line of the turn was handed on: planning again could repeat it"
+    # Handed to the dispatcher, but the failed stream cancels it before the
+    # click is posted (the fake fails on the very next chunk). It still counts
+    # as gone: no second plan of this turn.
+    assert _clicks(backend) == 0
     assert waits == []
-    assert result.status == "done", result.error
+    assert result.status == "error" and result.error.startswith("Try again in a minute")
 
 
 def test_a_stop_during_the_wait_ends_the_task_without_planning_again():

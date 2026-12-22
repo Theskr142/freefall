@@ -207,9 +207,9 @@ def _plan_with(model):
     [
         (
             "freefall.providers.example",
-            "ProviderError('HTTP 503 from api.example.com: overloaded')",
+            "ProviderError('HTTP 429 from api.example.com: rate limited')",
             False,
-            "HTTP 503 from api.example.com: overloaded",
+            "HTTP 429 from api.example.com: rate limited",
         ),
         # Transport errors leave the adapter unwrapped (providers/_http.py),
         # raised inside the HTTP library.
