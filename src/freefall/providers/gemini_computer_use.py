@@ -17,7 +17,7 @@ import re
 import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
-from ..act.keys import normalize_key
+from ..act.keys import command_key, normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from ._http import sse_json
 from .gemini import output_budget
@@ -151,8 +151,7 @@ def normalize_gemini_key(raw: str) -> str | None:
         return "forwarddelete"
     token = _GEMINI_KEY_ALIASES.get(token, token)
     key = normalize_key(token)
-    # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if sys.platform == "win32" and key == "delete" else key
+    return command_key(key) if key is not None else None
 
 
 def _extract_xy(

@@ -33,7 +33,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from .act.keys import parse_combo
+from .act.keys import command_key, parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
@@ -416,7 +416,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
-        return ["press " + "+".join(intent.keys)]
+        return ["press " + "+".join(map(command_key, intent.keys))]
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":

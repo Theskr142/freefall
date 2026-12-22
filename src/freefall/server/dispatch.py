@@ -228,6 +228,29 @@ class WireGate(SafetyGate):
         return await super().finalize(cmd, v)
 
 
+# Names the Windows and Linux clients read as the brain does. Every other name goes out as the brain checked it.
+SHARED_KEY_WORDS = frozenset({"ctrl", "alt", "win", "enter", "esc", "backspace"})
+
+
+def key_line(cmd) -> str:
+    """The key line a Windows or Linux client runs. The brain knows more names
+    than those clients (`press del`, `press pgdn`, `press arrowleft`), and on
+    Windows `press delete` is forward Delete here but Backspace there."""
+    keys = cmd.args["keys"] if cmd.verb == "press" else [cmd.args["key"]]
+    if keys[0] in ("mouse", "all") or keys == ["+"]:
+        return cmd.raw
+    written = cmd.raw.partition(" ")[2].replace(" ", "").lower().split("+")
+    for i, word in enumerate(written[: len(keys)]):
+        if word in SHARED_KEY_WORDS and normalize_key(word) == keys[i]:
+            keys = [*keys[:i], word, *keys[i + 1 :]]
+    return f"{cmd.verb} {'+'.join(keys)}"
+
+
+def wire_line(cmd, platform) -> str:
+    """The line the client gets for `cmd`."""
+    return key_line(cmd) if platform != "macos" and cmd.verb in ("press", "hold", "release") else cmd.raw
+
+
 class DryRunOnly(ValueError):
     """A scripted (fake:) planner asked to act outside dry-run."""
 
@@ -341,7 +364,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
+            line=wire_line(cmd, resolve_platform(s.platform)),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,

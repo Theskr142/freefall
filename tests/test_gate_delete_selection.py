@@ -119,13 +119,13 @@ EXPLORER = (
 @pytest.mark.parametrize("line", ["press del", "press ctrl+a\npress del", "press ctrl+d"])
 def test_a_file_name_in_a_list_is_not_a_text_field(monkeypatch, select, line):
     ran, asked = run(monkeypatch, f'{select}\n{line}\ndone "ok"\n', elements=EXPLORER)
-    assert not {"press del", "press ctrl+d"} & set(ran) and len(asked) == 1
+    assert not {"press del", "press forwarddelete", "press ctrl+d"} & set(ran) and len(asked) == 1
 
 
 @pytest.mark.parametrize("focus", ["click 90 5", "press #2", "click 20 30\nclick 90 5"])
 def test_the_search_box_beside_the_list_is_a_text_field(monkeypatch, focus):
     ran, asked = run(monkeypatch, f'{focus}\npress ctrl+a\npress del\ndone "ok"\n', elements=EXPLORER)
-    assert ran[-1] == "press del" and asked == []
+    assert ran[-1] == "press forwarddelete" and asked == []
 
 
 @pytest.mark.parametrize(
@@ -147,7 +147,7 @@ def test_a_line_break_typed_by_number_counts_as_return(monkeypatch):
 @pytest.mark.parametrize("again", ["click 10 5", "click 90 5", "focus #2", 'type #1 "New"'])
 def test_a_field_chosen_again_after_return_counts(monkeypatch, again):
     ran, asked = run_yes(monkeypatch, f'click 10 5\npress return\n{again}\npress del\ndone "ok"\n', EXPLORER)
-    assert ran[-1] == "press del" and asked == []
+    assert ran[-1] == "press forwarddelete" and asked == []
 
 
 @pytest.mark.parametrize("key", ["enter", "space"])  # enter: the Return before it is written another way
@@ -162,7 +162,7 @@ def test_a_field_chosen_again_after_return_counts(monkeypatch, again):
 def test_a_key_that_edits_elsewhere_leaves_the_focus_unknown(monkeypatch, before, key):
     script = f'{before}\npress {key}\ndone "ok"\n'
     ran, asked = run_yes(monkeypatch, script, EXPLORER, refuse=f"press {key}")
-    assert ran == before.splitlines() and len(asked) == 1
+    assert ran == before.replace("press del", "press forwarddelete").splitlines() and len(asked) == 1
 
 
 def test_a_reported_list_item_asks(monkeypatch):
