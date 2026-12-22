@@ -177,7 +177,8 @@ def _transcription_error(spec: str, exc: Exception) -> str:
     if isinstance(exc.__cause__, httpx.TransportError):
         exc = exc.__cause__
     reason = stt_failure_reason(exc)
-    if WEB_PAGE not in str(exc) and (why := refusal(ProviderError(str(exc)))) is not None:
+    status = int(reason[5:]) if reason.startswith("HTTP ") else None
+    if WEB_PAGE not in str(exc) and (why := refusal(ProviderError(str(exc), status=status))) is not None:
         return SPEECH_REFUSED[why]
     if reason.startswith("HTTP "):
         return f"Transcription failed ({reason})."
