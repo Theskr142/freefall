@@ -359,6 +359,42 @@ unsafe fn one_line(e: &IUIAutomationElement, text: &str, field: Option<HWND>, co
     }
 }
 
+/// The keyboard is in this box.
+fn has_keyboard(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries into our own struct; a stale handle fails.
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) }.is_ok() && gui.hwndFocus == h
+}
+
+/// The window of this box is in front, or one that belongs to it.
+fn in_front(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetForegroundWindow};
+    // SAFETY: plain queries; a stale handle gives null.
+    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == GetAncestor(h, GA_ROOTOWNER) }
+}
+
+/// With the app in front the next key, often Return, goes to the control with
+/// the keyboard: give it to the box that gets the text. With another app in
+/// front it stays there, and the key goes to the box used last.
+unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), String> {
+    if has_keyboard(field) || !in_front(field) {
+        return Ok(());
+    }
+    // SAFETY: a live element of the target.
+    let _ = unsafe { live.SetFocus() };
+    for _ in 0..10 {
+        if has_keyboard(field) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err("uia: act: the box does not take the keyboard".into())
+}
+
 /// Puts a text into a classic edit box the way typing does. A text set through
 /// UI Automation shows up, but some boxes do not tell their program: a drop-down
 /// and a box with several lines. The program then goes on with the old text.
@@ -714,6 +750,7 @@ impl Accessibility for WinAx {
                     return Err("field_not_emptied: this field can have several lines".into());
                 }
                 if let Some(field) = field {
+                    give_keyboard(&live, field)?;
                     return replace_text(field, text).map(|()| act.via());
                 }
             }

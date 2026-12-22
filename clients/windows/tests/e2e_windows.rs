@@ -795,12 +795,16 @@ fn two_windows_of_one_app_are_told_apart() {
 
 /// A text set through UI Automation shows up in a drop-down and in a box with
 /// several lines, but their program is not told and goes on with the old one.
+/// Return after the text goes to the same box.
 #[test]
 fn a_program_hears_of_the_text_typed_by_number() {
     if !enabled() {
         return;
     }
+    use freefall_client_core::plan::PlannedEvent;
     const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return') } }; \
         $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text.Replace([string][char]13, '')) }; \
         foreach ($n in 'Drop','Lines','Line','Short','Full','Number') { \
             $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
@@ -808,7 +812,7 @@ fn a_program_hears_of_the_text_typed_by_number() {
                 else { New-Object Windows.Forms.TextBox }; \
             if ($n -eq 'Lines') { $c.Multiline = $true; $c.Height = 50 }; \
             if ($n -in 'Short','Full') { $c.MaxLength = 4 }; if ($n -eq 'Full') { $c.Text = 'shopping' }; \
-            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
         $f.Height = 400; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
     win::init().unwrap();
     let mut child = Command::new("powershell")
@@ -852,24 +856,37 @@ fn a_program_hears_of_the_text_typed_by_number() {
         if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
             wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
         }
+        let at = ((e.x + e.w / 2) as f64, (e.y + e.h / 2) as f64);
+        b.input.acted_in(e.window.expect("its window"), at);
+        let key = || "return".to_string();
+        let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+        let posted = b.input.post(&press, Mode::Background, Some(target));
+        let heard = out.recv_timeout(Duration::from_secs(5)).ok();
+        if heard != Some(format!("{name}: Return")) {
+            wrong.push(format!("Return after {name}: posted {posted:?}, heard {heard:?}"));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Only a box whose window says it has one line is emptied. The program hears
-/// of it, and the text in a box with several lines stays.
+/// of it, and the text in a box with several lines stays. Return goes to the
+/// emptied box.
 #[test]
 fn a_box_with_one_line_is_emptied_and_no_other() {
     if !enabled() {
         return;
     }
+    use freefall_client_core::plan::PlannedEvent;
     const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return') } }; \
         $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text) }; \
         foreach ($n in 'Line','Lines','Drop') { \
             $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
                 else { New-Object Windows.Forms.TextBox }; \
             if ($n -eq 'Lines') { $c.Multiline = $true }; $c.Text = 'old'; $c.Height = 40; \
-            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
         $f.Height = 320; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
     win::init().unwrap();
     let mut child = Command::new("powershell")
@@ -907,6 +924,18 @@ fn a_box_with_one_line_is_emptied_and_no_other() {
         let heard = out.recv_timeout(Duration::from_secs(3)).ok();
         if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
             wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
+        }
+        if says.is_err() {
+            continue;
+        }
+        let at = ((e.x + e.w / 2) as f64, (e.y + e.h / 2) as f64);
+        b.input.acted_in(e.window.expect("its window"), at);
+        let key = || "return".to_string();
+        let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+        let posted = b.input.post(&press, Mode::Background, Some(target));
+        let heard = out.recv_timeout(Duration::from_secs(5)).ok();
+        if heard != Some(format!("{name}: Return")) {
+            wrong.push(format!("Return after {name}: posted {posted:?}, heard {heard:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1398,10 +1427,7 @@ fn background_keys_stay_in_the_window_the_task_works_in() {
         .unwrap_or_else(|| panic!("no field of the task's window in {table:?}"));
     b.ax.act(target, field, &AxAction::Insert("d".into())).unwrap();
     b.input.acted_in(task.0 as i64, task_at);
-    eprintln!(
-        "the other app is still in front: {}",
-        unsafe { GetForegroundWindow() } == front
-    );
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
     post(&mut b, &enter).unwrap();
     assert_eq!((text(task), text(mine)), ("cd".into(), "a".into()));
     let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
