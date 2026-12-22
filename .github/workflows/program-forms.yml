@@ -1,0 +1,41 @@
+# Throwaway measurement, only on the windows-rc-try-program-forms branch; never
+# merged. It opens our own two small forms on the runner's own desktop
+# and types made-up words, with a scripted planner. Read-only token, no secrets,
+# actions pinned by commit.
+name: Program forms
+
+on:
+  push:
+    branches: ["windows-rc-try-program-forms"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+  PYTHONUTF8: "1"
+
+jobs:
+  apps:
+    name: Program forms on ${{ matrix.os }}
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update && rustup default "$RUST_TOOLCHAIN"
+      - name: Run
+        shell: pwsh
+        run: |
+          Copy-Item "scripts\acts\program-forms" C:\p -Recurse
+          & C:\p\run.ps1
