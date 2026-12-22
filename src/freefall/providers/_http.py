@@ -11,7 +11,7 @@ import httpx
 
 from ..config import _is_loopback, from_tray
 from ..redact import redact_provider_text
-from .base import WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
+from .base import DAILY, NOT_IN_PLAN, WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -82,7 +82,7 @@ async def aclose_all() -> None:
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
-    text = body.decode("utf-8", "replace")
+    text, tail = body.decode("utf-8", "replace"), ""
     if text.lstrip("\ufeff \t\r\n").lower().startswith(("<!doctype html", "<html")):
         return WEB_PAGE
     try:
@@ -96,13 +96,20 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
             if isinstance(code, (str, int)) and str(code) not in text:
                 # After the message, not before: "invalid_api_key: Incorrect..."
                 # reads to redact() as "api_key: <value>" and loses a word.
-                text = f"{text} ({code})"
+                tail = f" ({str(code)[:60]})"
+            if ", limit: 0," in text:  # Gemini names the limit far into a long message
+                text = f"{NOT_IN_PLAN}: {text}"
+            elif "PerDay" in json.dumps(err.get("details")):  # and says only here that it is a day's limit
+                text = f"{DAILY}: {text}"
         else:
             text = str(err)
     except (ValueError, AttributeError):
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
-    return redact_provider_text(text)[:limit]
+    text = redact_provider_text(text + tail)
+    if len(text) > limit and text.endswith(tail):  # the code says what a long message is about
+        return text[: limit - len(tail)] + tail
+    return text[:limit]
 
 
 async def read_to_end(rest: AsyncIterator[Any], url: str | httpx.URL) -> None:
