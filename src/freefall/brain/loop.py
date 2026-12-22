@@ -55,6 +55,7 @@ from ..safety.gate import (
     Verdict,
     is_focus_key,
     leaves_field_at,
+    presses_return,
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -140,6 +141,12 @@ KILL_POLL_S = 0.05
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+# What the clients call an item of a list or table. File Explorer gives each
+# file's name as a text field inside its row, but a click there selects the
+# file, and Delete deletes it.
+ROW_ROLES = {"row", "cell", "listitem", "AXRow", "AXCell"}
+# Backspace, Delete and Ctrl+A edit or select a text field's own text.
+EDIT_KEYS = (["delete"], ["forwarddelete"], ["control", "a"])
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -554,6 +561,9 @@ class Brain:
         # held mouse button went down.
         self._pointer_at: tuple[int, int] | None = None
         self._focus: dict | None = None  # planned keyboard focus, None = unknown
+        # Does Delete edit text in that field? Not in a list row, and not after
+        # a Return, which can move on to a file (Explorer's address bar).
+        self._focus_edits = False
         self._client_stale = False  # a line planned this turn moves focus: the client's report is old
         self._planned_held: set[str] = set()  # keys held once the planned lines have run
         # Bundle id of the app in front when the turn began, until a planned
@@ -1031,6 +1041,18 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    def _edits_text(self, el: dict | None) -> bool:
+        """A text field that is not part of a row or cell of this turn's table."""
+        if not el or el.get("role") not in TEXT_ROLES:
+            return False
+        if self.table is None or "x" not in el:
+            return True
+        x, y = el["x"] + el["w"] / 2, el["y"] + el["h"] / 2
+        return not any(
+            r.get("role") in ROW_ROLES and r["x"] <= x < r["x"] + r["w"] and r["y"] <= y < r["y"] + r["h"]
+            for r in self.table.elements.values()
+        )
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -1067,7 +1089,9 @@ class Brain:
         app: the bundle id of the app keys went to when the turn began
         (`_plan_app`, read by `front_bundle()`), until a line planned before
         this one may have sent keys elsewhere (`keeps_app`); then None for the
-        rest of the turn."""
+        rest of the turn.
+        selection: only on a Delete line (`gate.deletes_selection`) when no
+        text field is known to have focus, so it may delete files or messages."""
         v, a = cmd.verb, cmd.args
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
@@ -1086,6 +1110,13 @@ class Brain:
         elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
         targets = [e for e in out if e]
+        focused = self._focused()
+        in_field = bool(focused) and all(e.get("role") in TEXT_ROLES for e in focused)
+        # A fresh report from the client says where focus is now.
+        edits = in_field and (self._focus_edits or focused[-1] is not self._focus)
+        plan = {"targets": targets, "held": held, "app": app}
+        if not edits and self.gate.deletes_selection(cmd, held):
+            plan["selection"] = True
         # Planned state after this line.
         if v in ("move", "click", "double", "scroll") and "x" in a:
             self._pointer_at = (a["x"], a["y"])
@@ -1109,15 +1140,22 @@ class Brain:
                 self._focus = None
             elif v in ("el_focus", "el_type"):
                 self._focus = a.get("element")
+                self._focus_edits = self._edits_text(self._focus)
             elif v == "type":
                 pass  # typing stays in the focused element
+            elif edits and v == "press" and a["keys"] in EDIT_KEYS and not held:
+                pass  # so do these keys
             elif v in ("el_press", "click", "double") or focus_key:
                 # A text field keeps focus once clicked; a button may open a
                 # dialog whose default button takes it.
                 el = a.get("element") if v == "el_press" else (targets[0] if targets else None)
+                if el is not self._focus or not focus_key:
+                    self._focus_edits = self._edits_text(el)
                 self._focus = el if el and el.get("role") in TEXT_ROLES else None
             else:
                 self._focus = None
+            if presses_return(cmd) or (v in ("el_type", "type") and any(c in a["text"] for c in "\n\r")):
+                self._focus_edits = False
         if v in ("click", "double"):
             hit = targets[0] if targets else None
         elif v in ("move", "scroll") and "x" in a:
@@ -1126,7 +1164,7 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
-        return {"targets": targets, "held": held, "app": app}
+        return plan
 
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an
