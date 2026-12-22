@@ -116,10 +116,6 @@ RETARGET_POLL_S = 0.05
 # for the planner's frame. Reading a long web page took 0.5 to 1.1 s. The time
 # counts from the request, so a planner that needs longer never waits here.
 NAMES_WAIT_S = 1.0
-# Turns in a row whose every line was refused before a run stops as stuck
-# (public #1226): a refused line never reaches the client, so the screen
-# cannot change and more turns only repeat the refusal.
-REFUSED_TURNS_LIMIT = 3
 # A repeated click whose screen changed after it only where the screen was
 # also seen changing on its own, before an action of the task (a clock, a
 # spinner, an animated badge), away from where it landed and in an area
@@ -131,7 +127,16 @@ REPEAT_NEAR_PX = 48
 REPEAT_CHANGE_LEVEL = 8
 REPEAT_AREA_SLACK_PX = 16
 REPEAT_QUIET_TURNS = 4
-REFUSED_STUCK = "every line was refused"
+# Turns in a row whose every desktop line was refused before a run stops as stuck
+# (public #1226): a refused line never reaches the client, so the screen
+# cannot change and more turns only repeat the refusal.
+REFUSED_TURNS_LIMIT = 3
+# Desktop lines: a task, note or say line in the same turn may have run.
+REFUSED_STUCK = "every desktop line was refused"
+UNREAD_STUCK = "no line could be read"
+MIXED_STUCK = f"{REFUSED_STUCK} or {UNREAD_STUCK}"
+# Ends the reason of those stops when an earlier turn of the run did act.
+RAN_BEFORE = "ran before that"
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -691,7 +696,13 @@ class Brain:
         self._prev_aimed: list[tuple | None] = []
         self._repeat_streak = 0
         self._retyped = False  # the last turn repeated typing that changed the screen
-        self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
+        # Turns in a row that ran nothing because every line was refused, or
+        # because no line could be read (every line rejected, or prose only),
+        # and how many of them were the second kind.
+        self._refused_streak = 0
+        self._unread_streak = 0
+        self._actions_run = 0  # action lines this run ran (not refused, denied, failed or skipped)
+        self._no_line_turn = False  # the last turn had no valid line at all
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1774,6 +1785,12 @@ class Brain:
                     self._skip_stopped(cmd, timing, held)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if res.error is None and cmd.verb in MUTATING and not self.cfg.dry_run:
+            # Sent, and the client or the OS took it. A line dropped before
+            # this point (after an interrupt, a refused draw, a skip) never ran,
+            # and in dry-run nothing reaches the desktop (the app's Dry-run
+            # client answers ok with no input posted).
+            self._actions_run += 1
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -2408,6 +2425,9 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
+        # No valid line at all: every line rejected (and the rest skipped), or
+        # prose only. A cut or lost line is not the model's to count.
+        self._no_line_turn = n_cmds == 0 and not cut and not guard.missing and not stopped
         if n_cmds == 0 and not cut and not skipped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
@@ -2467,14 +2487,30 @@ class Brain:
             # A refused line is never recorded as an action, so a planner that
             # keeps writing one (`press win+r` in Background mode) used to burn
             # every turn and end as max_turns with nothing sent (public #1226).
-            if self._refused_turn and not self.cfg.guide:
+            # A reply whose every line was rejected, or that was prose only,
+            # did the same in every mode (#1226 follow-up).
+            refused = self._refused_turn and not self.cfg.guide
+            if refused or self._no_line_turn:
                 self._refused_streak += 1
+                self._unread_streak += not refused
                 if self._refused_streak >= REFUSED_TURNS_LIMIT:
+                    n, unread = self._refused_streak, self._unread_streak
+                    cause = REFUSED_STUCK if not unread else UNREAD_STUCK if unread == n else MIXED_STUCK
                     result.status = "stuck"
-                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    # On the desktop: a task, note or other task-list line may
+                    # have run in these turns, and a retry must not repeat it.
+                    result.error = f"{cause} in {n} turns in a row, so nothing ran on the desktop"
+                    if ran := self._actions_run:
+                        # Not for the whole run: a caller deciding whether to
+                        # retry needs to know the run did act.
+                        unit = "desktop action" if ran == 1 else "desktop actions"
+                        result.error = (
+                            f"{cause} in the last {n} turns, so nothing ran on the desktop in them; "
+                            f"{ran} {unit} {RAN_BEFORE}"
+                        )
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
-        self._refused_streak = 0
+        self._refused_streak = self._unread_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -3071,6 +3107,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._no_line_turn = False
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)

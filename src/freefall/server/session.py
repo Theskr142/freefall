@@ -25,7 +25,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, second_try, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, NO_REPLACE_HINTS, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import from_tray, split_spec
@@ -289,12 +289,26 @@ def failure_message(result) -> str:
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
-    elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
-        # No model text in it: the reason only counts turns (public #1226).
-        text = (
-            "Stopped: every planned line was refused for several turns, so nothing ran "
-            "(for example a system shortcut, which Background and Private mode never send)"
-        )
+    elif result.status == "stuck" and (result.error or "").startswith((MIXED_STUCK, UNREAD_STUCK, REFUSED_STUCK)):
+        # No model text in these: the reason only counts turns (public #1226).
+        # Nothing ran on the desktop (a task-list line may have), and only in
+        # those turns when an earlier one acted.
+        error = result.error or ""
+        none = "nothing ran on the desktop"
+        if RAN_BEFORE in error:
+            none += " in them, after earlier desktop actions ran"
+        if error.startswith(MIXED_STUCK):
+            text = f"Stopped: for several turns every planned desktop line was refused or could not be read, so {none}"
+        elif error.startswith(UNREAD_STUCK):
+            text = (
+                f"Stopped: for several turns the model wrote no line Freefall could run, so {none} "
+                "(only text, or lines it does not accept)"
+            )
+        else:
+            text = (
+                f"Stopped: every planned desktop line was refused for several turns, so {none} "
+                "(for example a system shortcut, which Background and Private mode never send)"
+            )
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
         # text the model typed: never echoed to the overlay, History or log.
