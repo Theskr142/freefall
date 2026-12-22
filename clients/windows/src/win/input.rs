@@ -943,6 +943,7 @@ mod tests {
         let at = Ok((h, POINT::default()));
         assert_eq!(takes_mouse(&mut || at.clone(), &|| Ok(())), Err(NOT_RESPONDING.into()));
         drop(held);
+        assert_eq!(arrived(h, 2), "a\n"); // the app is back
         try_lines(&mut t, h, &["b"]).unwrap();
         assert_eq!(arrived(h, 3), "a\nb");
         // Another window came in front, or Esc twice, during the wait.
