@@ -31,7 +31,7 @@ from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import from_tray, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
-from ..capture.ring import FrameRing
+from ..capture.ring import FrameRing, shows_after
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -1728,12 +1728,18 @@ class Session:
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
+        "no_text_field": "no text field of this app has the keyboard. Click in the field first, then say it again",
+        "other_window": "the keyboard is in another window of this app. Click in the one you mean, then say it again",
+        "app_not_responding": "the app does not answer right now. Wait until it does, then say it again",
     }
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
         "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
+    TEXT_NOT_SEEN = (
+        "typed, but the screen shows no change. If the text is not there, click in the text field and say it again."
+    )
 
     def needs_drive(self, intent, mode):
         """The Windows app refuses every shortcut with Ctrl, Alt, Shift or Win
@@ -1777,8 +1783,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called, unless
-        an "open ..." opened nothing and may mean something on the screen:
-        then the model gets the request."""
+        an "open ..." opened nothing and may mean something on the screen, or
+        no text field had the keyboard: then the model gets the request."""
         b = None
         planner = None
         status = "stopped"
@@ -1808,9 +1814,13 @@ class Session:
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
+                elif ran and intent.kind == "type" and not b.cfg.dry_run:
+                    moved = await self.text_shows(b)
             error = str(failed[0].extra.get("error")) if failed else ""
             if error.startswith(self.NOTHING_OPENED):
                 planner = self.planner_for_open(t.title, intent.text, error, decider)
+            elif intent.kind == "type" and error.split(":")[0] == "no_text_field":
+                planner = self.planner_for_text(intent.text, decider)
             if planner is None:
                 self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if planner is not None:
@@ -1818,7 +1828,7 @@ class Session:
             elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = self.SCROLL_NOT_SEEN[status]
+                why = self.TEXT_NOT_SEEN if intent.kind == "type" else self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
@@ -1921,6 +1931,36 @@ class Session:
             if one_app
             else f"No app or folder was opened by the name {quote(name)}. "
             "It is likely something on the screen or inside the app: look for it there."
+        )
+        return b
+
+    async def text_shows(self, b) -> bool:
+        """False only when the client said when it typed and a picture taken
+        after that shows no change. Without that time, or on a slow PC with no
+        picture yet, nothing can be said about a few letters. Waits twice as
+        long as for a scroll: a busy app can show letters 2 seconds later."""
+        if await b.screen_moved() is not False or await b.screen_moved() is not False:
+            return True
+        posted, newest = b._last_posted_client_t, self.ring.newest()
+        return posted is None or newest is None or not shows_after(newest, b._last_dispatch_t, posted)
+
+    def planner_for_text(self, words, decider=None):
+        """The planner for "type hello" when no field of the app has the
+        keyboard, as when another window is in front. The client refused it
+        before the first letter, so nothing can be typed twice. None when no
+        model can plan here."""
+        try:
+            self.require_key(self.cfg.provider)
+            if scripted(self.cfg.provider) and not self.scripted_ok(self.mode):
+                return None
+            b = self.brain(decider=decider, planning=True)
+        except Exception as exc:
+            log(f"no planner for typed text: {type(exc).__name__}")
+            return None
+        b.hints.append(
+            f"type {quote(words)} was refused before anything was typed: no text field of this app has the "
+            "keyboard. Find the field the user means. If it is listed, use type #N. If not, click in it first, then "
+            "type."
         )
         return b
 
