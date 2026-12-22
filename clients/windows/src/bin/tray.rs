@@ -2533,6 +2533,8 @@ mod app {
                     }
                     .unwrap();
                     let region = [80.0, 80.0, 400.0, 300.0];
+                    // Windows draws the pointer into some pictures and not into others.
+                    unsafe { SetCursorPos(10, 10) }.unwrap();
                     // The first picture can still show the desktop from before.
                     let mut black = shown(region);
                     for _ in 0..5 {
