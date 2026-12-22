@@ -3,12 +3,13 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
+from . import ollama_chat
 from ._http import sse_json, stream_wait
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -66,6 +67,7 @@ class OpenAICompatibleProvider:
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
+        self.ollama_url = ""  # Ollama's own request, when create() picks it
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
@@ -83,6 +85,36 @@ class OpenAICompatibleProvider:
             p["reasoning_effort"] = self.reasoning_effort
         return p
 
+    async def _events(
+        self, messages: list[Message], images: Sequence[Frame], max_tokens: int
+    ) -> AsyncIterator[dict[str, Any]]:
+        if self.ollama_url:
+            payload = ollama_chat.build_payload(self.model, messages, images, max_tokens)
+            try:
+                async for ev in ollama_chat.events(
+                    self.ollama_url,
+                    headers=self.headers(),
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                ):
+                    yield ev
+                return
+            except ProviderError as exc:
+                if exc.status != 404:
+                    raise
+            # No such model, or a server that has only the OpenAI form: the
+            # request below works, or says which.
+        async for ev in sse_json(
+            f"{self.base_url}/chat/completions",
+            headers=self.headers(),
+            payload=self.payload(messages, images, max_tokens),
+            timing=self.timing,
+            base_url=self.base_url,
+            model_spec=self.name,
+        ):
+            yield ev
+
     async def stream(
         self,
         messages: list[Message],
@@ -94,14 +126,7 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming(finished=False)
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-            model_spec=self.name,
-        ):
+        async for ev in self._events(messages, images, max_tokens):
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
@@ -141,7 +166,7 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
-    return OpenAICompatibleProvider(
+    provider = OpenAICompatibleProvider(
         model,
         config.api_key(key_vendor),
         base_url,
@@ -149,3 +174,6 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
         think_off=think_off,
         reasoning_effort=config.reasoning_effort,
     )
+    if think_off:
+        provider.ollama_url = ollama_chat.chat_url(base_url, OLLAMA_PORT)
+    return provider

@@ -92,13 +92,22 @@ def test_gemini_stream(mock, monkeypatch):
     assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
 
 
+def ollama_says(text):
+    """Ollama's own form of an answer, one JSON object a line."""
+    return httpx.Response(200, text=json.dumps({"message": {"content": text}, "done": True}) + "\n")
+
+
 def test_openrouter_and_compatible(mock, monkeypatch):
     seen = mock(
-        lambda r: sse(
-            [
-                {"choices": [{"delta": {"content": "wait 5"}}]},
-                {"choices": [{"delta": {"content": "\n"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
-            ]
+        lambda r: (
+            ollama_says("wait 5\n")
+            if r.url.path == "/api/chat"
+            else sse(
+                [
+                    {"choices": [{"delta": {"content": "wait 5"}}]},
+                    {"choices": [{"delta": {"content": "\n"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
+                ]
+            )
         )
     )
     cfg = cfg_with(monkeypatch, OPENROUTER_API_KEY="o")
@@ -117,7 +126,7 @@ def test_openrouter_and_compatible(mock, monkeypatch):
 
 def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     # public #1276, #1283.
-    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))
+    seen = mock(lambda r: ollama_says("wait 1\n"))
     # Unrelated OPENAI_COMPATIBLE_API_KEY does not leak to ollama; keyless local Ollama stays keyless.
     cfg = cfg_with(monkeypatch, OLLAMA_API_KEY="", OPENAI_COMPATIBLE_API_KEY="other-gateway")
     collect(get_provider("ollama:llava", cfg), images=())

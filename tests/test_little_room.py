@@ -38,9 +38,10 @@ LONG = "Add this item to your list of saved offers, number {}"
 
 def tokens(body):
     """A close count: digits and signs are one token each, short words too."""
+    last = body["messages"][-1]["content"]
+    parts = [last] if isinstance(last, str) else [p.get("text", "") for p in last]
     return 15 + sum(
-        len(re.findall(r"\d|[^\s\w]|[^\W\d_]+|\n", text))
-        for text in (body["messages"][0]["content"], *(p.get("text", "") for p in body["messages"][-1]["content"]))
+        len(re.findall(r"\d|[^\s\w]|[^\W\d_]+|\n", text)) for text in (body["messages"][0]["content"], *parts)
     )
 
 
@@ -60,7 +61,8 @@ LM_STUDIO = (
 
 class Ollama:
     """Counts as Ollama 0.40.25 does with Qwen3-VL (openai.go, prompt.go, routes.go): the text must fit, then the text and
-    768 for the picture or the picture is left out without a word, then the text and the real picture."""
+    the real picture. Asked in the OpenAI form, the text and 768 for the picture must fit in between, or the picture is
+    left out without a word."""
 
     def __init__(self, monkeypatch, room=4096, replies=('done "ok"\n',), refusal=None):
         self.room, self.replies, self.refusal = room, list(replies), refusal
@@ -71,9 +73,14 @@ class Ollama:
 
     def answer(self, request):
         body = json.loads(request.content)
-        parts = body["messages"][-1]["content"]
-        text = next(p["text"] for p in parts if p["type"] == "text")
-        with Image.open(BytesIO(base64.b64decode(parts[0]["image_url"]["url"].split(",", 1)[1]))) as im:
+        own = request.url.path == "/api/chat"
+        if own:
+            text, (image,) = body["messages"][-1]["content"], body["messages"][-1]["images"]
+        else:
+            parts = body["messages"][-1]["content"]
+            text = next(p["text"] for p in parts if p["type"] == "text")
+            image = parts[0]["image_url"]["url"].split(",", 1)[1]
+        with Image.open(BytesIO(base64.b64decode(image))) as im:
             size = im.size
         self.texts.append(text)
         n = tokens(body)
@@ -81,13 +88,20 @@ class Ollama:
         words, outcome = None, "taken"
         if self.refusal or n > self.room:
             words, outcome = self.refusal or OLLAMA, "refused"
-        elif n + 768 > self.room:
+        elif not own and n + 768 > self.room:
             outcome = "picture left out"
         elif seen > self.room:
             words, outcome = LLAMA.format(seen, self.room), "picture refused"
         self.asked.append((outcome, len(re.findall(r"^#\d+ (?:button|link|row) ", text, re.M)), size))
         if words:
-            return httpx.Response(400, json={"error": {"message": words, "type": "invalid_request_error"}})
+            error = words if own else {"message": words, "type": "invalid_request_error"}
+            return httpx.Response(400, json={"error": error})
+        if own:
+            lines = [
+                {"message": {"role": "assistant", "content": self.replies.pop(0)}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop"},
+            ]
+            return httpx.Response(200, text="".join(json.dumps(line) + "\n" for line in lines))
         event = {"choices": [{"index": 0, "delta": {"content": self.replies.pop(0)}, "finish_reason": "stop"}]}
         return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
 
@@ -109,8 +123,8 @@ async def picture(ws, seq, size, color="white"):
 
 
 @asynccontextmanager
-async def windows_app(model, count, size=MAXIMISED, name=None):
-    cfg = Config(provider=f"ollama:{model}", decider="local", stt="fake:search")
+async def windows_app(model, count, size=MAXIMISED, name=None, vendor="ollama"):
+    cfg = Config(provider=f"{vendor}:{model}", decider="local", stt="fake:search")
     cfg.verify_done = False
     hub = Hub(cfg)
     with socket_dir() as tmp:
@@ -148,7 +162,10 @@ async def ask(ws, clicks=0, size=MAXIMISED):
                 await send(ws, "ax.elements", table="t1", frame_seq=seq, frame=list(size), unchanged=True)
 
 
-@pytest.mark.parametrize("count, name, first", [(100, None, "picture refused"), (150, LONG, "refused")])
+@pytest.mark.parametrize(
+    "count, name, first",
+    [(100, None, "picture refused"), (150, None, "picture refused"), (150, LONG, "refused")],
+)
 def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(monkeypatch, count, name, first):
     ollama = Ollama(monkeypatch, replies=["press #7\n", 'done "the mug is in the basket"\n'])
 
@@ -182,7 +199,7 @@ def test_a_refusal_in_the_stream_counts_too(monkeypatch, error):
     monkeypatch.setattr(_http, "client", lambda base_url="": c)
 
     async def run():
-        async with windows_app("qwen3-vl:4b-instruct", 150, name=LONG) as (ws, _):
+        async with windows_app("qwen3-vl:4b-instruct", 150, name=LONG, vendor="lmstudio") as (ws, _):
             return await ask(ws)
 
     ran, read = asyncio.run(run())
