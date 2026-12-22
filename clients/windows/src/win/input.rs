@@ -92,13 +92,18 @@ fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
     match *m {
         Msg::Key { msg, vk } => {
             if msg == background::WM_KEYDOWN
-                && background::wants_character_at_once(&probe::class_name(h))
-                && let Some(both) = background::key_with_character(vk, scan(vk))
+                && background::acts_on_the_key(&probe::class_name(h))
+                && let Some(msgs) = background::key_down_once(vk, scan(vk))
             {
-                return both.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
+                return msgs.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
             }
             let extended = keys::EXTENDED_VKS.contains(&vk);
             post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
+        }
+        Msg::TypedKey { vk } if background::acts_on_the_key(&probe::class_name(h)) => {
+            [background::WM_KEYDOWN, background::WM_KEYUP]
+                .into_iter()
+                .try_for_each(|msg| post_typed(h, &Msg::Key { msg, vk }))
         }
         Msg::TypedKey { vk } => background::typed_key(vk, scan(vk))
             .into_iter()
@@ -460,8 +465,9 @@ mod tests {
         unsafe { DefWindowProcW(h, m, w, l) }
     }
 
-    /// The key messages a window of this class takes for one Return, in order.
-    fn return_in(class: PCWSTR) -> Vec<u32> {
+    /// The key messages a window of this class takes for one Return, one Space
+    /// and a Return inside a text, in order.
+    fn keys_in(class: PCWSTR) -> [Vec<u32>; 3] {
         // SAFETY: a window of this thread that is never shown; the class name is static.
         unsafe {
             let made = WNDCLASSW {
@@ -472,25 +478,30 @@ mod tests {
             assert_ne!(RegisterClassW(&made), 0);
             let ex = WINDOW_EX_STYLE(0);
             let h = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 9, 9, None, None, None, None).unwrap();
-            for msg in [background::WM_KEYDOWN, background::WM_KEYUP] {
-                let vk = keys::VK_RETURN;
-                post_typed(h, &Msg::Key { msg, vk }).unwrap();
-            }
-            let (mut m, mut got) = (MSG::default(), Vec::new());
-            while PeekMessageW(&mut m, Some(h), background::WM_KEYDOWN, background::WM_CHAR, PM_REMOVE).as_bool() {
-                got.push(m.message);
-                let _ = TranslateMessage(&m);
-            }
+            let press = |vk| [background::WM_KEYDOWN, background::WM_KEYUP].map(|msg| Msg::Key { msg, vk });
+            let inside = Msg::TypedKey { vk: keys::VK_RETURN };
+            let got = [press(keys::VK_RETURN).to_vec(), press(0x20).to_vec(), vec![inside]].map(|msgs| {
+                msgs.iter().for_each(|m| post_typed(h, m).unwrap());
+                let (mut m, mut got) = (MSG::default(), Vec::new());
+                while PeekMessageW(&mut m, Some(h), background::WM_KEYDOWN, background::WM_CHAR, PM_REMOVE).as_bool() {
+                    got.push(m.message);
+                    let _ = TranslateMessage(&m);
+                }
+                got
+            });
             DestroyWindow(h).unwrap();
             got
         }
     }
 
     #[test]
-    fn one_return_makes_one_character_right_behind_the_key_in_firefox() {
+    fn one_return_is_one_key_and_no_character_in_firefox() {
         use background::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
-        assert_eq!(return_in(w!("MozillaWindowClass")), [WM_KEYDOWN, WM_CHAR, WM_KEYUP]);
+        let (alone, with_char) = (vec![WM_KEYDOWN, WM_KEYUP], vec![WM_KEYDOWN, WM_CHAR, WM_KEYUP]);
+        let firefox = [alone.clone(), with_char.clone(), alone];
+        assert_eq!(keys_in(w!("MozillaWindowClass")), firefox);
         // Elsewhere the app makes it when it takes the key: behind the release.
-        assert_eq!(return_in(w!("SomeOtherApp")), [WM_KEYDOWN, WM_KEYUP, WM_CHAR]);
+        let other = vec![WM_KEYDOWN, WM_KEYUP, WM_CHAR];
+        assert_eq!(keys_in(w!("SomeOtherApp")), [other.clone(), other, with_char]);
     }
 }

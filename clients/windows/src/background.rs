@@ -195,30 +195,31 @@ pub fn typed_key(vk: u16, scan: u32) -> [(u32, usize, isize); 3] {
     ]
 }
 
-/// Firefox and Thunderbird act on a key by themselves when its character is not
-/// the next message, and then act again when the character comes: one Return
+/// Firefox and Thunderbird act on a Return by themselves when its character is
+/// not the next message, and then act again when the character comes: one Return
 /// pressed two buttons.
-pub fn wants_character_at_once(class: &str) -> bool {
+pub fn acts_on_the_key(class: &str) -> bool {
     class.starts_with("Mozilla")
 }
 
 /// The messages (msg, wParam, lParam) of a key that goes down in such a window,
 /// or None for a key without a character. An app makes the character of a posted
 /// key when it takes the key, behind everything already waiting, the release
-/// too. So the character is posted here, right behind the key, and the key
-/// carries the "released" bit, which keeps the app from making a second one.
-pub fn key_with_character(vk: u16, scan: u32) -> Option<[(u32, usize, isize); 2]> {
+/// too. The "released" bit keeps it from making one. Return, Tab, Backspace and
+/// Escape work without it. Sent as a second message it could still come late.
+/// Space, letters and digits do nothing until their character comes.
+pub fn key_down_once(vk: u16, scan: u32) -> Option<Vec<(u32, usize, isize)>> {
     let unit = match vk {
-        // Backspace, Tab, Return, Escape, Space and digits have the code of their character.
-        0x08 | keys::VK_TAB | keys::VK_RETURN | 0x1B | 0x20 | 0x30..=0x39 => vk,
-        0x41..=0x5A => vk + 0x20,
+        0x08 | keys::VK_TAB | keys::VK_RETURN | 0x1B => None,
+        // Space and digits have the code of their character.
+        0x20 | 0x30..=0x39 => Some(vk),
+        0x41..=0x5A => Some(vk + 0x20),
         _ => return None,
     };
     let down = key_lparam(WM_KEYDOWN, scan, false);
-    Some([
-        (WM_KEYDOWN, vk as usize, down | i32::MIN as isize),
-        (WM_CHAR, unit as usize, down),
-    ])
+    let mut out = vec![(WM_KEYDOWN, vk as usize, down | i32::MIN as isize)];
+    out.extend(unit.map(|u| (WM_CHAR, u as usize, down)));
+    Some(out)
 }
 
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
@@ -244,34 +245,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn firefox_gets_the_character_of_a_key_right_behind_it() {
-        assert!(wants_character_at_once("MozillaWindowClass"));
-        assert!(!wants_character_at_once("Chrome_RenderWidgetHostHWND"));
-        assert_eq!(
-            key_with_character(keys::VK_RETURN, 0x1C),
-            Some([
-                // Bit 31, "released": TranslateMessage makes no character.
-                (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize),
-                (WM_CHAR, '\r' as usize, 0x001C_0001),
-            ])
-        );
-        for (key, unit) in [
-            ("a", 'a'),
-            ("7", '7'),
-            ("space", ' '),
-            ("delete", '\x08'),
-            ("esc", '\x1b'),
-        ] {
+    fn firefox_gets_no_character_it_could_act_on_a_second_time() {
+        assert!(acts_on_the_key("MozillaWindowClass"));
+        assert!(!acts_on_the_key("Chrome_RenderWidgetHostHWND"));
+        // Bit 31, "released": TranslateMessage makes no character.
+        let key = (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize);
+        assert_eq!(key_down_once(keys::VK_RETURN, 0x1C), Some(vec![key]));
+        for key in ["tab", "delete", "esc"] {
             let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
                 panic!("{key}")
             };
-            assert_eq!(key_with_character(vk, 1).unwrap()[1].1, unit as usize, "{key}");
+            assert_eq!(key_down_once(vk, 1).unwrap().len(), 1, "{key}");
+        }
+        for (key, unit) in [("a", 'a'), ("7", '7'), ("space", ' ')] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            let got = key_down_once(vk, 1).unwrap();
+            assert_eq!(got[1..], [(WM_CHAR, unit as usize, 0x0001_0001)], "{key}");
         }
         for key in ["down", "f5", "home", "forwarddelete"] {
             let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
                 panic!("{key}")
             };
-            assert_eq!(key_with_character(vk, 1), None, "{key}");
+            assert_eq!(key_down_once(vk, 1), None, "{key}");
         }
     }
 
