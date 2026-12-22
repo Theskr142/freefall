@@ -1292,7 +1292,7 @@ async def _run_async(args, cfg: Config) -> int:
         if any(t.extra.get("verdict") == "deny" or t.extra.get("error") for t in result.timings):
             out("voice queue stopped after a denied or failed action")
             return False
-        if result.status != "done" and (live or result.status != "unverified"):
+        if result.status != "done" and not result.unchecked and (live or result.status != "unverified"):
             return False
         # The planner may already have completed this task explicitly.
         if (record := tasks.get(task.id)) and record.status != "done":
@@ -1367,8 +1367,9 @@ async def _run_async(args, cfg: Config) -> int:
         # A request the user stopped, or one that never started, is closed too,
         # so a later run is not told it is pending. A run out of turns, or one
         # that failed after it acted, stays available to `task activate`.
+        # One that nothing could check is closed too.
         user_stop = result.status == "stopped" and killswitch.reason == _USER_STOP
-        if result.status == "done" or user_stop or _ended_unstarted(result):
+        if result.status == "done" or result.unchecked or user_stop or _ended_unstarted(result):
             _close_request(tasks, request.id)
     finally:
         console_exit.release()
