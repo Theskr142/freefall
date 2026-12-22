@@ -337,6 +337,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         guide_apps: (a.mode == freefall_client_core::protocol::Mode::Guide)
             .then(win::apps::for_guide)
             .flatten(),
+        // The voice is made at the first question, the microphone opens after it.
+        answers: a.ask_aloud.then(|| {
+            let voice = Box::new(win::speak::Voice::default());
+            freefall_client_core::spoken::Answers::new(voice, Box::new(win::audio::open_mic))
+        }),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }

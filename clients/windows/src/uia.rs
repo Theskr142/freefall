@@ -112,6 +112,52 @@ pub fn clip_value(v: &str) -> String {
     v.chars().take(MAX_VALUE_CHARS).collect()
 }
 
+/// Whether a control with no element that reports the keyboard focus is one
+/// box or button itself: a classic Win32 edit box, rich edit box or button.
+/// Anything else can be a whole page or window drawn in one control.
+pub fn takes_keys_itself(control_type: i32, class_name: &str) -> bool {
+    match control_type {
+        control::EDIT | control::BUTTON => true,
+        control::DOCUMENT => class_name.to_ascii_lowercase().starts_with("richedit"),
+        _ => false,
+    }
+}
+
+/// How a box's whole text is read, for the check before an approved command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    /// No box, or nothing of it may be read.
+    No,
+    Box,
+    /// A document: only when a person can type in it.
+    Document {
+        boxes_inside: bool,
+    },
+}
+
+pub fn typed(e: &UiaElement) -> Typed {
+    fn boxes(e: &UiaElement) -> bool {
+        let is_box = |c: &UiaElement| matches!(c.control_type, control::EDIT | control::DOCUMENT);
+        e.children.iter().any(|c| is_box(c) || boxes(c))
+    }
+    match e.control_type {
+        _ if e.is_password => Typed::No,
+        control::EDIT | control::COMBO_BOX => Typed::Box,
+        control::DOCUMENT => Typed::Document { boxes_inside: boxes(e) },
+        _ => Typed::No,
+    }
+}
+
+/// Bounds of one read, so a huge app cannot stall the session.
+pub const MAX_NODES: usize = 3000;
+pub const MAX_DEPTH: usize = 40;
+
+/// Does the read leave out something under an element at `depth`, the
+/// `nodes`-th read? `children`: how many it has, None when they cannot be listed.
+pub fn leaves_out(depth: usize, nodes: usize, children: Option<usize>) -> bool {
+    children.is_none_or(|n| n > 0 && (depth >= MAX_DEPTH || nodes + n > MAX_NODES))
+}
+
 /// The control patterns an element supports, asked at act time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Patterns {
@@ -621,6 +667,42 @@ mod tests {
             !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+    #[test]
+    fn a_box_below_the_last_level_read_is_noticed() {
+        assert!(!leaves_out(MAX_DEPTH - 1, 100, Some(1)));
+        assert!(leaves_out(MAX_DEPTH, 100, Some(1)), "one level too deep");
+        assert!(!leaves_out(MAX_DEPTH, 100, Some(0)), "nothing below");
+        assert!(leaves_out(3, 100, None), "its parts cannot be listed");
+        assert!(!leaves_out(3, MAX_NODES - 2, Some(2)));
+        assert!(leaves_out(3, MAX_NODES - 2, Some(3)));
+    }
+    #[test]
+    fn keys_go_to_a_control_itself_only_when_it_is_one_box_or_button() {
+        assert!(takes_keys_itself(control::EDIT, "Edit"));
+        assert!(takes_keys_itself(control::BUTTON, "Button"));
+        assert!(takes_keys_itself(control::DOCUMENT, "RICHEDIT50W"));
+        assert!(!takes_keys_itself(control::DOCUMENT, "Chrome_RenderWidgetHostHWND"));
+        assert!(!takes_keys_itself(control::WINDOW, "Chrome_WidgetWin_1"));
+        assert!(!takes_keys_itself(50033, "InputSiteWindowClass"), "a pane");
+    }
+    #[test]
+    fn whole_texts_are_read_from_boxes_and_documents_never_from_a_password() {
+        let el = |control_type, is_password, children| UiaElement {
+            control_type,
+            is_password,
+            children,
+            ..Default::default()
+        };
+        let edit = || el(control::EDIT, false, vec![]);
+        let inner = el(control::TEXT, false, vec![edit()]);
+        assert_eq!(typed(&edit()), Typed::Box);
+        assert_eq!(typed(&el(control::EDIT, true, vec![])), Typed::No);
+        assert_eq!(typed(&el(control::BUTTON, false, vec![edit()])), Typed::No);
+        for (children, boxes_inside) in [(vec![], false), (vec![inner], true)] {
+            let page = el(control::DOCUMENT, false, children);
+            assert_eq!(typed(&page), Typed::Document { boxes_inside });
+        }
     }
     #[test]
     fn background_refuses_focus_stealing_actions() {

@@ -20,17 +20,18 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsReadOnlyAttributeId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
 use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
+use crate::uia::{self, MAX_DEPTH, MAX_NODES, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -48,9 +49,8 @@ const _: () = {
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
 };
 
-/// Bounds of one read, so a huge app cannot stall the session.
-const MAX_NODES: usize = 3000;
-const MAX_DEPTH: usize = 40;
+/// The longest document whose text is compared, in characters.
+const MAX_DOCUMENT: i32 = 20_000;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -74,6 +74,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last read left something out.
+    cut: bool,
 }
 
 impl WinAx {
@@ -100,6 +102,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut: false,
             })
         }
     }
@@ -139,22 +142,63 @@ impl WinAx {
             {
                 out.value = Some(uia::clip_value(&v.to_string()));
             }
+            let children = e.GetCachedChildren();
+            let n = match &children {
+                Ok(c) => c.Length().ok(),
+                Err(e) if e.code().is_ok() => Some(0), // no list at all: it has none
+                Err(_) => None,
+            };
+            self.cut |= uia::leaves_out(depth, self.store.len(), n.map(|n| n.max(0) as usize));
             if depth < MAX_DEPTH
-                && self.store.len() < MAX_NODES
-                && let Ok(children) = e.GetCachedChildren()
+                && let Ok(children) = children
             {
-                let n = children.Length().unwrap_or(0);
-                for i in 0..n {
+                for i in 0..n.unwrap_or(0) {
                     if self.store.len() >= MAX_NODES {
+                        self.cut = true;
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
                         let child = self.read(&c, under_password || is_password, depth + 1)?;
                         out.children.push(child);
+                    } else {
+                        self.cut = true;
                     }
                 }
             }
             Ok(out)
+        }
+    }
+
+    /// The whole text of a box, read now. None: it cannot be told.
+    fn whole_text(&self, e: &UiaElement) -> Option<String> {
+        let live = self.store.get(e.handle)?;
+        // SAFETY: pattern queries and reads on a live element.
+        unsafe {
+            let text = live
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .and_then(|p| p.DocumentRange());
+            if let uia::Typed::Document { boxes_inside } = uia::typed(e) {
+                let text = text.ok()?;
+                let read_only = text
+                    .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok());
+                // A web page: its boxes are read on their own.
+                if read_only == Some(true) || read_only.is_none() && boxes_inside {
+                    return Some(String::new());
+                }
+                let all = text.GetText(MAX_DOCUMENT + 1).ok()?;
+                return (all.len() <= MAX_DOCUMENT as usize).then(|| all.to_string());
+            }
+            let value = live
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentValue())
+                .or_else(|_| text.and_then(|t| t.GetText(-1)));
+            match value {
+                Ok(v) => Some(v.to_string()),
+                // A list to pick from has no text of its own.
+                Err(_) => (e.control_type == uia::control::COMBO_BOX).then(String::new),
+            }
         }
     }
 
@@ -198,6 +242,7 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.cut = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -220,7 +265,10 @@ impl Accessibility for WinAx {
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
+                Err(_) => {
+                    self.cut = true;
+                    continue; // closed between the list and the read
+                }
             };
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
@@ -228,6 +276,72 @@ impl Accessibility for WinAx {
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn typed(&mut self) -> Result<Vec<String>, String> {
+        fn walk(ax: &WinAx, e: &UiaElement, out: &mut Vec<String>) -> Option<()> {
+            if e.is_password {
+                return Some(()); // and nothing under it
+            }
+            if uia::typed(e) != uia::Typed::No {
+                out.push(ax.whole_text(e)?);
+            }
+            e.children.iter().try_for_each(|c| walk(ax, c, out))
+        }
+        fn levels(e: &UiaElement) -> usize {
+            1 + e.children.iter().map(levels).max().unwrap_or(0)
+        }
+        if self.cut {
+            let levels = self.last.iter().map(levels).max().unwrap_or(0);
+            return Err(format!(
+                "only a part of the app was read: {} elements, {levels} levels",
+                self.store.len()
+            ));
+        }
+        let mut out = Vec::new();
+        let read = self.last.iter().try_for_each(|e| walk(self, e, &mut out));
+        read.map(|()| out).ok_or_else(|| "a text box cannot be read".into())
+    }
+
+    fn focused(&mut self, target: TargetBinding, control: i64) -> Option<String> {
+        let h = probe::hwnd(control as isize);
+        let ours = |e: &IUIAutomationElement| {
+            // SAFETY: a read on an element from this thread's UIA client.
+            unsafe { e.CurrentProcessId() }.is_ok_and(|pid| pid as u32 == target.pid)
+        };
+        let name = |e: &IUIAutomationElement| -> Option<String> {
+            // SAFETY: reads on an element from this thread's UIA client.
+            unsafe {
+                let (kind, r) = (e.CurrentControlType().ok()?.0, e.CurrentBoundingRectangle().ok()?);
+                let (name, id) = (e.CurrentName().ok()?, e.CurrentAutomationId().ok()?);
+                let place = [r.left, r.top, r.right, r.bottom];
+                Some(format!("{kind} {place:?} {id:?} {name:?}"))
+            }
+        };
+        // SAFETY: queries on a window of the target, checked by `ours`.
+        unsafe {
+            let root = self.uia.ElementFromHandle(h).ok().filter(ours)?;
+            let has_keys = self
+                .uia
+                .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &true.into())
+                .ok()?;
+            let found = root.FindAll(TreeScope_Subtree, &has_keys).ok()?;
+            let n = found.Length().ok()?;
+            if n > 0 {
+                // A list and the row in it can both say so.
+                let all: Option<Vec<String>> = (0..n)
+                    .map(|i| found.GetElement(i).ok().filter(ours).and_then(|e| name(&e)))
+                    .collect();
+                return Some(all?.join("\n"));
+            }
+            // An app in the background: Windows reports no focus there.
+            let (kind, class) = (root.CurrentControlType().ok()?.0, root.CurrentClassName().ok()?);
+            let any = self.uia.CreateTrueCondition().ok()?;
+            let parts = root.FindAll(TreeScope_Children, &any).ok()?.Length().ok()?;
+            (parts == 0 && uia::takes_keys_itself(kind, &class.to_string()))
+                .then(|| name(&root))
+                .flatten()
+        }
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

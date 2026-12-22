@@ -12,6 +12,7 @@ public enum EventType {
     public static let taskDismiss = "task.dismiss"
     public static let taskFinish = "task.finish"
     public static let confirmReply = "confirm.reply"
+    public static let confirmListen = "confirm.listen"
     public static let clientState = "client.state"
     public static let mediaFrameMeta = "media.frame.meta"
     public static let liveStart = "live.start"

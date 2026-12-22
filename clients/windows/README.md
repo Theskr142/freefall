@@ -35,7 +35,8 @@ freefall-windows --list-apps     # local executable names for --private
   same as for `--open` below. It opens nothing with `--private`, or while
   Freefall runs as administrator.
 - **Confirmations** are all denied in this community build, and
-  `--confirm ask` is refused.
+  `--confirm ask` and `--ask-aloud` (questions read aloud and answered by
+  voice) are refused.
 
 If a dry-run reports `bad_command: interrupted by the user`, look for a
 line such as `dry-run: a mouse click interrupted the preview`. The input
