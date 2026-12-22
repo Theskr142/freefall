@@ -234,9 +234,12 @@ class ElementStore:
             await self._replaced.wait()
         return self.latest
 
-    async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
+    async def wait_for(self, seq: int, width: int, height: int, timeout: float = 1.5) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one
-        read at or after frame `seq` when the newest is older."""
+        read at or after frame `seq` when the newest is older. The client says
+        something about every frame, a table or `unchanged`, as soon as it has
+        read the app: within 50 ms for a small window, 0.4 to 0.5 s for File
+        Explorer, up to 1.1 s for a long web page on Windows."""
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         while True:
