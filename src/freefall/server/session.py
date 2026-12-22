@@ -335,6 +335,17 @@ def acting_code(exc: AgentActing) -> str:
     return "acting_lock" if isinstance(exc, LockUnavailable) else "agent_acting"
 
 
+def unchecked_words(summary: str, acted: bool) -> str:
+    """The model's closing words for a task whose end nothing could check. A
+    task that did nothing on the computer only answered: no such remark."""
+    words = " ".join((summary or "").split())
+    if not acted:
+        return words or "done"
+    if words.lower().rstrip(".") in ("", "done"):
+        return "Finished, but I couldn't check it on the screen."
+    return f"{words} (I couldn't check this on the screen.)"
+
+
 def failure_note(result, message: str) -> str:
     """The History note of a failed task. An unverified run keeps the
     model's claim, marked as unverified so it never reads as a success."""
@@ -392,6 +403,7 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.unchecked = set()  # tasks whose end nothing could check on the screen
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -1059,6 +1071,7 @@ class Session:
                 else:
                     self.tasks.done(key)
                     self.asked.discard(key)  # the user closed it: no longer waiting
+                    self.unchecked.discard(key)
                     if event["type"] == "task.dismiss":
                         self.stopped.add(key)
                     else:
@@ -1109,7 +1122,9 @@ class Session:
         if d["state"] == "stopped":
             d["outcome"] = "stopped"
         elif d["state"] == "done":
-            d["outcome"] = "needs_input" if t.id in self.asked else "completed"
+            d["outcome"] = (
+                "needs_input" if t.id in self.asked else "unverified" if t.id in self.unchecked else "completed"
+            )
         else:
             d["outcome"] = None
         return d
@@ -1345,6 +1360,7 @@ class Session:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
+        self.unchecked.discard(t.id)
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
@@ -1461,7 +1477,9 @@ class Session:
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
-                if result.status != "done":
+                if result.unchecked:
+                    outcome = unchecked_words(result.summary or said, result.acted)
+                elif result.status != "done":
                     outcome = (
                         f"not finished ({result.status}); {outcome}"
                         if outcome != result.status
@@ -1471,12 +1489,19 @@ class Session:
                 self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
-            if result.status in ("done", "asked"):
-                self.tasks.note(result.summary or result.status, t.id)
+            # "unchecked": nothing could judge the screen (no OpenAI key, for
+            # one). The user gets the model's words, and is told so when the
+            # task did something.
+            if result.status in ("done", "asked") or result.unchecked:
+                words = result.summary or result.status
+                if result.unchecked:
+                    words = unchecked_words(result.summary, result.acted)
+                    self.unchecked.add(t.id)
+                self.tasks.note(words, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
                 if getattr(b, "recording", None) is not None:
-                    candidate = b.recording.candidate(result.status)
+                    candidate = b.recording.candidate("done" if result.unchecked else result.status)
             else:
                 message = failure_message(result)
                 hint = ""
@@ -1574,6 +1599,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
+        self.unchecked.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, text))
         return self.describe(t)

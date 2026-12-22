@@ -1205,8 +1205,9 @@ async def _run_async(args, cfg: Config) -> int:
         # A request the user stopped, or one that never started, is closed too,
         # so a later run is not told it is pending. A run out of turns, or one
         # that failed after it acted, stays available to `task activate`.
+        # One that nothing could check is closed too.
         user_stop = result.status == "stopped" and killswitch.reason == _USER_STOP
-        if result.status == "done" or user_stop or _ended_unstarted(result):
+        if result.status == "done" or result.unchecked or user_stop or _ended_unstarted(result):
             _close_request(tasks, request.id)
     finally:
         console_exit.release()

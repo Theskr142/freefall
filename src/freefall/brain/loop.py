@@ -470,6 +470,10 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # status "unverified": nothing could judge the last screenshot (the offline
+    # checker gives even odds, or the check failed). The work may well be done.
+    unchecked: bool = False
+    acted: bool = False  # with `unchecked`: a line other than a scroll went to the computer
 
 
 class Printer:
@@ -3363,14 +3367,19 @@ class Brain:
                     )
                     self._done_summary = None
                     continue
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
-                    # The action may have succeeded. A missing verdict is no reason to repeat it.
+                if self.cfg.verify_done and not self.cfg.dry_run and p in (None, 0.5):
+                    # The action may have succeeded. A missing verdict, or even
+                    # odds from a checker that cannot see (LocalDecider), is no
+                    # reason to repeat it, and no proof that it worked.
                     result.status, result.summary = "unverified", summary
+                    result.unchecked, result.acted = not self._verify_held, self._acted
                     result.error = (
                         f"model said done but the app held the screen until the deadline ({self._verify_held}), "
                         "so it was not checked"
                         if self._verify_held
                         else "model said done but step_done returned no verdict"
+                        if p is None
+                        else "model said done but step_done was inconclusive (p=0.5)"
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
