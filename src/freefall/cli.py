@@ -1392,6 +1392,16 @@ def cmd_run(args) -> int:
         if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
             print(f"error: {why}", file=sys.stderr)
             return 2
+    if args.voice_file:
+        # Before capture and the input monitor start for nothing.
+        from .audio.sources import check_voice_file
+
+        try:
+            check_voice_file(args.voice_file)
+        except Exception as exc:
+            why = str(exc) or "the file is empty or cut off"  # EOFError has no text
+            print(f"error: cannot use --voice-file: {why}", file=sys.stderr)
+            return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(
