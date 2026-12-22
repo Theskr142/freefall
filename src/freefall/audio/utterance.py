@@ -122,6 +122,24 @@ _STOP_WORDS = {
     "الغاء",
     "ألغ",
     "الغ",
+    # Hebrew
+    "עצור",
+    "עצרי",
+    "תעצור",
+    "תעצרי",
+    "עצור עכשיו",
+    "הפסק",
+    "הפסיקי",
+    "תפסיק",
+    "תפסיקי",
+    "מספיק",
+    "די",
+    "ביטול",
+    "בטל",
+    "תבטל",
+    "עזוב",
+    "לא משנה",
+    "סטופ",
     # Hindi, Chinese, Japanese, Korean, Russian
     "रुको",
     "बंद करो",
@@ -144,7 +162,7 @@ _STOP_WORDS = {
     "отмена",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
-_POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
+_POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك|בבקשה"
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
