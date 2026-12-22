@@ -195,6 +195,9 @@ pub struct Client<T: Transport> {
     /// Background on Linux and Windows: `press ctrl+a` came last, so the
     /// next `type #N` replaces the field's text instead of adding to it.
     select_all: bool,
+    /// Last frame before a Private target disappeared. Its mapping remains
+    /// available to ax.query, but commands must use a newer frame.
+    stale_through: Option<u32>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -252,6 +255,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             hidden: false,
             select_all: false,
+            stale_through: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -490,6 +494,7 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.hidden = why == privacy::Refusal::NoTargetWindow;
+                self.retire_private_input();
                 self.log.push(format!("no frame: {why:?}"));
                 return Ok(false);
             }
@@ -514,6 +519,7 @@ impl<T: Transport> Client<T> {
         };
         self.capture_failures = 0;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
+            self.retire_private_input();
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -555,6 +561,15 @@ impl<T: Transport> Client<T> {
             self.send_table(target, seq, plan.region, size, frame.jpeg)?;
         }
         Ok(true)
+    }
+
+    fn retire_private_input(&mut self) {
+        self.stale_through = Some(self.seq);
+        // A returning window needs a fresh table ID even if all its controls look the same.
+        self.tables.clear();
+        if !self.b.input.held().is_empty() {
+            self.release_input();
+        }
     }
 
     /// While the target cannot be seen: why.
@@ -1053,9 +1068,6 @@ impl<T: Transport> Client<T> {
             self.select_all = true;
             return Ok(json!({ "via": "ax-select-all" }));
         }
-        if line.is_element() {
-            return self.run_element(c, &line, mode, select_all);
-        }
         // Nothing is selected in the app: `press delete` would remove one
         // character and `type "..."` would add to the text.
         if select_all
@@ -1075,7 +1087,16 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target, mode);
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+        let seq = c.frame_seq.or(c.seq);
+        if let (Some(seq), Some(last)) = (seq, self.stale_through)
+            && seq <= last
+        {
+            return Err("stale_target".into());
+        }
+        if line.is_element() {
+            return self.run_element(c, &line, mode, select_all);
+        }
+        let seq = seq.ok_or("no_frame_mapping")?;
         let mapping = self
             .frames
             .iter()
@@ -1426,8 +1447,67 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fakes::{self, FakeHandles};
+    use crate::fakes::{self, FakeCapture, FakeHandles};
     use crate::transport::{MemTransport, mem_pair};
+
+    #[test]
+    fn private_input_needs_a_new_frame_and_table_after_the_window_returns() {
+        let app = TargetBinding { pid: 42, start_time: 1 };
+        let (b, h) = fakes::backends(Some(app));
+        h.tree.borrow_mut().push(privacy::AxNode {
+            role: "button".into(),
+            title: Some("Search".into()),
+            enabled: true,
+            owner: Some(app),
+            rect: [10, 10, 40, 20],
+            ..Default::default()
+        });
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: app,
+            name: "Fixture".into(),
+        };
+        let (tx, _brain) = mem_pair();
+        let mut c = Client::new(cfg, tx, b);
+        let input =
+            |line: &str, seq| serde_json::from_value(json!({"cmd_id": "c", "line": line, "frame_seq": seq})).unwrap();
+        let press = |table: &str| {
+            serde_json::from_value(json!({
+                "cmd_id": "p", "line": "press #1", "element": {"table": table, "n": 1}
+            }))
+            .unwrap()
+        };
+
+        assert!(c.capture_once().unwrap());
+        let visible = std::mem::replace(&mut c.b.capture, Box::new(FakeCapture::new()));
+        assert!(!c.capture_once().unwrap());
+        assert_eq!(c.run(&input("click 10 20", 1)).unwrap_err(), "stale_target");
+        assert_eq!(c.run(&press("t1")).unwrap_err(), "stale_target");
+
+        // Even an identical window must not make a delayed command valid again.
+        c.b.capture = visible;
+        assert!(c.capture_once().unwrap());
+        assert_eq!(c.run(&input("click 10 20", 1)).unwrap_err(), "stale_target");
+        assert_eq!(c.run(&press("t1")).unwrap_err(), "stale_target");
+        let mut delayed = press("t2");
+        delayed.frame_seq = Some(1);
+        assert_eq!(c.run(&delayed).unwrap_err(), "stale_target");
+        c.run(&input("release all", 1)).unwrap();
+        assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+        c.run(&input("click 10 20", 2)).unwrap();
+        c.run(&press("t2")).unwrap();
+        assert!(!h.posted.borrow().is_empty());
+        assert_eq!(h.acted.borrow().len(), 1);
+
+        c.run(&input("hold shift", 2)).unwrap();
+        assert_eq!(h.held.borrow().keys(), ["shift"]);
+        c.b.capture = Box::new(FakeCapture::new());
+        assert!(!c.capture_once().unwrap());
+        assert!(h.held.borrow().is_empty());
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
