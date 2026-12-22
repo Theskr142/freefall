@@ -122,6 +122,12 @@ RUNS = [
 RESTART = "Restart now? Your PC needs to restart to finish installing updates."
 SETUP = "You must restart your system for the changes to take effect. Click Yes to restart now or No to restart later."
 TO_APPLY = "You must restart your computer to apply these changes."
+OTHERS = "Someone else is still using this PC. If you restart now, they could lose unsaved work."
+PROCESS = (
+    "Do you want to end notepad.exe? If an open program is associated with this process, it will close and you will "
+    "lose any unsaved data."
+)
+TURNS_OFF = "Shut Down Windows. What do you want the computer to do? Closes all apps and turns off the PC."
 LATER = "The changes apply after you restart your PC."
 
 CLOSES = [
@@ -134,7 +140,13 @@ CLOSES = [
     ("Restart your computer", ""),
     ("Reset this PC", ""),
     ("Reset PC", ""),
+    ("Restart anyway", OTHERS),
+    ("Shut down anyway", OTHERS.replace("restart", "shut down")),
     ("End task", ""),  # Task Manager
+    ("End process", PROCESS),
+    ("End process tree", PROCESS),
+    ("OK", TURNS_OFF),
+    ("Yes", "Do you want to restart Windows now?"),
     ("Restart Now", TO_APPLY),
     ("Restart", TO_APPLY),
     ("Reset", "Reset this PC. Ready to reset this PC"),
@@ -199,6 +211,9 @@ STAYS_OPEN = [
     ("Remind me later", RESTART),
     ("No", SETUP),
     ("Not now", RESTART),
+    ("Cancel", OTHERS),
+    ("Cancel", PROCESS),
+    ("Cancel", TURNS_OFF),
     ("OK", LATER),
     ("OK", TO_APPLY),
     ("Continue", "Windows will restart your PC tonight."),
