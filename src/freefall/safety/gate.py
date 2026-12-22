@@ -1463,6 +1463,8 @@ TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", 
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
+# Pressed by number, these open, select or tick themselves and nothing else.
+PLAIN_ROLES = {"AXRow", "AXCell", "AXCheckBox", "row", "cell", "checkbox"}
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
 # fields): Safari's and Firefox's identifiers, Firefox's placeholder, and the
@@ -2226,6 +2228,16 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
+    def names_itself(cmd: Command, targets: Sequence[dict]) -> bool:
+        """Every control the line lands on is a text input or, by its number,
+        a row, a cell or a check box: its name and the typed text say what the
+        line does. A button "OK" does what the task says, and a click by
+        position on a row can hit an icon in it, so there the task counts."""
+        els = SafetyGate._elements(cmd, targets)
+        roles = TEXT_INPUT_ROLES | (PLAIN_ROLES if cmd.verb.startswith("el_") else set())
+        return bool(els) and not is_focus_key(cmd) and all(str(el.get("role") or "") in roles for el in els)
+
+    @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
@@ -2290,7 +2302,10 @@ class SafetyGate:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
                 async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
+                    # The offline check reads only words, so as below a request
+                    # to "add buy milk" must not make every step ask.
+                    alone = isinstance(self.decider, LocalDecider) and self.names_itself(cmd, targets)
+                    answers = await self.decider.decide([question], text=action if alone else text, images=images)
                 backend = getattr(self.decider, "name", "decider")
             except MalformedDecision:
                 # It answered, with nothing usable (decide/nemotron.py): like
