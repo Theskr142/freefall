@@ -185,7 +185,9 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
 }
 
 /// Local suggestions for `--private`. Keep the spelling of the topmost
-/// instance and use the same ASCII case folding as `exe_matches`.
+/// instance and use the same ASCII case folding as `exe_matches`. The shell's
+/// surfaces are left out as in `window_infos`: explorer is a target only while
+/// a folder is open.
 pub fn private_app_names(
     windows: &[RawWindow],
     start_time: &dyn Fn(u32) -> Option<u64>,
@@ -193,7 +195,7 @@ pub fn private_app_names(
 ) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut names = std::collections::BTreeMap::new();
-    for window in windows.iter().filter(|w| w.on_screen()) {
+    for window in windows.iter().filter(|w| w.on_screen() && !is_shell_window(&w.class)) {
         let (pid, _) = owner(window);
         // As in window_infos, omit processes that cannot supply a binding.
         if !seen.insert(pid) || start_time(pid).is_none() {
@@ -776,6 +778,22 @@ mod tests {
         for name in names {
             assert!(find_target(&list, &name, &image).is_ok());
         }
+    }
+
+    #[test]
+    fn explorer_is_offered_only_with_a_folder_open() {
+        let window = |hwnd, class: &str| RawWindow {
+            class: class.into(),
+            ..raw(hwnd, 10, [0, 0, 1920, 1080])
+        };
+        let mut windows = vec![window(1, "Shell_TrayWnd"), window(2, "Progman")];
+        let image = |_| Some(r"C:\Windows\explorer.exe".to_string());
+        let start = |_| Some(1);
+        assert!(private_app_names(&windows, &start, &image).is_empty());
+        assert!(find_target(&window_infos(&windows, &start), "explorer", &image).is_err());
+        windows.push(window(3, "CabinetWClass"));
+        assert_eq!(private_app_names(&windows, &start, &image), ["explorer.exe"]);
+        assert!(find_target(&window_infos(&windows, &start), "explorer", &image).is_ok());
     }
 
     #[test]
