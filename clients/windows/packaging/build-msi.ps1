@@ -250,8 +250,8 @@ if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
 if ($LASTEXITCODE -ne 0) { throw "the staged brain cannot import its on-device speech packages" }
 # The launchers: freefall.cmd (the Start menu entry) starts the brain through
 # freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105), and bin\freefall.cmd is the
-# command line (freefall speech-model install ...). cmd.exe runs them, so no
+# from PATH, which holds only bin\ (public #1105), and bin\freefall.cmd runs
+# freefall speech-model and freefall doctor, nothing else. cmd.exe runs them, so no
 # new program ships. Written with CRLF line ends: cmd can miss a `goto` label
 # in a file with LF only, whatever the checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }

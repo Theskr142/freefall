@@ -15,6 +15,7 @@ from test_missing_key_544 import SPEECH, _next_error
 from freefall.audio import local_speech
 from freefall.cli import serve_notes
 from freefall.config import TRAY_ENV, Config
+from freefall.providers._http import model_not_found_hint
 from freefall.providers.base import ProviderError, next_step
 from freefall.server.dispatch import MissingKey
 
@@ -86,6 +87,21 @@ def test_talk_with_a_model_not_downloaded_gives_the_command(tray, monkeypatch):
         "The speech model whisper:small is not downloaded. In a terminal, run: "
         "freefall speech-model install whisper:small"
     )
+
+
+def test_talk_without_the_local_whisper_server_stays_short(tray, monkeypatch):
+    async def no_server(self, pcm, rate):
+        raise local_speech.LocalSpeechError("No local Whisper server. See Settings.", "long text for another app")
+
+    monkeypatch.setattr("freefall.audio.stt.LocalWhisper.transcribe", no_server)
+    message = _spoken(Config(provider=PLANNER, decider="local", stt="whisper-local"))
+    assert message == "No local Whisper server. See Settings."
+
+
+def test_a_model_the_server_does_not_have(tray):
+    hint = model_not_found_hint("openrouter:nope")
+    assert "Settings (Freefall tray icon), as openrouter:<model name>" in hint
+    assert "Settings >" not in hint and "config.toml" not in hint
 
 
 def test_control_other_brains_keep_their_words(monkeypatch):

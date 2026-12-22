@@ -242,8 +242,9 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
-`bin\freefall.cmd` is the command line of the installed copy, for example
-`freefall speech-model install whisper:small` before Talk uses that model.
+`bin\freefall.cmd` runs two commands of the installed copy, `freefall
+speech-model install whisper:small` (before Talk uses that model) and
+`freefall doctor`, and refuses any other.
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`

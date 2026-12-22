@@ -710,7 +710,7 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            short = exc.detail if from_tray() else _fit(str(exc), "Speech model not ready. See Settings.")
+            short = str(exc) if from_tray() else _fit(str(exc), "Speech model not ready. See Settings.")
             await self.audio_error(short, exc.detail, fallback=True)
         except MissingModel as exc:
             self.last_error = exc.hint

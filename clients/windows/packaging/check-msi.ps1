@@ -131,7 +131,9 @@ try {
     # The command the app names when a speech model is not downloaded yet.
     $Help = & cmd.exe /d /c "freefall speech-model install --help" | Out-String
     if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall speech-model by name failed: $Help" }
-    Write-Host "freefall by name: runs the command line"
+    & cmd.exe /d /c "freefall run --help" | Out-Null
+    if ($LASTEXITCODE -ne 2) { throw "freefall run by name was not refused (exit $LASTEXITCODE)" }
+    Write-Host "freefall by name: runs speech-model, refuses run"
   } finally {
     $env:Path = $OldPath
     Pop-Location

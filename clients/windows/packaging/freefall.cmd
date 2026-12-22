@@ -96,7 +96,9 @@ goto stop
 
 :unsupported_args
 echo freefall.cmd is the interactive Start menu launcher. It takes no arguments.
-echo The run and doctor commands require the Python CLI.
+echo The run command requires the Python CLI. For a speech model or a check, use
+echo   bin\freefall.cmd speech-model install whisper:small
+echo   bin\freefall.cmd doctor
 echo For the MSI offline demo, use two new terminals and a free port:
 echo   freefall-brain.cmd --port 8799 --provider fake:demo --decider local --only-named-hosted
 echo Wait for brain listening on 8799 with provider=fake:demo decider=local.
