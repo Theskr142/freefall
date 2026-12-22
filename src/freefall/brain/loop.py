@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -42,6 +43,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..elements import MAX_TEXT, ElementTable
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
@@ -52,6 +54,7 @@ from ..safety.gate import (
     MODIFIER_KEYS,
     SafetyGate,
     Verdict,
+    is_focus_key,
     leaves_field_at,
 )
 from ..safety.acting import acting
@@ -67,6 +70,12 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
+# A press that changed nothing on screen within app_response_timeout_s may have
+# reached an app that is only slow. The next press waits until this long after
+# the first one (at most four times app_response_timeout_s): five seconds for
+# the app and one for the client's next picture. A second Send, or a second
+# "next song", is worse than a pause.
+SLOW_APP_S = 6.0
 # The CLI input monitor's interrupt for a key the user pressed. While a
 # terminal confirmation is open it is the user's answer, not a takeover.
 # The Return (or keypad Enter) that closed the prompt can reach the monitor's
@@ -169,6 +178,28 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+def _same_but_typed(before: ElementTable, now: ElementTable, typed: list[str]) -> bool:
+    """The app has the controls it had `before`; at most the typed text is new.
+    Not when every field shows its text and none holds the typed one: the app
+    took it, as a chat does with a message."""
+    starts = [t for text in typed if (t := "".join(text.split())[:20])]
+
+    def holds(value: str | None) -> bool:
+        return any(t in "".join((value or "").split()) for t in starts)
+
+    def same(a: dict, b: dict) -> bool:
+        value = b.get("value")
+        return (a.get("role"), element_name(a)) == (b.get("role"), element_name(b)) and (
+            (a.get("value") or "") == (value or "") or holds(value)
+        )
+
+    old, new = before.elements.values(), now.elements.values()
+    if len(old) != len(new) or not all(map(same, old, new)):
+        return False
+    fields = [e.get("value") for e in new if e.get("role") in TEXT_ROLES]
+    return not fields or any(v is None or len(v) >= MAX_TEXT or holds(v) for v in fields)
 
 
 @dataclass
@@ -489,6 +520,12 @@ class Brain:
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        self._quiet_since: float | None = None  # when the last press that changed nothing on screen went out
+        self._quiet_changes = 0  # the ring's change count when that was judged
+        self._typed: list[str] = []  # what the lines of this turn typed
+        # A press after typing, when it went out and the controls listed then.
+        self._typed_press: tuple[Command, float, ElementTable | None] | None = None
+        self._answered_late = False  # this turn was dropped because the screen changed after such a press
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -518,6 +555,8 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._judged_changes: int | None = None  # the ring's change count when the last turn that acted ended
+        self._showed_late = False  # that turn's result showed after its end
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -567,6 +606,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+            self._answered_late = False
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1328,6 +1368,8 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        if cmd.verb in ("type", "el_type"):
+            self._typed.append(cmd.args["text"])
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1350,6 +1392,21 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if self._quiet_since is not None and cmd.verb in MUTATING:
+            # Only the first acting line: after it, a change may be its own.
+            presses = cmd.verb in ("click", "double", "el_press") or is_focus_key(cmd)
+            if await self._answers_late(frame, presses):
+                self._answered_late = True
+                self.interrupt("the app answered late")
+                self.feedback.append(
+                    f"{cmd.as_written} did not run: the screen changed after your last screenshot, so your "
+                    "earlier action may have worked after all. Look at the new screenshot first."
+                )
+            if self._stopping():
+                if assessment is not None:
+                    assessment.cancel()
+                self._skip_stopped(cmd, timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1521,6 +1578,28 @@ class Brain:
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
+
+    def _slow_app_s(self) -> float:
+        return min(SLOW_APP_S, 4 * self.cfg.app_response_timeout_s)
+
+    async def _answers_late(self, frame: Frame, presses: bool) -> bool:
+        """Before a press that follows one with no visible effect. True once
+        the screen changes after `frame`, the picture the planner saw: this
+        line was written for the old screen. False when nothing changed until
+        SLOW_APP_S after the first press (the time the planner took counts),
+        so a dead button is pressed again as before."""
+        since, self._quiet_since = self._quiet_since, None
+        assert since is not None
+        if not presses:
+            return False  # typing or scrolling does not repeat a press
+        end = since + self._slow_app_s()
+        while not self._stopping():
+            left = end - self.clock.now()
+            if await self.ring.wait_for(lambda f: f.changed and f.seq > frame.seq, max(0.0, min(left, 0.1))):
+                return True
+            if left <= 0:
+                break
+        return False
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
         # A release counts too: a declined `release mouse` lets go where the
@@ -1723,6 +1802,7 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
+        changes = getattr(self.ring, "changes", 0)  # first: the newest picture shows at least these
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
@@ -1730,6 +1810,7 @@ class Brain:
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        self._check_last_press(changes)
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -2018,6 +2099,12 @@ class Brain:
         turns ran these same actions and this turn is starting a third copy."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
+        if i == 0:
+            # A slow app shows what the last turn did only after that turn.
+            judged = self._judged_changes
+            self._showed_late = judged is not None and getattr(self.ring, "changes", judged) > judged
+            if self._showed_late:
+                self._repeat_streak = 0
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
@@ -2042,7 +2129,9 @@ class Brain:
         self._refused_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
-        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0 or self._showed_late
+        # Not after typing: every copy of a text changes the screen.
+        self._judged_changes = None if self._typed else getattr(self.ring, "changes", None)
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2151,7 +2240,7 @@ class Brain:
 
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
-        True when a click or a Return since the last settle changed nothing on
+        True when a click, typing or a Return since the last settle changed nothing on
         screen (public #624): the model is told, and a done written after it
         is not taken as done.
 
@@ -2169,18 +2258,62 @@ class Brain:
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
-                        f"No visible screen change after {cmd.as_written}. "
-                        "In web browsers or background mode, Return may not submit the form: "
-                        "try clicking the Search or Submit button or focusing the field first."
+                        f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
+                        "check the screenshot first. If nothing happened: in web browsers or background mode, "
+                        "Return may not submit the form. Click the Search or Submit button or focus the field first."
                     )
                 elif cmd.verb in ("click", "double", "el_press"):
                     no_change = True
                     self.feedback.append(
-                        f"No visible screen change after {cmd.as_written}. "
-                        "Verify the target position or try a different control."
+                        f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
+                        "check the screenshot first. If nothing happened, verify the target position or try a "
+                        "different control."
                     )
-            self._last_mutating_cmd = None
+                elif cmd.verb == "type" and self._picture_since_post():
+                    no_change = True
+                    self.feedback.append(
+                        "No visible screen change after your type line yet. The text may have gone nowhere: check that "
+                        "it is there. If not, use type #N with a listed field, or click the field first."
+                    )
+            cmd, self._last_mutating_cmd = self._last_mutating_cmd, None
+            pressed = cmd is not None and (cmd.verb in ("click", "double", "el_press") or is_focus_key(cmd))
+            if cmd is not None:  # a turn that only waits leaves it to _check_last_press
+                # A press after typing need not wait for the text to show.
+                self._quiet_since = self._last_dispatch_t if no_change and pressed else None
+                self._quiet_changes = getattr(self.ring, "changes", 0)
+            if pressed and self._typed and not no_change:
+                self._typed_press = cmd, self._last_dispatch_t, self.table
         return no_change
+
+    def _check_last_press(self, changes: int) -> None:
+        """At the start of a turn whose picture shows `changes` of the ring's
+        changes: does the last press still wait for its answer
+        (`_quiet_since`)? Not once one came, or its time is over.
+
+        The typed text shows at once, and that is no answer to the press after
+        it. When the app still has the controls the last reply was written for,
+        apart from the typed text, the press counts as one that showed nothing
+        yet."""
+        if self._quiet_since is not None and (
+            changes > self._quiet_changes or self.clock.now() > self._quiet_since + self._slow_app_s()
+        ):
+            self._quiet_since = None
+        press, self._typed_press = self._typed_press, None
+        typed, self._typed = self._typed, []
+        if press and press[2] and self.table and _same_but_typed(press[2], self.table, typed):
+            self._quiet_since, self._quiet_changes = press[1], changes
+            self.feedback.append(
+                f"After {press[0].as_written} the listed controls are the same as before, apart from your text. If "
+                "the screenshot shows no result either, the app may only be slow: write wait 1000, do not do it "
+                "again yet."
+            )
+
+    def _picture_since_post(self) -> bool:
+        """The client said when it posted the last line that ran, and a picture
+        taken after that is here. Without a client a few typed letters stay
+        under the capture's change gate, so nothing can be said about them."""
+        newest, posted = self.ring.newest(), self._last_posted_client_t
+        return posted is not None and newest is not None and shows_after(newest, self._last_dispatch_t, posted)
 
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
@@ -2385,7 +2518,9 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if not self._answered_late:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                self._answered_late = False
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2515,9 +2650,9 @@ class Brain:
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
                     self.feedback.append(
-                        "You wrote done, but your last action changed nothing on screen, so it did not take "
-                        "effect. If the task was already complete before it, reply with done alone; "
-                        "otherwise try another way."
+                        "You wrote done, but the screen has not changed since your last action. The app may only "
+                        "be slow. If the screenshot shows the task is complete, reply with done alone; otherwise "
+                        "try another way."
                     )
                     if self._after_repeat(changes0, result):
                         break
