@@ -193,15 +193,43 @@ def test_provider_conventions():
         ("ollama:qwen3-vl:4b-instruct", NORM1000),
         ("lmstudio:Qwen/Qwen3-VL-8B-Instruct-GGUF", NORM1000),
         ("openrouter:qwen/qwen3-vl-32b-instruct", NORM1000),
+        ("vllm:Qwen/Qwen3.6-35B-A3B", NORM1000),
+        ("openai-compatible:qwen3.7-plus", NORM1000),
+        ("openrouter:qwen/qwen3.8-flash-next", NORM1000),
         ("ollama:qwen2.5vl:7b", PIXELS),
         ("ollama:qwen3:4b", PIXELS),
+        ("ollama:qwen3-coder:30b", PIXELS),
+        ("openrouter:qwen/qwen3.8-omni-flash", PIXELS),
         ("vllm:Qwen3-VL/custom-pixel-model", PIXELS),
+        ("vllm:qwen3.5-lab/custom-pixel-model", PIXELS),
+        ("vllm:qwen3.8-lab/custom-pixel-model", PIXELS),
     ],
 )
 def test_qwen_coordinate_space_follows_the_model(spec, space):
     provider = get_provider(spec, Config())
     assert coordinate_space(provider, "auto") == space
     assert coordinate_space(provider, "pixels") == PIXELS
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "vllm:Qwen/Qwen3.6-35B-A3B",
+        "ollama:qwen3.6:35b-a3b",
+        "openai-compatible:qwen3.7-plus",
+        "openrouter:qwen/qwen3.8-flash-next",
+        "ollama:qwen3.8:27b",
+    ],
+)
+def test_qwen36_to_38_grid_points_land_in_frame_pixels(spec):
+    # Like the Qwen3.5 and Holo3 tests (public #1509): on a 1920x1080 frame,
+    # grid 500 500 is the frame centre and grid 900 900 lands at 1728 972.
+    space = coordinate_space(get_provider(spec, Config()), "auto")
+    assert space == NORM1000
+    [centre] = parse_all("click 500 500", width=1920, height=1080, space=space)
+    [far] = parse_all("click 900 900", width=1920, height=1080, space=space)
+    assert (centre.args["x"], centre.args["y"]) == (960, 540)
+    assert (far.args["x"], far.args["y"]) == (1728, 972)
 
 
 def test_prompt_names_the_grid_only_for_grid_models():
