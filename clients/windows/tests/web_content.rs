@@ -158,6 +158,12 @@ impl Task<'_> {
     }
 }
 
+fn put(front: HWND, x: i32, y: i32) {
+    // SAFETY: the test's own window.
+    unsafe { SetWindowPos(front, None, x, y, 320, 130, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+}
+
 /// `clicks`: a click in the page counts as one in the app.
 fn typing_behind(args: &[&str], clicks: bool) {
     if std::env::var("FREEFALL_WINDOWS_E2E").as_deref() != Ok("1") {
@@ -177,11 +183,9 @@ fn typing_behind(args: &[&str], clicks: bool) {
         .map(|(h, _)| win::probe::hwnd(*h))
         .unwrap();
     // The other app stays in front and covers nothing.
+    put(front, 0, 0);
     // SAFETY: the test's own window.
-    unsafe {
-        SetWindowPos(front, None, 0, 0, 320, 130, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
-        let _ = SetForegroundWindow(front);
-    }
+    let _ = unsafe { SetForegroundWindow(front) };
     let behind = format!("behind {}", front.0 as isize);
     page.tell("front");
     page.tell(&behind);
@@ -198,15 +202,18 @@ fn typing_behind(args: &[&str], clicks: bool) {
     let typed = task.types("a");
     assert!(clicks || !typed, "no field of the page has the keyboard");
 
-    let said = task.click(task.page.field);
-    if clicks {
-        said.unwrap();
-        assert!(task.types("b"), "the click gave the field the keyboard");
-        assert!(task.types("c"));
-        assert!(task.page.text().ends_with("bc"));
-    } else {
-        assert_eq!(said.unwrap_err(), "off_target_window");
-        assert!(!task.types("b"));
+    // With the other window over the field, and then beside it.
+    let field = task.page.field;
+    for (at, text) in [((field.0 as i32 - 160, field.1 as i32 - 65), "b"), ((0, 0), "c")] {
+        put(front, at.0, at.1);
+        let said = task.click(field);
+        if clicks {
+            said.unwrap();
+            assert!(task.types(text), "the click gave the field the keyboard");
+        } else {
+            assert_eq!(said.unwrap_err(), "off_target_window");
+            assert!(!task.types(text));
+        }
     }
 
     // The app's own controls take keys as before.
