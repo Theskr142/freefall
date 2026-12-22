@@ -90,8 +90,13 @@ class AnthropicProvider:
                 self.timing.input_tokens = usage.get("input_tokens")
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
-                if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
+                reason = (ev.get("delta") or {}).get("stop_reason")
+                if reason in ("max_tokens", "model_context_window_exceeded"):
                     self.timing.truncated = True
+                elif reason == "refusal":  # with no text, or in the middle of a line
+                    raise ProviderError(
+                        "Claude declined to answer this step. Say it another way or pick another model."
+                    )
             elif kind == "error":
                 err = ev.get("error", {})
                 name = err.get("type", "unknown")

@@ -109,3 +109,34 @@ def _fill(value, stop):
     if isinstance(value, list):
         return [_fill(v, stop) for v in value]
     return stop if value == "{stop}" else value
+
+
+# ------------------------------------------------ Claude stops for other reasons
+
+
+def _claude(mock, monkeypatch, text, stop):
+    events = [
+        {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    ]
+    if text:
+        events.insert(0, {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}})
+    asked = mock(lambda r: sse(events))
+    brain, _, backend, _ = _live("unused", max_turns=1)
+    brain.provider = get_provider("anthropic:claude-haiku-5-5", cfg_with(monkeypatch, ANTHROPIC_API_KEY="k"))
+    printed = []
+    brain.print = lambda *a: printed.append(" ".join(map(str, a)))
+    asyncio.run(brain.run("click the button"))
+    return _clicks(backend), "\n".join(printed), len(asked)
+
+
+@pytest.mark.parametrize("text", ["", "click 640 3", "click 640 300\nclick 640 3"])
+def test_a_step_claude_declines_ends_the_task_and_says_so(mock, monkeypatch, text):
+    done, printed, asked = _claude(mock, monkeypatch, text, "refusal")
+    assert done <= text.count("\n") and asked == 1  # the unfinished line never runs, and the step is not asked again
+    assert "Claude declined to answer this step. Say it another way or pick another model." in printed
+
+
+def test_a_full_context_window_cuts_a_line_like_the_token_limit(mock, monkeypatch):
+    assert _claude(mock, monkeypatch, "click 640 300\nclick 640 3", "model_context_window_exceeded")[0] == 1
+    assert _claude(mock, monkeypatch, "click 640 300\nclick 640 3", "end_turn")[0] == 2
