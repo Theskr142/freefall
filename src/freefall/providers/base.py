@@ -103,10 +103,14 @@ LIMIT_WAITS_S = (1.0, 5.0, 15.0, 30.0)  # at least, by try; services often do no
 # start of the message. A status that a server's message quotes further on
 # ("Earlier HTTP 529 from gateway") is not the status of this reply.
 _HTTP_STATUS = re.compile(r"HTTP (\d{3}) from ")
-# "request (5603 tokens) exceeds the available context size (4096 tokens)" (Ollama,
-# llama.cpp), "maximum context length is 4096 tokens" (vLLM), "greater than the
-# context length" (LM Studio).
-_NO_ROOM = re.compile(r"(?:exceeds?|greater than|maximum)[^.]{0,40} context (?:size|length|window)", re.I)
+# How servers refuse a request that does not fit in the model's context: Ollama
+# (two forms), llama.cpp (two forms), vLLM (two forms), LM Studio (two forms).
+_NO_ROOM = re.compile(
+    r"longer than the context length|exceeds the available context size|larger than the max context size|"
+    r"maximum context length|longer than the maximum model length|greater than the context length|"
+    r"loaded with context length",
+    re.I,
+)
 
 
 def parse_retry_after(value: str | None) -> float | None:

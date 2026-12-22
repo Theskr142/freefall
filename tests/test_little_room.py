@@ -48,6 +48,13 @@ def tokens(body):
     return n
 
 
+# What Ollama 0.40.25 answered on a GitHub runner for 100 controls and a 1280 x 720 picture.
+OLLAMA = (
+    "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the "
+    "context length in settings, or use a model with a longer context length"
+)
+
+
 class Ollama:
     def __init__(self, monkeypatch, room=4096, replies=('done "ok"\n',), refusal=None):
         self.room, self.replies, self.refusal = room, list(replies), refusal
@@ -67,9 +74,7 @@ class Ollama:
         took = n < self.room and not self.refusal
         self.asked.append((n, len(re.findall(r"^#\d+ (?:button|link|row) ", text, re.M)), size, took))
         if not took:
-            words = self.refusal or (
-                f"request ({n} tokens) exceeds the available context size ({self.room} tokens), try increasing it"
-            )
+            words = self.refusal or OLLAMA
             return httpx.Response(400, json={"error": {"message": words, "type": "invalid_request_error"}})
         event = {"choices": [{"index": 0, "delta": {"content": self.replies.pop(0)}, "finish_reason": "stop"}]}
         return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
@@ -196,9 +201,7 @@ def test_another_refused_request_is_not_sent_again(monkeypatch):
     assert len(ollama.asked) == 1 and "invalid image input" in read and "16k" not in read
 
 
-OLLAMA = (
-    "HTTP 400 from 127.0.0.1: request (5603 tokens) exceeds the available context size (4096 tokens), try increasing it"
-)
+NO_ROOM = ProviderError(f"HTTP 400 from 127.0.0.1: {OLLAMA}", status=400)
 
 
 def brain_with(*replies, **cfg):
@@ -208,7 +211,7 @@ def brain_with(*replies, **cfg):
 
 
 def test_the_second_request_is_the_same_turn_and_keeps_its_feedback():
-    brain, backend = brain_with(ProviderError(OLLAMA, status=400), "click 100 200\n", max_turns=1)
+    brain, backend = brain_with(NO_ROOM, "click 100 200\n", max_turns=1)
     brain.feedback.append("the last click changed nothing")
     result = asyncio.run(brain.run("open the report"))
     calls = brain.provider.calls
@@ -218,7 +221,7 @@ def test_the_second_request_is_the_same_turn_and_keeps_its_feedback():
 
 
 def test_a_stop_between_the_two_requests_holds():
-    brain, backend = brain_with(ProviderError(OLLAMA, status=400), "click 100 200\n", max_turns=2)
+    brain, backend = brain_with(NO_ROOM, "click 100 200\n", max_turns=2)
     brain.print = lambda text: "once more" in text and brain.killswitch.trigger("user")
     result = asyncio.run(brain.run("open the report"))
     assert result.status == "stopped" and len(brain.provider.calls) == 1 and _clicks(backend) == 0
@@ -232,23 +235,21 @@ def test_the_next_task_starts_with_the_whole_window():
 
 
 @pytest.mark.parametrize(
-    "text, status, expected",
+    "words, status, expected",
     [
         (OLLAMA, 400, True),
-        (
-            "HTTP 400 from 127.0.0.1: This model's maximum context length is 4096 tokens. However, you requested",
-            400,
-            True,
-        ),
-        (
-            "HTTP 400 from 127.0.0.1: tokens to keep from the initial prompt is greater than the context length",
-            400,
-            True,
-        ),
-        ("HTTP 400 from 127.0.0.1: context length must be a positive number", 400, False),
-        ("HTTP 400 from 127.0.0.1: image exceeds the maximum size", 400, False),
-        ("HTTP 500 from 127.0.0.1: request exceeds the available context size", 500, False),
+        ("input length (6012 tokens) exceeds the model's maximum context length (4096 tokens)", 400, True),
+        ("request (6012 tokens) exceeds the available context size (4096 tokens), try increasing it", 400, True),
+        ("input (6012 tokens) is larger than the max context size (4096 tokens). skipping", 400, True),
+        ("This model's maximum context length is 4096 tokens. However, your prompt contains 6012 tokens", 400, True),
+        ("The decoder prompt (length 6012) is longer than the maximum model length of 4096.", 400, True),
+        ("The number of tokens to keep from the initial prompt is greater than the context length.", 400, True),
+        ("However, the model is loaded with context length of only 4096 tokens, which is not enough.", 400, True),
+        ("context length must be a positive number", 400, False),
+        ("image exceeds the maximum size", 400, False),
+        ("max_tokens is too large: 99999", 400, False),
+        (OLLAMA, 500, False),
     ],
 )
-def test_only_a_request_that_does_not_fit_counts(text, status, expected):
-    assert too_long(ProviderError(text, status=status)) is expected
+def test_only_a_request_that_does_not_fit_counts(words, status, expected):
+    assert too_long(ProviderError(f"HTTP {status} from 127.0.0.1: {words}", status=status)) is expected
