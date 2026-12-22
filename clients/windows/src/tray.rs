@@ -46,13 +46,14 @@ pub const TASK_SECONDS: u32 = 300;
 pub const LIVE_SECONDS: u32 = 1800;
 
 /// Where a planner's key lives, for the vendors the Settings window can
-/// store a key for (as the brain's DEFAULT_KEY_ENVS, first name).
+/// store a key for (as the brain's DEFAULT_KEY_ENVS, first name), under every
+/// name the brain takes for them (`_key_vendor` in cli.py).
 pub fn key_env(provider: &str) -> Option<&'static str> {
     let vendor = provider.split(':').next()?.trim().to_ascii_lowercase();
     Some(match vendor.as_str() {
-        "openai" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "gemini" => "GEMINI_API_KEY",
+        "openai" | "openai-responses" | "openai-realtime" | "realtime" => "OPENAI_API_KEY",
+        "anthropic" | "claude" => "ANTHROPIC_API_KEY",
+        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "GEMINI_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
         "vercel" => "AI_GATEWAY_API_KEY",
@@ -61,6 +62,11 @@ pub fn key_env(provider: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// Said when a key was typed and the planner names nobody to keep it for.
+pub const KEY_FOR_WHOM: &str = "Freefall keeps a key for these planners: openai, anthropic, gemini, openrouter, \
+     deepseek, vercel, ollama and openai-compatible. Type the planner model first, for example \
+     openrouter:anthropic/claude-haiku-5.5, or leave the key empty.";
 
 /// Where a Live model's key lives (the brain's LIVE_VENDORS).
 pub fn live_key_env(spec: &str) -> Option<&'static str> {
@@ -477,7 +483,23 @@ mod tests {
             Some("OPENROUTER_API_KEY")
         );
         assert_eq!(key_env("Anthropic:claude"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("claude:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("google:gemini-3-flash"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_env("openai-responses:gpt-6-luna"), Some("OPENAI_API_KEY"));
         assert_eq!(key_env("lmstudio:x"), None);
+        assert_eq!(key_env(""), None);
+        for vendor in [
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "deepseek",
+            "vercel",
+            "ollama",
+            "openai-compatible",
+        ] {
+            assert!(key_env(vendor).is_some() && KEY_FOR_WHOM.contains(vendor), "{vendor}");
+        }
         for env in KEY_ENVS {
             assert!(env.ends_with("_API_KEY"));
         }
