@@ -47,11 +47,14 @@ enum Seen {
     AudioEnd,
     Audio(Duration),
     Frame,
+    /// The next picture after a click in Live, and how long it took.
+    Shown(Duration),
     LiveStop,
 }
 
 /// A loopback brain. It finishes a spoken task 300 ms after the audio ends
 /// if `finishes`. It turns Live on 1.2 s after it is asked, and says hello.
+/// The provider "clicks" clicks once, on the first picture.
 fn brain(finishes: bool) -> (String, Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
@@ -71,10 +74,20 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
             ev::SESSION_CREATED,
             json!({"session": "s", "brain": "fixture"}),
         );
+        let (mut clicks, mut clicked) = (false, None::<Instant>);
         while let Ok(message) = ws.read() {
             match message {
                 Message::Binary(b) => {
-                    let (kind, _, _, payload) = media::decode(&b).unwrap();
+                    let (kind, _, seq, payload) = media::decode(&b).unwrap();
+                    if kind == MediaKind::ScreenFrame {
+                        if let Some(t) = clicked.take() {
+                            let _ = seen.send(Seen::Shown(t.elapsed()));
+                        }
+                        if std::mem::take(&mut clicks) {
+                            let click = json!({"cmd_id": "c", "line": "click 44 44", "frame_seq": seq});
+                            say(&mut ws, ev::COMMANDS, json!({"cmds": [click]}));
+                        }
+                    }
                     let what = if kind == MediaKind::AudioIn {
                         Seen::Audio(Duration::from_secs_f64(payload.len() as f64 / 2. / voice::RATE as f64))
                     } else {
@@ -90,7 +103,9 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
                         say(&mut ws, ev::TASK_UPDATED, done);
                     }
                 }
+                Message::Text(t) if t.contains(ev::COMMAND_RESULTS) => clicked = Some(Instant::now()),
                 Message::Text(t) if t.contains(ev::LIVE_START) => {
+                    clicks = t.contains("clicks");
                     std::thread::sleep(Duration::from_millis(1200));
                     say(&mut ws, ev::LIVE_STATE, json!({"on": true}));
                     say(&mut ws, ev::SAY, json!({"text": "hello"}));
@@ -333,6 +348,42 @@ fn live_ends_when_the_shared_app_has_closed() {
     assert!(run.seen.contains(&Seen::Frame), "{:?}", run.seen);
     assert!(run.seen.contains(&Seen::LiveStop), "{:?}", run.seen);
     assert!(run.took < LIMIT, "{:?}", run.took);
+}
+
+#[test]
+fn a_click_in_live_is_seen_before_the_next_regular_picture() {
+    let wav = silent_wav("seen", 10_000);
+    let args = [
+        "--live",
+        "--live-provider",
+        "clicks",
+        "--voice-file",
+        wav.to_str().unwrap(),
+        "--mode",
+        "background",
+        "--private",
+        "app",
+        "--seconds",
+        "3",
+    ];
+    let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+    let run = run_on(&args, true, RunHooks::fake(), backends, &handles);
+    let _ = std::fs::remove_file(wav);
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+    let shown = run.seen.iter().find_map(|s| match s {
+        Seen::Shown(took) => Some(*took),
+        _ => None,
+    });
+    // A repaint after the click, not the rest of the second.
+    let in_time = Duration::from_millis(200)..Duration::from_millis(800);
+    assert!(
+        shown.is_some_and(|t| in_time.contains(&t)),
+        "{shown:?}: {:?}",
+        run.lines
+    );
+    // The regular pictures go on.
+    let pictures = run.seen.iter().filter(|s| **s == Seen::Frame).count();
+    assert!(pictures >= 3, "{:?}", run.seen);
 }
 
 #[test]
