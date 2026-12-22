@@ -183,10 +183,12 @@ def guide_brain(script, elements=None):
     rec = Recorder()
 
     class Elements:
+        latest = elements
+
         def for_frame(self, w, h):
             return elements
 
-        async def wait_for(self, seq, w, h):
+        async def wait_for(self, seq, w, h, timeout):
             return elements
 
     brain = Brain(

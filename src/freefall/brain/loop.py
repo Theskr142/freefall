@@ -111,9 +111,14 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
+# How long after its picture a turn waits for the list of controls. The client
+# answers for every picture as soon as it has read the app: within 50 ms for a
+# small window, 0.4 to 0.5 s for File Explorer, up to 1.1 s for a long web page.
+LIST_WAIT_S = 1.5
 # How long after the request a mouse line waits for the list of controls read
 # for the planner's frame. Reading a long web page took 0.5 to 1.1 s. The time
-# counts from the request, so a planner that needs longer never waits here.
+# counts from the request, so a planner that needs longer never waits here. For
+# direct lines it counts from their picture: a late click is refused as stale.
 NAMES_WAIT_S = 1.0
 # Turns in a row whose every desktop line was refused before a run stops as stuck
 # (public #1226): a refused line never reaches the client, so the screen
@@ -1103,7 +1108,7 @@ class Brain:
             return assessed
         now = asyncio.get_running_loop().time()
         if self._names_due[0] != frame.seq:
-            self._names_due = (frame.seq, now + NAMES_WAIT_S)
+            self._names_due = (frame.seq, now + NAMES_WAIT_S - (self.clock.now() - frame.t))
         left = max(0.0, self._names_due[1] - now)
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height, left)
         el = self._hit(*at, table) if table is not None and not self._stopping() else None
@@ -2167,15 +2172,20 @@ class Brain:
         self.draw_budget.new_turn()
         self.table = None
         if self.elements:
-            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
-            # Capture may advance during the bounded wait. Take a newer pair
-            # together, without waiting again or moving controls between frames.
-            if self.ring.newest() is not frame:
-                recent = self.ring.latest(self.cfg.frames_per_turn)
-                latest = recent[-1]
-                paired = self.elements.for_frame(latest.width, latest.height)
-                if paired is not None and paired.frame_seq == latest.seq and not self._frames_held_now(latest):
-                    frames, frame, table = recent, latest, paired
+            # The wait counts from the picture: a list that takes longer than
+            # that is not waited for again after the wait for a reaction.
+            left = max(0.3, LIST_WAIT_S - (self.clock.now() - frame.t))
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height, left)
+            # Capture may advance during the bounded wait. Take the picture a
+            # later list was read for together with that list, without waiting
+            # again or moving controls between frames. It need not be the
+            # newest: the Mac app goes on sending while it reads a slow app.
+            read = self.elements.latest
+            if read is not None and read.frame_seq > frame.seq:
+                recent = [f for f in self.ring.latest(sys.maxsize) if f.seq <= read.frame_seq]
+                own = recent[-1] if recent else frame
+                if own.seq == read.frame_seq and read.fits(own.width, own.height) and not self._frames_held_now(own):
+                    frames, frame, table = recent[-self.cfg.frames_per_turn :], own, read
             if table is not None and table.frame_seq == frame.seq:
                 self.table = table
         # A new turn: lines that move focus have run, and client_focus() reads
