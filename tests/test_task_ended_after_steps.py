@@ -4,15 +4,19 @@ next request hears which steps ran, never the text they typed. No model, app
 or real input."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from brain_host import as_brain_host
 from freefall.brain import RunResult
 from freefall.config import Config
+from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
 from freefall.types import Frame
+from test_server import client, send
 
 SAID = "Some steps already ran, so check the app before you ask again."
 CLICK = ("click", "click 340 330")
@@ -151,3 +155,50 @@ def test_the_apps_answer_decides_what_counts(reply, steps):
             await s.close()
 
     assert asyncio.run(run()) == steps
+
+
+@pytest.mark.parametrize(
+    "answers,message",
+    [
+        (["", "refused"], f"Task stopped: command failed or denied. {SAID}"),
+        (["", None], f"Task stopped: command failed or denied. {SAID}"),
+        (["refused"], "Task stopped: command failed or denied"),
+        (
+            [None],
+            "Task stopped: command failed or denied. A step may already have run, so check the app before you ask again.",
+        ),
+    ],
+)
+def test_a_task_that_stops_by_itself_says_it(monkeypatch, answers, message):
+    """Through a whole task: the app refuses a step, or never answers it (None), so the brain stops the task itself."""
+
+    class Planner(FakeProvider):
+        async def stream(self, *args, **kwargs):
+            yield "click 4 6\nclick 8 6\n"
+
+    as_brain_host(monkeypatch, "windows")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+
+    request = Session.request
+
+    async def soon(self, key, kind, timeout, **data):
+        return await request(self, key, kind, 0.3 if kind == "computer.commands" else timeout, **data)
+
+    monkeypatch.setattr(Session, "request", soon)
+
+    async def run():
+        left = list(answers)
+        async with asyncio.timeout(20), client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"  # the fake one runs in Dry-run only
+            await send(ws, "input.text.append", text="add one ticket")
+            while True:
+                event = json.loads(await ws.recv())
+                data = event["data"]
+                if event["type"] == "computer.commands" and (error := left.pop(0)) is not None:
+                    result = dict(cmd_id=data["cmds"][0]["cmd_id"], at=1, ok=not error, error=error)
+                    await send(ws, "computer.command.results", results=[result])
+                if event["type"] == "error":
+                    return data["message"]
+
+    assert asyncio.run(run()) == message
