@@ -101,7 +101,9 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// One frame goes out a second, and a line names the frame it was planned on:
+/// two minutes, for a slow model.
+const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -146,6 +148,10 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     background_actions: u8,
     seq: u32,
+    /// The display bounds each kept frame was captured with, and in Private
+    /// mode the target's windows in it, by frame seq: pushed and dropped
+    /// together with `frames`.
+    frame_bounds: VecDeque<(u32, [f64; 4], Vec<[f64; 4]>)>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -194,6 +200,7 @@ impl<T: Transport> Client<T> {
             session: None,
             background_actions: 0,
             seq: 0,
+            frame_bounds: VecDeque::new(),
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -450,8 +457,11 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
+        self.frame_bounds
+            .push_back((seq, bounds, plan.keep.unwrap_or_default()));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
+            self.frame_bounds.pop_front();
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
@@ -731,6 +741,47 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// A pointer line names a frame, and that frame's pixels map to the
+    /// screen through the display bounds it was captured with. A display
+    /// that moved, changed size or went away since then puts the same pixels
+    /// somewhere else, so the whole line is refused before anything is
+    /// posted: `stale_target`, the screen changed, and the brain plans again
+    /// on a newer frame. The layout is read live, as each capture cycle
+    /// reads it (#748). Only lines with a frame point come here: keys, holds
+    /// and releases carry none and never read the display.
+    ///
+    /// A Private frame is cut to the target's windows, so it looks the same
+    /// after its window moved and the brain cannot tell. There the target's
+    /// window under both ends of the line must still be where the frame had it.
+    fn frame_in_place(&mut self, seq: u32, events: &[plan::PlannedEvent]) -> Result<(), String> {
+        let stale = || "stale_target".to_string();
+        let (_, bounds, before) = self.frame_bounds.iter().find(|(s, ..)| *s == seq).ok_or_else(stale)?;
+        self.b.capture.refresh();
+        if self.b.capture.display_bounds(self.cfg.scope.display()) != Some(*bounds) {
+            return Err(stale());
+        }
+        if self.binding().is_none() {
+            return Ok(());
+        }
+        let windows = self.b.capture.windows();
+        let now = privacy::plan_capture(&self.cfg.scope, *bounds, &windows).map_err(|_| stale())?;
+        let now = now.keep.unwrap_or_default();
+        let mut points = events.iter().filter_map(|e| match e {
+            plan::PlannedEvent::MouseMove { x, y } => Some([*x, *y]),
+            _ => None,
+        });
+        let start = points.next();
+        let end = points.next_back();
+        if [start, end]
+            .into_iter()
+            .flatten()
+            .any(|p| privacy::window_at(before, p) != privacy::window_at(&now, p))
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -766,6 +817,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if line.point().is_some() {
+            self.frame_in_place(seq, &events)?;
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => {
