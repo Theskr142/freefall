@@ -145,9 +145,15 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
+        hit = 0
+        for w in target_words:
+            if w in cw:
+                hit += 1
+            elif w.isdecimal():
+                # "Invoice 12" must not select "Invoice 123" or another invoice by name alone.
+                return 0.0
+            elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2):
+                hit += 1
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
