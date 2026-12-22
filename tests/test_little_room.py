@@ -131,6 +131,7 @@ async def ask(ws, clicks=0, size=MAXIMISED):
 
 
 def test_a_window_with_many_controls_works_with_a_model_that_has_little_room(monkeypatch):
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0, "step_done": 0.7}))
     ollama = Ollama(monkeypatch, replies=["press #7\n", 'done "the mug is in the basket"\n'])
 
     async def run():
