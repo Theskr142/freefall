@@ -263,6 +263,11 @@ def test_a_redirected_windows_stream_that_never_answers_expires(monkeypatch):
     reads = []
     monkeypatch.setattr(sys, "stdin", NeverAnswering())
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
+    import ctypes as real_ctypes
+
+    kernel32 = types.SimpleNamespace(GetConsoleMode=lambda handle, mode: 0)  # not a console
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
     monkeypatch.setattr(terminal, "_wait_readable_windows", lambda fd, remaining, cancelled=None: False)
     monkeypatch.setattr(terminal.os, "read", lambda fd, size: reads.append(fd) or b"")
 
@@ -313,12 +318,23 @@ class FakeTty(io.StringIO):
     def isatty(self) -> bool:
         return True
 
+    def fileno(self) -> int:
+        return 0  # a console has a descriptor; GetConsoleMode is asked about it
+
 
 def windows_console(monkeypatch, keys: str | None) -> FakeConsole:
     out = io.StringIO()
     console = FakeConsole(keys, out)
+    import ctypes as real_ctypes
+
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch))
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch, get_osfhandle=lambda fd: 1234),
+    )
+    kernel32 = types.SimpleNamespace(GetConsoleMode=lambda handle, mode: 1)
+    monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
     monkeypatch.setattr(sys, "stdin", FakeTty())
     monkeypatch.setattr(sys, "stdout", out)
     return console
@@ -376,6 +392,7 @@ def windows_handle(monkeypatch, file_type: int, waiting: list[int], reads: list[
     kernel32 = types.SimpleNamespace(
         PeekNamedPipe=peek,
         GetFileType=lambda handle: file_type,
+        GetConsoleMode=lambda handle, mode: 0,  # not a console
     )
     monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234))
     monkeypatch.setattr(real_ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
@@ -394,6 +411,60 @@ class HandleStdin(io.RawIOBase):
 
     def readable(self) -> bool:
         return True
+
+
+class NulStdin(io.RawIOBase):
+    """A NUL device as Windows presents it: a character device that reports
+    itself as a tty, which is what sent the prompt down the console path."""
+
+    def fileno(self) -> int:
+        return 0
+
+    def isatty(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+
+def test_a_nul_that_reports_a_tty_is_not_read_as_a_console(monkeypatch):
+    """Windows reports isatty() for NUL, so the prompt took the console path and
+    polled kbhit() until the deadline instead of reading the EOF that was
+    already there. GetConsoleMode is what tells a console from another character
+    device: it fails on NUL."""
+    reads: list[int] = []
+    windows_handle(monkeypatch, 2, [0], reads)  # FILE_TYPE_CHAR, not a console
+    monkeypatch.setattr(sys, "stdin", NulStdin())
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setitem(
+        sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 1234, kbhit=lambda: False)
+    )
+
+    started = time.monotonic()
+    with pytest.raises(EOFError):
+        terminal.ask_line("[y/N] ", 5.0)
+    took = time.monotonic() - started
+
+    assert took < 1.0, f"polled the console for {took:.2f} s on a NUL device"
+    assert reads == [0], "the read behind the wait never answered"
+
+
+@windows_only
+def test_the_real_windows_nul_reads_as_eof_at_once():
+    """The same thing against the real device: stdin opened on NUL reports
+    isatty() true and answers a read with EOF at once."""
+    started = time.monotonic()
+    with open("NUL", "r") as nul:
+        assert nul.isatty(), "Windows is expected to report NUL as a tty"
+        old_stdin, old_stdout = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = nul, io.StringIO()
+        try:
+            with pytest.raises(EOFError):
+                terminal.ask_line("[y/N] ", 5.0)
+        finally:
+            sys.stdin, sys.stdout = old_stdin, old_stdout
+    took = time.monotonic() - started
+    assert took < 2.0, f"waited {took:.2f} s on a NUL device with a 5 s deadline"
 
 
 def test_a_nul_device_is_read_at_once_instead_of_polled(monkeypatch):

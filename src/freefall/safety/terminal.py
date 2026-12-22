@@ -205,6 +205,37 @@ def _read_console(deadline: float, cancelled: threading.Event | None = None) -> 
         _write(ch)
 
 
+def _is_windows_console(stream) -> bool:
+    """Whether this stream is a Windows console rather than some other character
+    device. `isatty()` is not enough: Windows reports it for NUL too, and a
+    prompt that took NUL for a console polled `kbhit()` to its deadline instead
+    of reading the EOF that was waiting. GetFileType cannot tell them apart
+    either, because both are character devices. GetConsoleMode can: it succeeds
+    only for a console handle."""
+    if sys.platform != "win32":
+        return False
+    fd = _fileno(stream)
+    if fd is None:
+        return False
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        get_console_mode = kernel32.GetConsoleMode
+        get_console_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_console_mode.restype = wintypes.BOOL
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    except (AttributeError, OSError):
+        # No console API to ask, so treat it as something to read rather than
+        # as a console to poll: polling a device that never has a key is the
+        # failure this check exists to avoid.
+        return False
+    mode = wintypes.DWORD(0)
+    return bool(get_console_mode(handle, ctypes.byref(mode)))
+
+
 def _can_wait(stream) -> bool:
     """Whether this stream can be read with a deadline: a Windows console
     through msvcrt, a Windows pipe through its handle, anything else through
@@ -254,11 +285,13 @@ def ask_line(prompt: str, timeout: float | None = None, cancelled: threading.Eve
     stream = sys.stdin
     if timeout is None:
         return input(prompt)
-    if not _can_wait(stream):
+    console = _is_windows_console(stream)
+    fd = _fileno(stream)
+    if not _can_wait(stream) or (fd is None and not console):
         # Nothing here can be polled: keep the deadline around the read itself.
         return _input_with_deadline(prompt, timeout, cancelled)
     _write(prompt)
     deadline = time.monotonic() + timeout
-    if sys.platform == "win32" and stream.isatty():
+    if console:
         return _read_console(deadline, cancelled)
-    return _read_fd(_fileno(stream), deadline, getattr(stream, "encoding", None) or "utf-8", cancelled)
+    return _read_fd(fd, deadline, getattr(stream, "encoding", None) or "utf-8", cancelled)
