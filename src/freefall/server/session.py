@@ -2190,8 +2190,9 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines):
+    async def live_act(self, lines, named=()):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
+        `named`: the controls Live found where these lines point.
 
         Takes the one acting turn before the first await. Otherwise a typed
         task, an instant command, or `task` delegate can start while this
@@ -2209,7 +2210,7 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                return await self.brain().raw(lines, named)
             finally:
                 await self.label("Listening")
 

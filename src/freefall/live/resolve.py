@@ -150,6 +150,8 @@ class Found:
     role: str = ""
     element_id: str | None = None
     element_name: str | None = None
+    # The accessibility entry it came from, with every name the app gives it.
+    element: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -463,6 +465,7 @@ class Resolver:
             c.get("role", ""),
             own_id or None,
             name or None,
+            element=c,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:

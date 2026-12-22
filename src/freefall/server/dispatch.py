@@ -24,7 +24,7 @@ from ..commands import (
     describe_command,
     parse_line,
 )
-from ..elements import _clean_text
+from ..elements import TEXT_KEYS, _clean_text
 from ..config import from_tray
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
@@ -134,6 +134,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    lands_on: tuple[dict, ...] = ()  # the controls a line of `SessionBrain.raw` points at, for the question
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -198,7 +200,7 @@ class WireGate(SafetyGate):
                 if verdict.reason.startswith(("the focused element", SELECTION_REASON, FORMULA_REASON))
                 else ""
             )
-        )
+        ) or ", ".join(dict.fromkeys(self._describe(cmd, "", [el]) for el in self.lands_on))
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         approved = await s.request(
             key,
@@ -613,6 +615,7 @@ class SessionBrain(Brain):
     _skip_settle = False
     _refused_line = None  # the last action line, when the client refused it
     _stale_numbers = 0  # lines with a number in a row that found their control changed
+    _named: tuple[dict, ...] = ()  # see `raw`
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -956,7 +959,22 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines, *, frame=None):
+    def _plan(self, cmd):
+        """The controls the caller of `raw` found where a pointer line lands
+        count as targets too, after the one in the element table. There is a
+        table only with a target app, and it can lack what was found on the
+        picture. One more target can only add a reason to ask."""
+        plan = super()._plan(cmd)
+        self.gate.lands_on = ()
+        if self._named and cmd.verb in ("click", "double", "drag"):
+            plan["targets"] = [*plan["targets"], *self._named]
+            self.gate.lands_on = tuple(plan["targets"])
+        return plan
+
+    async def raw(self, lines, named=(), *, frame=None):
+        """`named`: what the caller already knows is under these lines, as
+        element dicts (Live finds a control by name and sends its centre)."""
+        self._named = tuple({k: v for k in ("role", *TEXT_KEYS) if (v := _clean_text(el.get(k)))} for el in named)
         if frame is None:
             frame = self.ring.newest()
         if not frame or not lines:
