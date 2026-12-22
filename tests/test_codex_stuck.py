@@ -232,6 +232,49 @@ def test_a_stop_holds_and_leaves_no_codex_running(stop_at):
     assert clicks == 0 and ended[0] is True
 
 
+def test_a_person_who_stops_before_the_wait_is_over_gets_a_new_codex_too(monkeypatch):
+    monkeypatch.setattr(chatgpt, "REQUEST_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(chatgpt, "SILENT_AFTER_S", 0.2)
+
+    async def use(provider, started):
+        assert await ask(provider) == OK
+        started[0].state = "stuck"
+        work = asyncio.create_task(ask(provider))
+        await asyncio.sleep(0.3)
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+        answer = await ask(provider)
+        await asyncio.sleep(1.2)
+        return answer, [c.ended for c in started]
+
+    (answer, ended), _ = run(use)
+    assert answer == OK and ended == [True, False]
+
+
+def test_a_request_that_still_waits_may_get_its_answer(monkeypatch):
+    """Slow to start is not stuck: a second task gets a new Codex, and the first one finishes on the old one."""
+    monkeypatch.setattr(chatgpt, "REQUEST_TIMEOUT_S", 2.0)
+    monkeypatch.setattr(chatgpt, "SILENT_AFTER_S", 0.2)
+
+    async def use(provider, started):
+        assert await ask(provider) == OK
+        old = started[0]
+        old.state = "stuck"
+        first = asyncio.create_task(ask(provider))
+        await asyncio.sleep(0.3)
+        second = await ask(provider)
+        old.state = "works"
+        [late] = [m for m in old.unanswered if m.get("method") == "thread/start"]
+        await old.send(late)
+        answers = await first, second
+        await asyncio.sleep(0.4)
+        return answers, [c.ended for c in started]
+
+    (answers, ended), _ = run(use)
+    assert answers == (OK, OK) and ended == [True, False]
+
+
 def test_a_closed_pipe_counts_as_ended():
     async def use(provider, started):
         assert await ask(provider) == OK
@@ -277,7 +320,9 @@ def test_a_slow_model_is_not_a_stuck_codex():
     assert answer == OK and len(started) == 1
 
 
-def test_one_codex_serves_every_task_while_it_answers():
+def test_one_codex_serves_every_task_while_it_answers(monkeypatch):
+    monkeypatch.setattr(chatgpt, "SILENT_AFTER_S", 0.0)  # only open requests count
+
     async def use(provider, started):
         return [(await task(provider))[1] for _ in range(4)]
 
