@@ -145,6 +145,13 @@ pub fn plan_capture(
     })
 }
 
+/// The topmost of `windows` (topmost first, as the OS lists them) at a point.
+pub(crate) fn window_at(windows: &[[f64; 4]], [x, y]: [f64; 2]) -> Option<&[f64; 4]> {
+    windows
+        .iter()
+        .find(|[wx, wy, w, h]| x >= *wx && x < wx + w && y >= *wy && y < wy + h)
+}
+
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;

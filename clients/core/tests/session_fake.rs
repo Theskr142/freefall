@@ -684,6 +684,471 @@ fn each_capture_cycle_reads_the_live_display_layout() {
     );
 }
 
+/// A display that moves between the frame a pointer line names and the line
+/// itself. A frame's pixels map to the screen through the display bounds it
+/// was captured with; once the live layout differs, the same pixels are
+/// another place, so the line is refused whole. Keys, holds and releases
+/// carry no point and go on.
+mod moved_display {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+
+    use super::*;
+
+    /// Where the display starts (the left monitor of public #748) and where
+    /// the user moves it: 156 points up.
+    const BEFORE: [f64; 2] = [-1280.0, 156.0];
+    const AFTER: [f64; 2] = [-1280.0, 0.0];
+    /// Private mode's app window, from the display's corner.
+    const WINDOW: [f64; 4] = [10.0, 10.0, 400.0, 300.0];
+
+    /// One 1280x800 display. `os` is where the OS has it now; `live` catches
+    /// up on `refresh`, like the Windows backend's layout. `reads` counts
+    /// every look at the layout.
+    struct Display {
+        inner: fakes::FakeCapture,
+        os: Rc<Cell<[f64; 2]>>,
+        live: [f64; 2],
+        /// The target's windows from the display's corner, topmost first.
+        windows: Rc<RefCell<Vec<[f64; 4]>>>,
+        reads: Rc<Cell<u32>>,
+    }
+
+    impl Display {
+        fn read(&self) {
+            self.reads.set(self.reads.get() + 1);
+        }
+    }
+
+    impl Capture for Display {
+        fn refresh(&mut self) {
+            self.read();
+            self.live = self.os.get();
+        }
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.read();
+            vec![DisplayInfo {
+                origin: self.live,
+                ..self.inner.display.clone()
+            }]
+        }
+        fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+            self.read();
+            let d = &self.inner.display;
+            Some([self.live[0], self.live[1], d.width_pt, d.height_pt])
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            // Read live, as on Windows; the target's window moves with its display.
+            let o = self.os.get();
+            let Some(owner) = self.inner.owner else {
+                return Vec::new();
+            };
+            let window = |r: &[f64; 4]| WindowInfo {
+                owner,
+                rect: [o[0] + r[0], o[1] + r[1], r[2], r[3]],
+                on_screen: true,
+            };
+            self.windows.borrow().iter().map(window).collect()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    struct Moved {
+        c: Client<MemTransport>,
+        brain: Brain,
+        h: FakeHandles,
+        os: Rc<Cell<[f64; 2]>>,
+        windows: Rc<RefCell<Vec<[f64; 4]>>>,
+        reads: Rc<Cell<u32>>,
+    }
+
+    /// A session on that display: full screen, or Private on `APP`.
+    fn session(mode: Mode, private: bool) -> Moved {
+        let os = Rc::new(Cell::new(BEFORE));
+        let windows = Rc::new(RefCell::new(vec![WINDOW]));
+        let reads = Rc::new(Cell::new(0));
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, h) = fakes::backends(private.then_some(APP));
+        backends.capture = Box::new(Display {
+            inner: fakes::FakeCapture {
+                owner: private.then_some(APP),
+                ..Default::default()
+            },
+            os: os.clone(),
+            live: BEFORE,
+            windows: windows.clone(),
+            reads: reads.clone(),
+        });
+        let mut cfg = ClientConfig::new("freefall-windows/0.1");
+        cfg.mode = mode;
+        cfg.drive_consent = true;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+        }
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        c.start(T).unwrap();
+        brain.expect("session.create");
+        Moved {
+            c,
+            brain,
+            h,
+            os,
+            windows,
+            reads,
+        }
+    }
+
+    impl Moved {
+        /// Capture one frame; its seq.
+        fn frame(&mut self) -> u64 {
+            assert!(self.c.capture_once().unwrap());
+            self.brain.expect("media");
+            let seq = self.brain.expect(ev::FRAME_META)["seq"].as_u64().unwrap();
+            while !self.brain.idle() {}
+            seq
+        }
+
+        /// Run `lines` as one batch that names frame `seq`; the results.
+        fn run(&mut self, seq: u64, lines: &[&str]) -> Vec<Value> {
+            let cmds: Vec<Value> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| json!({"cmd_id": format!("c{i}"), "line": line, "frame_seq": seq}))
+                .collect();
+            command(&mut self.brain, &mut self.c, json!(cmds))
+        }
+
+        fn posted(&self) -> Vec<String> {
+            self.h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect()
+        }
+    }
+
+    const POINTER_LINES: [&str; 5] = [
+        "move 640 400",
+        "click 640 400",
+        "double 640 400",
+        "drag 100 100 900 600",
+        "scroll 640 400 0 -3",
+    ];
+
+    #[test]
+    fn a_pointer_line_on_a_frame_from_before_the_move_is_refused_whole() {
+        // Before: `click 640 400` on frame 1 went to y 556.5, where frame 1's
+        // pixel used to be, 156 points below it now, and was acknowledged.
+        for newer_frame in [false, true] {
+            for line in POINTER_LINES {
+                let mut s = session(Mode::Drive, false);
+                let seq = s.frame();
+                s.os.set(AFTER);
+                if newer_frame {
+                    s.frame();
+                }
+                let r = s.run(seq, &[line]);
+                // The exact code the brain answers with a newer frame and a new plan.
+                assert_eq!(
+                    r[0],
+                    json!({"cmd_id": "c0", "ok": false, "at": r[0]["at"], "error": "stale_target"}),
+                    "{line}, newer frame: {newer_frame}"
+                );
+                assert!(s.posted().is_empty(), "{line}: not even the first move");
+                assert!(s.h.held.borrow().is_empty());
+            }
+        }
+    }
+
+    /// `click 640 400` on frame `seq`: the events it posted.
+    fn click(s: &mut Moved, seq: u64) -> String {
+        let before = s.posted().len();
+        let r = s.run(seq, &["click 640 400"]);
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        s.posted()[before..].join(", ")
+    }
+
+    const AT_BEFORE: &str = "mouse_move -639.5 556.5, mouse_down left, mouse_up left";
+    const AT_AFTER: &str = "mouse_move -639.5 400.5, mouse_down left, mouse_up left";
+
+    #[test]
+    fn a_pointer_line_lands_where_its_frame_says_while_the_layout_holds() {
+        // Nothing moved; an older frame under the same layout is as good.
+        let mut s = session(Mode::Drive, false);
+        let first = s.frame();
+        assert_eq!(click(&mut s, first), AT_BEFORE);
+        s.frame();
+        s.frame();
+        assert_eq!(click(&mut s, first), AT_BEFORE);
+        // A frame captured after the move maps through the new bounds.
+        s.os.set(AFTER);
+        let after = s.frame();
+        assert_eq!(click(&mut s, after), AT_AFTER);
+    }
+
+    #[test]
+    fn the_layout_is_compared_not_its_history() {
+        let mut s = session(Mode::Drive, false);
+        let first = s.frame();
+        s.os.set(AFTER);
+        let after = s.frame();
+        assert_eq!(s.run(first, &["click 640 400"])[0]["error"], "stale_target");
+        // Back in place, frame 1 holds again and the frame from the other layout does not.
+        s.os.set(BEFORE);
+        assert_eq!(click(&mut s, first), AT_BEFORE);
+        assert_eq!(s.run(after, &["click 640 400"])[0]["error"], "stale_target");
+        assert_eq!(s.posted().len(), 3, "the refusals posted nothing");
+    }
+
+    #[test]
+    fn a_held_key_or_button_is_released_after_the_display_moved() {
+        // A release names a frame like every line, and carries no point. A
+        // refusal here would leave Shift or a mouse button held.
+        for newer_frame in [false, true] {
+            for (key, down, up) in [
+                ("shift", "key_down shift", "key_up shift"),
+                ("mouse", "mouse_down left", "mouse_up left"),
+                ("mouse right", "mouse_down right", "mouse_up right"),
+            ] {
+                let (hold, release) = (format!("hold {key}"), format!("release {key}"));
+                let mut s = session(Mode::Drive, false);
+                let seq = s.frame();
+                assert_eq!(s.run(seq, &[hold.as_str()])[0]["ok"], true);
+                assert!(!s.h.held.borrow().is_empty());
+                s.os.set(AFTER);
+                if newer_frame {
+                    s.frame();
+                }
+                let reads = s.reads.get();
+                let r = s.run(seq, &[release.as_str()]);
+                assert_eq!(r[0]["ok"], true, "release {key}, newer frame: {newer_frame}: {r:?}");
+                assert_eq!(s.posted(), [down, up]);
+                assert!(s.h.held.borrow().is_empty());
+                assert_eq!(s.reads.get(), reads, "a release never reads the display layout");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_go_on_after_the_display_moved_and_never_read_the_layout() {
+        let mut s = session(Mode::Drive, false);
+        let seq = s.frame();
+        s.os.set(AFTER);
+        let reads = s.reads.get();
+        let lines = [
+            "press enter",
+            "type \"hi\"",
+            "hold shift",
+            "release shift",
+            "hold mouse",
+            "release mouse",
+        ];
+        let r = s.run(seq, &lines);
+        assert!(r.iter().all(|r| r["ok"] == true), "{r:?}");
+        assert_eq!(
+            s.posted(),
+            [
+                "key_down enter",
+                "key_up enter",
+                "unicode 2 chars",
+                "key_down shift",
+                "key_up shift",
+                "mouse_down left",
+                "mouse_up left"
+            ]
+        );
+        assert_eq!(s.reads.get(), reads);
+    }
+
+    #[test]
+    fn a_refused_click_does_not_stop_the_key_after_it() {
+        let mut s = session(Mode::Drive, false);
+        let seq = s.frame();
+        s.os.set(AFTER);
+        let r = s.run(seq, &["click 640 400", "press tab"]);
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+        assert_eq!(r[1]["ok"], true, "{r:?}");
+        assert_eq!(s.posted(), ["key_down tab", "key_up tab"]);
+    }
+
+    #[test]
+    fn release_all_and_a_stop_let_go_after_the_display_moved() {
+        let held = |s: &mut Moved| {
+            let seq = s.frame();
+            let r = s.run(seq, &["hold shift", "hold mouse"]);
+            assert!(r.iter().all(|r| r["ok"] == true), "{r:?}");
+            s.os.set(AFTER);
+            (seq, s.reads.get())
+        };
+        // The brain's own `release all`.
+        let mut s = session(Mode::Drive, false);
+        let (seq, reads) = held(&mut s);
+        let r = s.run(seq, &["release all"]);
+        assert_eq!(r[0]["observed"]["released"], json!(["shift", "mouse_left"]), "{r:?}");
+        assert_eq!(s.posted()[2..], ["mouse_up left", "key_up shift"]);
+        assert!(s.h.held.borrow().is_empty());
+        assert_eq!(s.reads.get(), reads);
+        // Esc while the agent holds: a takeover, which lets go.
+        let mut s = session(Mode::Drive, false);
+        let (_, reads) = held(&mut s);
+        s.c.on_user_event(esc(1.0)).unwrap();
+        assert_eq!(
+            s.brain.expect("computer.input.nack")["released"],
+            json!(["shift", "mouse_left"])
+        );
+        assert!(s.h.held.borrow().is_empty());
+        assert_eq!(s.reads.get(), reads);
+    }
+
+    #[test]
+    fn dry_run_plans_as_before_and_reads_no_layout() {
+        let mut s = session(Mode::DryRun, false);
+        let seq = s.frame();
+        s.os.set(AFTER);
+        let reads = s.reads.get();
+        let r = s.run(seq, &["click 640 400"]);
+        assert_eq!(r[0]["observed"]["via"], "dry-run", "{r:?}");
+        assert_eq!(r[0]["observed"]["planned"][0], "mouse_move -639.5 556.5");
+        assert!(s.posted().is_empty());
+        assert_eq!(s.reads.get(), reads);
+    }
+
+    #[test]
+    fn every_kept_frame_keeps_its_own_bounds_as_older_ones_drop_out() {
+        // 132 frames, the last 128 kept: 5 to 10 from before the move, 11 to 132 after.
+        let mut s = session(Mode::Drive, false);
+        for _ in 0..10 {
+            s.frame();
+        }
+        s.os.set(AFTER);
+        for _ in 0..122 {
+            s.frame();
+        }
+        // The refusal, or the first event the click posted.
+        let click = |s: &mut Moved, seq: u64| {
+            let before = s.posted().len();
+            let r = s.run(seq, &["click 640 400"]).remove(0);
+            let posted = s.posted().get(before).cloned();
+            (r["error"].as_str().map(str::to_string), posted)
+        };
+        let lands = |at: &str| (None, Some(format!("mouse_move -639.5 {at}")));
+        let refused = |code: &str| (Some(code.to_string()), None);
+        assert_eq!(click(&mut s, 4), refused("no_frame_mapping"), "dropped");
+        for seq in [5, 10] {
+            assert_eq!(click(&mut s, seq), refused("stale_target"), "frame {seq}");
+        }
+        for seq in [11, 132] {
+            assert_eq!(click(&mut s, seq), lands("400.5"), "frame {seq}");
+        }
+        // Back where frames 5 to 10 saw it: their own bounds, not the newest frame's.
+        s.os.set(BEFORE);
+        for seq in [5, 10] {
+            assert_eq!(click(&mut s, seq), lands("556.5"), "frame {seq}");
+        }
+        for seq in [11, 132] {
+            assert_eq!(click(&mut s, seq), refused("stale_target"), "frame {seq}");
+        }
+    }
+
+    #[test]
+    fn a_private_background_click_is_refused_after_the_display_moved() {
+        // Private mode maps through the window's region; the display it is
+        // on still decides whether the frame's pixels are where they were.
+        let mut s = session(Mode::Background, true);
+        let seq = s.frame();
+        let r = s.run(seq, &["click 640 400"]);
+        assert_eq!(r[0]["observed"]["via"], "pid-events", "{r:?}");
+        assert_eq!(s.posted().len(), 3);
+        s.os.set(AFTER);
+        let r = s.run(seq, &["click 640 400"]);
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+        assert_eq!(s.posted().len(), 3, "nothing more posted");
+        // Refused before the input backend was asked: no Windows input refusal to explain.
+        assert!(s.c.refusal_hints().next().is_none());
+    }
+
+    #[test]
+    fn a_private_pointer_line_is_refused_after_its_window_moved_or_changed_size() {
+        // The picture is cut to the app's window, so it looks the same after
+        // a move and the brain cannot tell. The old place on the screen may
+        // still be that window, at another spot in it.
+        let [x, y, w, h] = WINDOW;
+        for now in [[x + 60.0, y, w, h], [x, y + 60.0, w, h], [x, y, w + 60.0, h]] {
+            for newer_frame in [false, true] {
+                for line in POINTER_LINES {
+                    let mut s = session(Mode::Background, true);
+                    let seq = s.frame();
+                    *s.windows.borrow_mut() = vec![now];
+                    if newer_frame {
+                        s.frame();
+                    }
+                    let r = s.run(seq, &[line]);
+                    assert_eq!(
+                        r[0]["error"], "stale_target",
+                        "{line} {now:?} newer: {newer_frame}: {r:?}"
+                    );
+                    assert!(s.posted().is_empty(), "{line}: not even the first move");
+                }
+            }
+        }
+        // A frame from after the move is right, and so is the old one once
+        // the window is back.
+        let mut s = session(Mode::Background, true);
+        let first = s.frame();
+        *s.windows.borrow_mut() = vec![[x + 60.0, y, w, h]];
+        let after = s.frame();
+        assert_eq!(s.run(after, &["click 640 400"])[0]["ok"], true);
+        *s.windows.borrow_mut() = vec![WINDOW];
+        assert_eq!(s.run(first, &["click 640 400"])[0]["ok"], true);
+        assert_eq!(s.run(after, &["click 640 400"])[0]["error"], "stale_target");
+    }
+
+    #[test]
+    fn a_line_planned_40_frames_ago_still_runs_once() {
+        // A frame goes out every second, so that is a model that took 40 s.
+        for line in ["click 640 400", "press tab"] {
+            let mut s = session(Mode::Background, true);
+            let seq = s.frame();
+            for _ in 0..40 {
+                s.frame();
+            }
+            assert_eq!(s.run(seq, &[line])[0]["ok"], true, "{line}");
+            let once = if line == "press tab" { 2 } else { 3 };
+            assert_eq!(s.posted().len(), once, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_the_window_under_the_line_has_to_stay() {
+        // The app has a second window. A line on the first one goes on while
+        // the other moves, and stops once that one covers the point.
+        let [x, y, w, h] = WINDOW;
+        let other = |dx: f64| [x + w + dx, y, 200.0, h];
+        let mut s = session(Mode::Background, true);
+        *s.windows.borrow_mut() = vec![WINDOW, other(20.0)];
+        let seq = s.frame();
+        let left = "click 200 400";
+        assert_eq!(s.run(seq, &[left])[0]["ok"], true);
+        *s.windows.borrow_mut() = vec![WINDOW, other(50.0)];
+        assert_eq!(s.run(seq, &[left])[0]["ok"], true, "the other window moved");
+        // From one window to the other: both ends count.
+        assert_eq!(s.run(seq, &["drag 200 400 1200 400"])[0]["error"], "stale_target");
+        let before = s.posted().len();
+        *s.windows.borrow_mut() = vec![[x, y, 200.0, h], WINDOW];
+        assert_eq!(s.run(seq, &[left])[0]["error"], "stale_target", "covered now");
+        assert_eq!(s.posted().len(), before);
+        // Keys have no place in the picture.
+        assert_eq!(s.run(seq, &["press tab"])[0]["ok"], true);
+    }
+}
+
 #[test]
 fn session_create_carries_the_platform() {
     let (client_end, brain_end) = mem_pair();
