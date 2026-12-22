@@ -197,14 +197,14 @@ def test_the_command_the_app_names_works_by_name_from_path():
     assert "freefall speech-model install" in Path(local_speech.__file__).read_text(encoding="utf-8")
     shim = (PKG / "bin" / "freefall.cmd").read_text(encoding="utf-8")
     assert shim.isascii()
-    code = [ln.strip() for ln in shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
     # The bundled Python, one folder up, isolated, with every argument.
-    assert code == ["@echo off", '"%~dp0..\\brain\\python\\python.exe" -I -B -m freefall.cli %*']
+    assert shim.splitlines()[-1] == '"%~dp0..\\brain\\python\\python.exe" -I -B -m freefall.cli %*'
     assert 'cmd.exe /d /c "freefall speech-model install --help"' in CHECK
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="runs cmd.exe")
-def test_the_command_passes_every_argument_and_the_exit_code(tmp_path):
+def test_the_command_runs_speech_model_and_doctor_and_refuses_the_rest(tmp_path):
+    """Tasks start from the Start menu; this name runs only the two commands."""
     bin_dir = tmp_path / "Free fall (x86) & co" / "bin"
     bin_dir.mkdir(parents=True)
     text = (PKG / "bin" / "freefall.cmd").read_text(encoding="ascii")
@@ -213,15 +213,23 @@ def test_the_command_passes_every_argument_and_the_exit_code(tmp_path):
     shim = text.replace(python, f'"{sys.executable}"').replace("-m freefall.cli", '"%~dp0args.py"')
     (bin_dir / "freefall.cmd").write_text(shim, encoding="ascii")
     (bin_dir / "args.py").write_text("import sys\nprint(sys.argv[1:])\nsys.exit(3)\n", encoding="ascii")
-    done = subprocess.run(
-        ["cmd.exe", "/d", "/c", "call", str(bin_dir / "freefall.cmd"), "speech-model", "install", "whisper:small"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        stdin=subprocess.DEVNULL,
-    )
-    assert done.stdout.strip() == "['speech-model', 'install', 'whisper:small']", done.stderr
-    assert done.returncode == 3
+
+    def run(*args):
+        done = subprocess.run(
+            ["cmd.exe", "/d", "/c", "call", str(bin_dir / "freefall.cmd"), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        return done.returncode, done.stdout.strip()
+
+    install = ("speech-model", "install", "whisper:small")
+    assert run(*install) == (3, str(list(install)))
+    assert run("doctor", "--help") == (3, "['doctor', '--help']")
+    for args in (("run", "--live", "--yes-live"), ("mcp",), ("update",), ("serve",), ("--help",), ("",), ()):
+        code, out = run(*args)
+        assert code == 2 and "freefall speech-model install whisper:small" in out and "[" not in out, (args, out)
 
 
 def test_freefall_brain_cmd_works_by_name_from_path():

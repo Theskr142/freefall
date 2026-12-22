@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from ..config import _is_loopback
+from ..config import _is_loopback, from_tray
 from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
 
@@ -155,6 +155,11 @@ def model_not_found_hint(model_spec: str) -> str:
     """After a 404: which model Freefall asked for, and where that name is
     set (public #1276: a config model that was not the one used)."""
     vendor = model_spec.partition(":")[0]
+    if from_tray():
+        return (
+            f' Freefall asked this server for the model "{model_spec}". Enter one the server has in '
+            f"Settings (Freefall tray icon), as {vendor}:<model name>, and press Save."
+        )
     return (
         f' Freefall asked this server for the model "{model_spec}", from the `provider` setting.'
         " Pick a model the server has: in the app, Settings > Models; in ~/.config/freefall/config.toml,"
