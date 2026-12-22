@@ -105,7 +105,11 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False))
+        # The key is pressed delay_s from now. The timer thread may run late on
+        # a slow machine, so the event carries its intended press time, as the
+        # monitor stamps a real key when the OS delivers it.
+        pressed = time.monotonic() + delay_s
+        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
         timers.append(timer)
         timer.start()
         return True
@@ -141,7 +145,7 @@ def test_the_brain_reads_the_return_keys_of_its_own_os():
 @pytest.mark.parametrize("delay_s", [0.01, 0.02, 0.03])
 @pytest.mark.parametrize(("host", "keycode"), [(h, k) for h, keys in RETURN_KEYS.items() for k in keys])
 def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(host, keycode, delay_s, clock, monkeypatch):
-    # code-keeper's probe: with the raw monitor count this typed 20 or 40
+    # The reviewer's probe: with the raw monitor count this typed 20 or 40
     # of 45 characters and stopped with "typing interrupted by user input".
     # The brain reads the late key as `host` does, so a Windows Return is
     # checked on every runner; "windows" also ticks the clock in 15.6 ms

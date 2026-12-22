@@ -6,7 +6,7 @@ import asyncio
 from contextlib import contextmanager
 
 from freefall.live.agent import LiveAgent
-from freefall.live.resolve import Found
+from freefall.live.resolve import Found, Resolver
 from freefall.types import Frame
 
 
@@ -164,32 +164,31 @@ def test_same_pixels_with_changed_mapping_refreshes_the_reference() -> None:
     assert acts == [["click 150 60"]]
 
 
-def test_screen_change_during_ax_revalidation_fails_closed() -> None:
-    async def run() -> tuple[dict, list[list[str]]]:
+def test_a_window_that_moves_during_the_second_look_fails_closed() -> None:
+    async def run(**frame) -> tuple[dict, list[list[str]]]:
         c = candidate("save", "Save", 80, 30)
         agent, session, resolver = agent_with(c)
         await agent.tool_find("Save button")
         resolver.candidates = [candidate("save", "Save", 140, 50)]
         session.ring.push(Frame(b"", WIDTH, HEIGHT, session.clock.now()))
         original_query = resolver.ax_query
-        calls = 0
 
         async def query_then_change() -> list[dict]:
-            nonlocal calls
-            calls += 1
             result = await original_query()
-            if calls == 1:
-                session.ring.push(Frame(b"", WIDTH, HEIGHT, session.clock.now()))
+            session.ring.push(Frame(b"", WIDTH, HEIGHT, session.clock.now(), **frame))
             return result
 
         resolver.ax_query = query_then_change
         result = await agent.tool_act(["click @t1"])
         return result, session.acts
 
-    result, acts = asyncio.run(run())
+    result, acts = asyncio.run(run(meta={"region": [50, 0, 200, 100]}))
     assert not result["ok"]
-    assert "screen changed while verifying" in result["error"]
+    assert "window moved while verifying" in result["error"]
     assert acts == []
+    # Only the picture changed (a clock, a video): the place just read counts.
+    result, acts = asyncio.run(run())
+    assert result["ok"] and acts == [["click 150 60"]]
 
 
 def test_changed_frame_grounder_reference_is_relocated_from_saved_query() -> None:
@@ -313,3 +312,97 @@ def test_the_last_valid_coordinate_at_the_frame_boundary_is_accepted() -> None:
     result, acts = asyncio.run(run())
     assert result["ok"]
     assert acts == [["click 189 89"]]
+
+
+# "Where is the blue shirt?", then "click it", with the real resolver and a
+# client that sends a picture every second, also when nothing moved.
+
+
+def control(name: str, y: int, element_id: str = "", role: str = "button") -> dict:
+    return {"role": role, "title": name, "id": element_id, "x": 20, "y": y, "w": 80, "h": 20}
+
+
+class PictureFinder:
+    """A picture model that answers after the next picture has arrived."""
+
+    name = "test"
+
+    def __init__(self, session: FakeSession, moving: bool) -> None:
+        self.session, self.calls = session, 0
+        self.moving = moving  # a clock or a video changes every picture
+
+    async def locate(self, _target, _frame):
+        self.calls += 1
+        show(self.session, changed=self.moving)
+        return 60, 40
+
+
+def show(session: FakeSession, **kw) -> None:
+    session.ring.push(Frame(b"", WIDTH, HEIGHT, session.clock.now(), **{"changed": False, **kw}))
+
+
+async def find_then_click(target: str, before: list[dict], after: list[dict] | None = None, moving=False, **frame):
+    """The clicks and the answer. `after`: the controls once something changed."""
+    session, rows = FakeSession(), [before]
+    show(session, changed=True)
+
+    async def ax_query() -> list[dict]:
+        return list(rows[-1])
+
+    finder = PictureFinder(session, moving)
+    agent = LiveAgent(session, None, Resolver(ax_query, finder, session.ring.newest), None)
+    assert (await agent.tool_find(target))["found"]
+    if after is not None:
+        rows.append(after)
+        show(session, **(frame or {"changed": True}))
+    show(session, **{k: v for k, v in frame.items() if k == "meta"})
+    result = await agent.tool_act(["click @t1"])
+    return [line for lines in session.acts for line in lines], result, finder.calls
+
+
+def test_a_spot_found_in_the_picture_can_be_clicked_while_nothing_moves() -> None:
+    clicks, _result, calls = asyncio.run(find_then_click("blue shirt", [control("Close", 10)]))
+    assert clicks == ["click 60 40"] and calls == 1
+
+
+def test_a_spot_found_in_the_picture_can_be_clicked_next_to_a_video() -> None:
+    clicks, _result, calls = asyncio.run(find_then_click("blue shirt", [control("Close", 10)], moving=True))
+    assert clicks == ["click 60 40"] and calls == 2  # looked for once more
+
+
+ROWS = [control(f"More options for {who}", y, "MoreButton") for who, y in (("Anna", 10), ("Ben", 40), ("Cleo", 70))]
+
+
+def test_a_button_whose_id_every_row_has_goes_by_its_name() -> None:
+    assert asyncio.run(find_then_click("More options for Ben", ROWS))[0] == ["click 60 50"]
+    moved = [control("More options for Zoe", 10, "MoreButton")] + [dict(r, y=r["y"] + 20) for r in ROWS]
+    assert asyncio.run(find_then_click("More options for Ben", ROWS, moved))[0] == ["click 60 70"]
+    # Only Ben was there at first, then the list was filled.
+    assert asyncio.run(find_then_click("More options for Ben", ROWS[1:2], moved))[0] == ["click 60 70"]
+
+
+def test_the_same_button_of_another_row_is_never_pressed() -> None:
+    clicks, result, _calls = asyncio.run(find_then_click("More options for Ben", ROWS, ROWS[2:]))
+    assert clicks == [] and "no longer on screen" in result["error"]
+
+
+def test_a_file_whose_id_is_its_place_in_the_list_goes_by_its_name() -> None:
+    before = [control("report 02", 10, "0", "row"), control("report 03", 40, "1", "row")]
+    after = [control(f"report 0{n + 1}", 10 + 30 * n, str(n), "row") for n in range(3)]
+    assert asyncio.run(find_then_click("report 03", before, after))[0] == ["click 60 80"]
+    clicks, result, _calls = asyncio.run(find_then_click("report 03", before, after[:2]))
+    assert clicks == [] and "no longer on screen" in result["error"]
+
+
+def test_a_control_that_moved_or_whose_window_moved_is_looked_up_again() -> None:
+    before, after = [control("Save", 10, "save")], [control("Save", 60, "save")]
+    assert asyncio.run(find_then_click("Save", before, after))[0] == ["click 60 70"]
+    # The same picture, but the window is somewhere else.
+    meta = {"region": [50, 0, 200, 100]}
+    assert asyncio.run(find_then_click("Save", before, after, changed=False, meta=meta))[0] == ["click 60 70"]
+
+
+def test_a_control_that_went_away_is_not_pressed() -> None:
+    for after in ([], [control("Delete", 10, "delete")]):
+        clicks, result, _calls = asyncio.run(find_then_click("Save", [control("Save", 10, "save")], after))
+        assert clicks == [] and "no longer on screen" in result["error"]
