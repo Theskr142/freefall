@@ -55,6 +55,9 @@ def test_the_hint_names_the_flag_for_a_local_model_on_linux():
     assert "--max-width 1280" in slow_local_hint(local, "linux")
     assert "--max-width" not in slow_local_hint(local, "windows")
     assert slow_local_hint(local, "macos")
+    for platform in ("windows", "macos"):  # the smallest model can be the slow one
+        assert "graphics card" in slow_local_hint(local, platform)
+    assert all("a cloud model" in slow_local_hint(local, p) for p in ("windows", "macos", "linux"))
     assert slow_local_hint(Config(provider="openrouter:google/gemini-3.1-flash-lite"), "linux") == ""
     assert slow_local_hint(Config(provider="not a spec"), "linux") == ""
 
