@@ -820,6 +820,12 @@ def starts_freefall_agent(text: str) -> str | None:
 # Windows: Shift+Delete deletes files without the Recycle Bin. Closing asks
 # too (CLOSE_COMBOS below), and so do Run and locking (WINDOWS_SYSTEM_COMBOS).
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
+# Windows and Linux: plain Delete removes the selected files or messages, and
+# the gate cannot see what is selected. Ctrl+D is Delete in File Explorer and
+# Outlook. They ask unless a text field is known to have keyboard focus.
+DELETE_KEY = "forwarddelete"
+WINDOWS_DELETE_COMBO = {"control", "d"}
+SELECTION_REASON = "may delete what is selected"
 # Windows only (the Win key is `cmd`): Win+R opens the Run box, which starts
 # any command typed into it, and Win+L locks the PC, which ends the session the
 # user is watching. Both ask, like a send.
@@ -2107,6 +2113,21 @@ class SafetyGate:
             return Verdict("confirm", f"{SYSTEM_REASON}: {combo}")
         return None
 
+    def deletes_selection(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        """A Delete key press or hold off macOS, or Ctrl+D on Windows (also as
+        a typed d under a held Control)."""
+        if self.platform == "macos":
+            return False
+        keys = self.keys_down(cmd, held)
+        if DELETE_KEY in keys:
+            return True
+        if self.platform != "windows":
+            return False
+        if cmd.verb in TEXT_VERBS:
+            down = self.held_keys(held)
+            return any(down | {typed_key(ch)} == WINDOWS_DELETE_COMBO for ch in cmd.args["text"])
+        return keys == WINDOWS_DELETE_COMBO
+
     def text_rules(self, text: str) -> Verdict | None:
         """The deny and agent rules for typed text, on one `type` line or on
         the whole line typed before a Return (`typed_line`)."""
@@ -2316,6 +2337,7 @@ class SafetyGate:
         held: Iterable[str] = (),
         allow_fast: bool = True,
         app: str | None = None,
+        selection: bool = False,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2330,7 +2352,8 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking."""
+        lets Return in a text area run without asking. `selection`: a Delete
+        line (`deletes_selection`) with no text field known to have focus."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2342,6 +2365,8 @@ class SafetyGate:
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
+            if not floor and selection:
+                floor = SELECTION_REASON
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let

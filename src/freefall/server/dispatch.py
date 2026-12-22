@@ -30,7 +30,7 @@ from ..config import from_tray
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SELECTION_REASON, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -190,7 +190,7 @@ class WireGate(SafetyGate):
         target = (
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
-            else (verdict.reason if verdict.reason.startswith("the focused element") else "")
+            else (verdict.reason if verdict.reason.startswith(("the focused element", SELECTION_REASON)) else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if self.replacing:
