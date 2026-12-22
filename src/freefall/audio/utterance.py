@@ -9,7 +9,8 @@
                             ("stop", "arrête", "توقف" ...): the session stops
                             the running task instead of starting a new one
 
-Stop words are whole utterances only, so "stop the timer" stays a task.
+Stop words are whole utterances only, so "stop the timer" stays a task. Only
+"no", "wait" and polite words may come before one ("no, stop!").
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ _STOP_WORDS = {
     "stop",
     "stop it",
     "stop now",
+    "stop right now",
     "stop that",
     "stop stop",
     "cancel",
@@ -128,7 +130,11 @@ _STOP_WORDS = {
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
 _POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
-_LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
+# "No, stop!", "wait, stop": what people say first when it does the wrong thing.
+# Not before "pare" or "parar": "no pare" and "no parar" mean do not stop. No
+# Arabic word for the same reason.
+_BEFORE = r"(?:no|nope)(?!\s+par(?:e|ar)\b)|wait|hold on|oh|just|non|attends|attendez|nein|warte|espera|нет|подожди"
+_LEAD = re.compile(rf"^(?:(?:{_POLITE}|{_BEFORE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
 
