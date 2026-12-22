@@ -325,6 +325,15 @@ pub fn run_with_output(
         None if a.live && hooks.mic.is_none() => return Err(NO_MICROPHONE.into()),
         _ => None,
     };
+    if let Some((path, samples)) = &file
+        && !a.live
+        && samples.len() as u64 >= voice::MAX_TALK.as_secs() * u64::from(voice::RATE)
+    {
+        return Err(format!(
+            "{path} is too long: a spoken task has to be shorter than {} s",
+            voice::MAX_TALK.as_secs()
+        ));
+    }
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
