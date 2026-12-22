@@ -455,6 +455,21 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    # Windows, Background mode: refused before anything was sent to the app.
+    "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
+    "another listed element that leads to the same place, or say so with say.",
+    "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
+    "or say so with say.",
+    "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
+    "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+}
+# The Windows client says these as bad_command, before it sends anything.
+WINDOWS_REFUSALS = {
+    "bad_command: element has no press action": "element_no_press",
+    "bad_command: the field is read-only": "element_read_only",
+    "bad_command: could not read the current field value": "element_read_only",
+    "bad_command: no point for the click": "background_drag",
+    "bad_command: dragging with a button held": "background_drag",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -471,7 +486,8 @@ def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = next((code for text, code in WINDOWS_REFUSALS.items() if error.startswith(text)), error.split(":")[0])
+    return RECOVERY_HINTS.get(code.strip())
 
 
 def in_parts(cmd):
