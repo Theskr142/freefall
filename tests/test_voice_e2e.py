@@ -66,6 +66,22 @@ def test_silence_is_not_speech_but_a_cough_and_a_word_are():
     assert heard_speech(pcm24("en_stop"), 24000)
 
 
+@pytest.mark.parametrize(
+    "literal",
+    ['"Call (212) 555-0147"', "'Sam's files [A] and [B]'", "“2 * 4 * 6”", '"A  B"', '"the "green" [tag]"'],
+)
+def test_quoted_dictation_keeps_its_contents(literal):
+    transcript = f"[BLANK_AUDIO]  Please  type {literal}. (coughing)"
+    assert clean_transcript(transcript) == f"Please type {literal}."
+
+
+def test_quoted_dictation_does_not_change_noise_or_stop_handling():
+    assert clean_transcript('[noise] "(coughing)" ♪') == ""
+    assert clean_transcript("Type hello [BLANK_AUDIO]") == "Type hello"
+    assert is_stop("Stop (coughing)")
+    assert not is_stop('type "stop"')
+
+
 def test_noise_tags_are_not_a_request():
     for text in ("[BLANK_AUDIO]", " [ Silence ] ", "(coughing)", "[gunshot]", "*cough*", "♪ ♪", "...", "", None):
         assert clean_transcript(text) == "", text
@@ -310,6 +326,24 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
     wire(local(lang), body, monkeypatch)
     (req,) = whisper.posts()
     assert req["fields"]["language"] == lang and req["auth"] is None and req["audio"]["rate"] == 16000
+    assert offline == []
+
+
+def test_spoken_type_preserves_the_area_code(offline, whisper, monkeypatch):  # noqa: F811
+    as_brain_host(monkeypatch, "macos")
+    # The fixture supplies speech. The fake recognizer supplies a formatted number.
+    whisper.text = 'Type "Call (212) 555-0147" [BLANK_AUDIO]'
+
+    async def body(c, created, planner):
+        # Typing spaces with unknown focus would need confirmation.
+        await c.send("client.state", held=[], pointer=dict(x=1, y=1), ax_focus=dict(role="AXTextField", title="Notes"))
+        await c.speak("en_open_type")
+        await c.wait(finished)
+        assert planner.calls == []
+        assert c.lines == ['type "Call (212) 555-0147"']
+        assert c.of("error") == []
+
+    wire(local("en"), body, monkeypatch)
     assert offline == []
 
 
