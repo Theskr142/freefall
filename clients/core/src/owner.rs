@@ -74,10 +74,15 @@ pub enum Listener {
     Other,
 }
 
-/// Probe `addr`: the connect within `timeout`, then the handshake and the
-/// close within `timeout` more, however much the program there sends.
+/// The longest wait for the connect. A program that listens on this computer
+/// answers in milliseconds, but Windows takes about 2 s to refuse a closed
+/// port, and a normal start asks a closed one.
+const CONNECT_WAIT: Duration = Duration::from_millis(300);
+
+/// Probe `addr`: the connect within `CONNECT_WAIT`, then the handshake and the
+/// close within `timeout`, however much the program there sends.
 pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
-    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
+    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout.min(CONNECT_WAIT)) else {
         return Listener::Nothing;
     };
     let deadline = Instant::now() + timeout;
@@ -346,7 +351,9 @@ mod tests {
 
         let wait = Duration::from_secs(2);
         let empty = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let asked = Instant::now();
         assert_eq!(listener(empty, wait), Listener::Nothing);
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
 
         // A program that answers HTTP but is no WebSocket brain.
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
