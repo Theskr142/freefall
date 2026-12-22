@@ -116,6 +116,6 @@ def test_live_skips_sampling_first_frame_and_size_changes(monkeypatch):
 def test_diff_box_does_not_cache_across_calls_with_mutable_images():
     a = Image.new("RGB", (64, 48))
     b = a.copy()
-    assert live.diff_box(a, b) == (0.0, None)
+    assert live.diff_box(a, b) == (0.0, None, False)
     b.paste("white", (16, 12, 32, 24))
     assert live.diff_box(a, b)[1] is not None
