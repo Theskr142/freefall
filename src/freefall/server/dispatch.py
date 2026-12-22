@@ -494,6 +494,9 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "web_page": "the app shows a web page in that place, which Background mode cannot click, scroll or type into. "
+    "Use the listed elements (press #N, type #N) if one of them does the job. If not, tell the user with say what "
+    "to click or type there themselves.",
     # The client will not set a whole text the planner cannot have seen.
     "replace_too_long": "that field holds more text than the screen shows, so it was not replaced and nothing "
     "changed. Click where the change belongs, then use single keys (arrows, backspace, delete) and type, or say "
