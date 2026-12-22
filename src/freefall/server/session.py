@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -1628,8 +1629,10 @@ class Session:
 
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
-        client acknowledgements as a model's lines; no model is called."""
+        client acknowledgements as a model's lines; no model is called, unless
+        "open the ..." opened no app: then the model gets the request."""
         b = None
+        planner = None
         status = "stopped"
         try:
             async with self.user_wait.limit(self.cfg.max_seconds):
@@ -1657,8 +1660,13 @@ class Session:
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
-            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if ran and moved is not True:
+            if failed and str(failed[0].extra.get("error")).startswith(self.NOTHING_OPENED):
+                planner = self.planner_for_open(t.title, intent.text, decider)
+            if planner is None:
+                self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            if planner is not None:
+                status = "handed_over"
+            elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
                 why = self.SCROLL_NOT_SEEN[status]
@@ -1705,11 +1713,51 @@ class Session:
             self.planned_mapping = None
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if planner is not None:
+            return await self.plan(planner, t)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
         await self.publish_tasks()
         await self.label("Listening")
+
+    # What the clients answer to `open` before they start anything: the Mac app
+    # the first two, the Windows and Linux clients the rest (clients/core
+    # session.rs `open`, clients/windows apps.rs `Refusal`).
+    NOTHING_OPENED = (
+        "open_not_found",
+        "off_target_app",
+        "background_focus: opening an app",
+        "bad_command: this client cannot open apps",
+        "bad_command: this app is not on the list",
+        "bad_command: no app on the Start menu has this name",
+    )
+    POINTS_AT = re.compile(
+        r"\bopen\s+(up\s+)?(the|my|this|that|these|those|first|second|third|last|latest|next|previous)\s",
+        re.I,
+    )
+    NAMES_AN_APP = re.compile(r"\b(app|application|folder)\W*$", re.I)
+
+    def planner_for_open(self, request, name, decider=None):
+        """The planner for "open the attachment" or "open my inbox": no app was
+        opened, so nothing has happened yet, and it is likely a thing on the
+        screen. None for a bare name ("open Notes"), a web or mail address,
+        "open the Notes app", or when no model can plan here."""
+        if ":" in name or not self.POINTS_AT.search(request) or self.NAMES_AN_APP.search(request):
+            return None
+        try:
+            self.require_key(self.cfg.provider)
+            if scripted(self.cfg.provider) and not self.scripted_ok(self.mode):
+                return None
+            b = self.brain(decider=decider, planning=True)
+        except Exception as exc:
+            log(f"no planner for an open request: {type(exc).__name__}")
+            return None
+        b.hints.append(
+            f"No app or folder was opened by the name {quote(name)}. "
+            "It is likely something on the screen or inside the app: look for it there."
+        )
+        return b
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().
