@@ -43,10 +43,10 @@ def test_capture_hold_during_table_wait_needs_a_fresh_pair(state):
         if state == "recovered":
             recover()
 
-    async def wait_for(seq, w, h):
+    async def wait_for(seq, w, h, timeout):
         if seq == 17:
             asyncio.get_running_loop().call_soon(update)
-        table = await wait(seq, w, h)
+        table = await wait(seq, w, h, timeout)
         if state in {"held", "cleared"} and seq == 17:
             assert session.frame_hold(session.ring.newest()) is not None
             asyncio.get_running_loop().call_soon(recover)
@@ -175,8 +175,12 @@ def test_known_animation_after_a_dialog_does_not_hide_it(monkeypatch):
     assert brain.replans_skipped == 0
 
 
-@pytest.mark.parametrize(("width", "table_seq"), [(1280, 2), (1500, 2), (1280, 1)])
-def test_a_newer_screenshot_is_used_when_its_table_is_ready(width, table_seq):
+@pytest.mark.parametrize(
+    ("width", "table_seq", "ahead"),
+    # ahead: the Mac app sent more pictures while it read the list for this one
+    [(1280, 2, 0), (1500, 2, 0), (1280, 1, 0), (1280, 2, 1), (1500, 2, 3)],
+)
+def test_a_newer_screenshot_is_used_when_its_table_is_ready(width, table_seq, ahead):
     brain, provider, _, _ = make('done "seen"\n', frames_per_turn=2)
     store = brain.elements = ElementStore()
     store.put(ElementTable("old", 0, 1280, 831, {}))
@@ -187,12 +191,14 @@ def test_a_newer_screenshot_is_used_when_its_table_is_ready(width, table_seq):
 
     def update():
         brain.ring.push(Frame(b"new", width, 831, 0, display=DISPLAY))
+        for n in range(ahead):
+            brain.ring.push(Frame(b"next%d" % n, width, 831, 0, display=DISPLAY))
         store.put(fresh)
 
-    async def wait_for(seq, w, h):
+    async def wait_for(seq, w, h, timeout):
         waits.append(seq)
         asyncio.get_running_loop().call_soon(update)
-        return await wait(seq, w, h)
+        return await wait(seq, w, h, timeout)
 
     def record(messages, **kwargs):
         seen.extend(f.seq for f in kwargs["images"])
