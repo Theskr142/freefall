@@ -108,9 +108,14 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// The windows numbered lines acted in.
+    pub acted_in: Rc<RefCell<Vec<i64>>>,
 }
 
 impl Input for FakeInput {
+    fn acted_in(&mut self, window: i64, _: (f64, f64)) {
+        self.acted_in.borrow_mut().push(window);
+    }
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -184,6 +189,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub acted_in: Rc<RefCell<Vec<i64>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -212,6 +218,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        acted_in: input.acted_in.clone(),
         alive: probe.alive.clone(),
     };
     (

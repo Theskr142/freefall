@@ -61,6 +61,13 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// A numbered line is about to act in the app: windows that open from now
+    /// on may be its answer.
+    fn before_action(&mut self, _target: TargetBinding) {}
+    /// A numbered line acted on a control of this top-level window, at this
+    /// point of the screen. A backend that posts keys to one of the app's
+    /// windows sends the next ones there.
+    fn acted_in(&mut self, _window: i64, _at: (f64, f64)) {}
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.
