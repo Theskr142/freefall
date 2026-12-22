@@ -1084,6 +1084,10 @@ fn background_keys_stay_in_the_window_the_task_works_in() {
     person_clicks(300, 145);
     let front = unsafe { GetForegroundWindow() };
     assert!(front != task && front != mine, "another app is in front");
+    // No field was clicked yet: the text would be lost, so it is not sent.
+    let mut fresh = win::backends(Some(target), true).unwrap();
+    assert_eq!(post(&mut fresh, &types("x")).unwrap_err(), "no_text_field");
+    assert_eq!((text(task), text(mine)), (String::new(), "a".into()));
     post(&mut b, &types("c")).unwrap();
     post(&mut b, &enter).unwrap();
     assert_eq!((text(task), text(mine)), ("c".into(), "a".into()));

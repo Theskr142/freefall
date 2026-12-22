@@ -268,6 +268,35 @@ pub fn control_for_keys(
     Some(known.filter(|h| *h != 0).find(|h| belongs(*h)).unwrap_or(window))
 }
 
+/// Windows of apps that draw their own text fields and drop text that comes
+/// while they do not have the keyboard: WPF, Java, Tk, Chromium and Electron,
+/// File Explorer, Store apps.
+const DROPS_TEXT: [&str; 8] = [
+    "hwndwrapper[",
+    "sunawt",
+    "tktoplevel",
+    "tkchild",
+    "chrome_",
+    "cabinetwclass",
+    "windows.ui.",
+    "microsoft.ui.",
+];
+
+/// A window of this class takes typed text although its app has the keyboard
+/// nowhere, as with another app in front: a standard text box, Qt, Firefox,
+/// Emacs, gVim.
+/// The frame around other controls does not. Any other window that draws
+/// everything itself, such as a terminal, is taken to do so.
+pub fn takes_text_unfocused(class: &str, has_children: bool) -> bool {
+    let class = class.to_ascii_lowercase();
+    let is = |start: &str| class.starts_with(start);
+    // Windows Forms puts its own name around it: WindowsForms10.EDIT.app.0.x
+    let text_box =
+        is("edit") || is("richedit") || is("scintilla") || class.contains(".edit.") || class.contains(".richedit");
+    let draws_itself = (is("qt") && class.contains("qwindow")) || is("mozilla") || is("emacs") || is("vim");
+    text_box || draws_itself || (!has_children && !DROPS_TEXT.iter().any(|c| is(c)))
+}
+
 /// Local suggestions for `--private`. Keep the spelling of the topmost
 /// instance and use the same ASCII case folding as `exe_matches`. The shell's
 /// surfaces are left out as in `window_infos`: explorer is a target only while
@@ -895,6 +924,52 @@ mod tests {
         assert_eq!(to([THEIRS, 8, 9], 6), None, "the person types in another window");
         assert_eq!(to([0, 8, THEIRS], 6), None);
         assert_eq!(to([0, THEIRS, 0], 6), Some(6), "a caret left there says nothing");
+    }
+
+    #[test]
+    fn text_is_only_sent_where_it_arrives() {
+        let text_boxes = [
+            "Edit",
+            "RichEdit20W",
+            "RICHEDIT50W",
+            "RichEditD2DPT",
+            "Scintilla",
+            "WindowsForms10.EDIT.app.0.34f5582_r6_ad1",
+            "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1",
+        ];
+        for class in text_boxes {
+            assert!(takes_text_unfocused(class, false), "{class}");
+        }
+        for class in [
+            "Qt5152QWindowIcon",
+            "Qt6121QWindowIcon",
+            "MozillaWindowClass",
+            "Emacs",
+            "Vim",
+        ] {
+            assert!(takes_text_unfocused(class, false), "{class}");
+            assert!(takes_text_unfocused(class, true), "{class}");
+        }
+        let drops = [
+            "HwndWrapper[DefaultDomain;;ffeefdf9-4d2c-454b-8184-9b341d013081]",
+            "SunAwtFrame",
+            "TkTopLevel",
+            "TkChild",
+            "Chrome_WidgetWin_1",
+            "CabinetWClass",
+            "Windows.UI.Core.CoreWindow",
+            "Microsoft.UI.Content.DesktopChildSiteBridge",
+        ];
+        for class in drops {
+            assert!(!takes_text_unfocused(class, false), "{class}");
+        }
+        // The frame around the text box drops it, a terminal's only window does not.
+        for class in ["Notepad", "#32770", "WindowsForms10.Window.8.app.0.34f5582_r6_ad1"] {
+            assert!(!takes_text_unfocused(class, true), "{class}");
+        }
+        for class in ["ConsoleWindowClass", "mintty", "PuTTY"] {
+            assert!(takes_text_unfocused(class, false), "{class}");
+        }
     }
 
     #[test]
