@@ -1,0 +1,17 @@
+name: Swift check
+on:
+  push:
+    branches: ["windows-rc-try-swift-*"]
+permissions:
+  contents: read
+jobs:
+  swift:
+    name: swift
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: swift build and swift test
+        run: make ci-swift
