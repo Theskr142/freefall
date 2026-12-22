@@ -10,7 +10,7 @@ import ctypes
 import time
 from ctypes import wintypes
 
-from .._win32 import OUR_TAG, ensure_dpi_aware
+from .._win32 import OUR_TAG, ensure_dpi_aware, runs_as_admin
 from .events import OSEvent
 
 INPUT_MOUSE = 0
@@ -40,6 +40,15 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
 ULONG_PTR = ctypes.c_size_t
+
+_NO_ADMIN = "Windows does not let Freefall click or type {}, and Freefall does not run as administrator. "
+ADMIN_IN_FRONT = (
+    _NO_ADMIN.format("anywhere while a window that runs as administrator is in front")
+    + "Do the step in that window yourself, or click another window, then start the task again."
+)
+ADMIN_WINDOW = (
+    _NO_ADMIN.format("in a window that runs as administrator") + "Do this step yourself, then start the task again."
+)
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -194,6 +203,11 @@ class WindowsBackend:
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+        self._user32.GetForegroundWindow.restype = wintypes.HWND
+        self._user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        self._user32.WindowFromPoint.restype = wintypes.HWND
+        self._user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self._runs_as_admin = runs_as_admin
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -204,8 +218,40 @@ class WindowsBackend:
             err = ctypes.get_last_error()
             raise OSError(
                 err or 1,
-                f"SendInput failed ({sent}/{len(inputs)} events); the target window may be elevated (UIPI)",
+                f"Windows took {sent} of {len(inputs)} input events. A permission prompt or the lock screen may be "
+                "in front: answer it yourself, then start the task again.",
             )
+
+    def _admin(self, window: int | None) -> bool:
+        """Does the window run as administrator while Freefall does not? A
+        window Windows says nothing about does not."""
+        pid = wintypes.DWORD()
+        if not window or not self._user32.GetWindowThreadProcessId(window, ctypes.byref(pid)):
+            return False
+        return self._runs_as_admin(pid.value) is True and self._runs_as_admin() is False
+
+    def _dropped(self, e: OSEvent) -> str:
+        """Why Windows would drop this press, scroll or text, or "". SendInput
+        still counts it as sent. With an administrator window in front Windows
+        drops all input, for every window. Behind another one it drops clicks
+        and takes scrolls. Letting go is never held back, and neither is a
+        pointer move: a click behind it says why."""
+        if e.kind not in {"key_down", "unicode", "mouse_down", "scroll"}:
+            return ""
+        try:
+            if self._admin(self._user32.GetForegroundWindow()):
+                return ADMIN_IN_FRONT
+            if e.kind == "mouse_down":
+                point = wintypes.POINT()
+                if e.x is not None and e.y is not None:
+                    point = wintypes.POINT(round(e.x), round(e.y))
+                else:
+                    self._user32.GetCursorPos(ctypes.byref(point))
+                if self._admin(self._user32.WindowFromPoint(point)):
+                    return ADMIN_WINDOW
+        except Exception:
+            pass
+        return ""
 
     def _virtual_screen(self) -> tuple[int, int, int, int]:
         metrics = self._user32.GetSystemMetrics
@@ -232,6 +278,8 @@ class WindowsBackend:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
             return
+        if why := self._dropped(e):
+            raise OSError(why)
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
