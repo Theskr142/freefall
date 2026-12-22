@@ -1548,7 +1548,7 @@ mod app {
                 }
             }
             Event::Done(number, end, s) => {
-                app.follow_ups.ended();
+                app.follow_ups.ended(end);
                 append_log(app.task, &s);
                 // Unless the next request already takes pictures.
                 if number == app.request || app.active.is_none() {
