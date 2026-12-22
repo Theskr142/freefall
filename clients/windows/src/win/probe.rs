@@ -155,16 +155,44 @@ pub fn title(raw: isize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// Every window inside a window.
+pub fn children(h: HWND) -> Vec<HWND> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    children
+}
+
+/// A classic edit box that can be seen and typed into, no password box.
+pub fn is_edit(h: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
+    let class = class_name(h).to_ascii_lowercase();
+    if class != "edit" && !class.starts_with("windowsforms10.edit.") {
+        return false;
+    }
+    const PASSWORD_OR_READONLY: u32 = 0x0020 | 0x0800;
+    // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        style & PASSWORD_OR_READONLY == 0 && IsWindowVisible(h).as_bool() && IsWindowEnabled(h).as_bool()
+    }
+}
+
+/// Where a window is on the screen.
+pub fn rect(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: valid out pointer; a stale handle fails.
+    unsafe { GetWindowRect(h, &mut r) }.is_ok().then_some(r)
+}
+
 /// A Store app frame's child windows as (class, pid, hwnd); empty for any
 /// other window (only the frame is ever re-attributed, see winlist::owner).
 fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
     if class != winlist::FRAME_HOST_CLASS {
         return Vec::new();
     }
-    let mut children: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only pushes into `children`, which outlives the call.
-    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
-    children
+    children(h)
         .into_iter()
         .map(|c| (class_name(c), pid_of(c), c.0 as isize))
         .collect()
