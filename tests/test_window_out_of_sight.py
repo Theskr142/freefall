@@ -165,6 +165,27 @@ def test_the_client_refuses_a_click_while_the_window_is_away(refusal):
     asyncio.run(run())
 
 
+def test_a_screen_that_keeps_moving_does_not_end_the_task():
+    """Four times the screen moved on before the click. Nothing was refused, so the task tries again."""
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
+            b = planner(s)
+            b.provider.scripts = ["click 10 10\n"] * 4 + ['click 10 10\ndone "ok"\n']
+            work = asyncio.create_task(b.run("press the button"))
+            for seq in range(18, 22):
+                await refuse_first(ws, "click 10 10", "stale_target")
+                await picture(ws, seq)
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            assert command["line"] == "click 10 10" and command["frame_seq"] == 21
+            await answer(ws, command)
+            await picture(ws, 22, "black")
+            await answer(ws, (await until(ws, "computer.commands"))["cmds"][0])  # the done line
+            assert (await asyncio.wait_for(work, 5)).status == "done"
+
+    asyncio.run(run())
+
+
 def test_a_window_that_is_back_is_not_named_in_the_next_task():
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):

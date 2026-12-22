@@ -734,6 +734,10 @@ class SessionBrain(Brain):
                 # Trying it again is no repeat. A line the user had to approve
                 # still is: they are not asked a third time.
                 self._turn_actions.pop()
+            if error == "stale_target" or held_back(error, s, frame):
+                # The picture was too old or held, nobody refused the line: this
+                # turn is not one of the three that end a run as refused.
+                self._refused_streak = -1
             self.interrupt("command rejected")
             if replacing and (error == "stale_target" or held_back(error, s, frame) or covered(error, cmd, s)):
                 # The client let the select-all go with this line: the
