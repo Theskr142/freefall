@@ -25,8 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_PARENT, GA_ROOT, GA_ROOTOWNER,
-    GUITHREADINFO, GW_CHILD, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    CWP_FLAGS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_PARENT, GA_ROOT,
+    GA_ROOTOWNER, GUITHREADINFO, GW_CHILD, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG,
     MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageCallbackW,
@@ -181,6 +181,13 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
         takes_input(found)?;
         return Ok((found, screen));
     }
+    // Another program's window inside the app's own, such as a web page: it
+    // covers nothing, so there is no other window of the app to click there.
+    // SAFETY: a plain query; a stale handle gives null.
+    let top = unsafe { GetAncestor(found, GA_ROOT) };
+    if top != found && owned_by(top, target) {
+        return Err("off_target_window".into());
+    }
     let windows = probe::windows();
     let top = winlist::window_at(&windows, target, x, y).ok_or("off_target_window")?;
     // A Store app's controls live under its CoreWindow, not the frame host.
@@ -212,19 +219,37 @@ fn target_window_at(target: TargetBinding, x: f64, y: f64) -> Result<(HWND, POIN
         }
         h = child;
     }
+    // The search passes by windows that let clicks through. When they lead to
+    // the web page of another program, the click would end in its frame.
+    let mut inner = h;
+    for _ in 0..32 {
+        let child = child_at(inner, screen, CWP_SKIPINVISIBLE);
+        if child.is_invalid() || child == inner {
+            break;
+        }
+        if !owned_by(child, target) {
+            return Err("off_target_window".into());
+        }
+        inner = child;
+    }
     Ok((h, screen))
+}
+
+/// The child of `h` at a point of the screen, or `h` itself when it has none there.
+fn child_at(h: HWND, screen: POINT, skip: CWP_FLAGS) -> HWND {
+    let mut at = screen;
+    // SAFETY: plain queries; a stale handle finds no child.
+    unsafe {
+        let _ = ScreenToClient(h, &mut at);
+        ChildWindowFromPointEx(h, at, skip)
+    }
 }
 
 /// The innermost child of `window` at a point of the screen, whatever covers it.
 fn control_at(window: HWND, screen: POINT) -> HWND {
     let mut h = window;
     loop {
-        let mut at = screen;
-        // SAFETY: plain queries; a stale handle finds no child.
-        let child = unsafe {
-            let _ = ScreenToClient(h, &mut at);
-            ChildWindowFromPointEx(h, at, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
-        };
+        let child = child_at(h, screen, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
         if child.is_invalid() || child == h {
             return h;
         }
@@ -259,7 +284,11 @@ fn wheel_window(h: HWND, target: TargetBinding) -> HWND {
 fn misses_keys(h: HWND, clicked: isize) -> bool {
     // SAFETY: plain queries; a stale handle gives null.
     let root = |h| unsafe { GetAncestor(h, GA_ROOT) };
-    let clicked = if root(probe::hwnd(clicked)) == root(h) { clicked } else { 0 };
+    let clicked = if root(probe::hwnd(clicked)) == root(h) {
+        clicked
+    } else {
+        0
+    };
     winlist::page_misses_keys(keyboard_of(h), clicked, &probe::is_page_window) && probe::shows_page(root(h))
 }
 
