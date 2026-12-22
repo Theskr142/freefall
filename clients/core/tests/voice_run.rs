@@ -299,6 +299,37 @@ fn a_microphone_that_fails_ends_live_and_says_why() {
 }
 
 #[test]
+fn live_says_when_the_microphone_was_gone_for_a_moment() {
+    // Another microphone took over after 700 ms, or the same one was only read late.
+    for (lost, told) in [(true, 1), (false, 0)] {
+        let (mut start, mut read) = (None, Duration::ZERO);
+        let (gone, back) = (Duration::from_millis(500), Duration::from_millis(1200));
+        let source: voice::AudioSource = Box::new(move || {
+            let now = start.get_or_insert_with(Instant::now).elapsed();
+            let away = (gone..back).contains(&now);
+            let mut samples = Vec::new();
+            if !away {
+                let gap = lost && read < gone && now >= back;
+                let sound = if gap { Duration::from_millis(20) } else { now - read };
+                samples = vec![1000; (sound.as_millis() * 24) as usize];
+                read = now;
+            }
+            Ok(voice::Chunk { samples, done: false })
+        });
+        let (_typing, typed) = channel();
+        let hooks = RunHooks {
+            mic: Some(Box::new(move || Ok(source))),
+            control: Some(voice::Control::from(typed)),
+            ..RunHooks::fake()
+        };
+        let run = run(&["--live", "--seconds", "3"], true, hooks);
+        assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+        let lines = run.lines.iter().filter(|l| l.contains("microphone was gone")).count();
+        assert_eq!(lines, told, "{:?}", run.lines);
+    }
+}
+
+#[test]
 fn a_live_message_is_shown_once() {
     let wav = silent_wav("say", 8000);
     let args = ["--live", "--voice-file", wav.to_str().unwrap(), "--seconds", "1"];
