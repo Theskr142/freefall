@@ -352,15 +352,18 @@ unsafe fn edit_box(e: &IUIAutomationElement, target: TargetBinding) -> Option<HW
     }
 }
 
-/// The keyboard is in this box.
-fn has_keyboard(h: HWND) -> bool {
+/// The control that has the keyboard in the app of `h`, null for none.
+fn keyboard_in(h: HWND) -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain queries into our own struct; a stale handle fails.
-    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) }.is_ok() && gui.hwndFocus == h
+    // SAFETY: plain queries; a stale handle has no thread.
+    match unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) } {
+        Ok(()) => gui.hwndFocus,
+        Err(_) => HWND::default(),
+    }
 }
 
 /// The window of this box is in front, or one that belongs to it.
@@ -370,18 +373,44 @@ fn in_front(h: HWND) -> bool {
     unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == GetAncestor(h, GA_ROOTOWNER) }
 }
 
-/// With the app in front the next key, often Return, goes to the control with
-/// the keyboard: give it to the box that gets the text. With another app in
-/// front it stays there, and the key goes to the box used last. A box in front
-/// that does not take it is behind a new dialog: a new picture shows it.
+/// Moves the keyboard to another control of a window that is behind another
+/// app: that app stays in front.
+fn move_keyboard(to: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    // SAFETY: plain calls; the two threads share their input only in between.
+    unsafe {
+        // A thread has its own message queue after the first look at it.
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+        let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(to, None));
+        if AttachThreadInput(own, theirs, true).as_bool() {
+            let _ = SetFocus(Some(to));
+            let _ = AttachThreadInput(own, theirs, false);
+        }
+    }
+}
+
+/// The next key, often Return, goes to the control with the keyboard: give it
+/// to the box that gets the text. An app that lost the front has it nowhere,
+/// and the key goes to the box used last. One that opened behind another app
+/// keeps it in a control all the same. A box that does not take it is behind a
+/// new dialog: a new picture shows it.
 unsafe fn give_keyboard(live: &IUIAutomationElement, field: HWND) -> Result<(), String> {
-    if has_keyboard(field) || !in_front(field) {
+    let (now, front) = (keyboard_in(field), in_front(field));
+    // SAFETY: plain queries. Another window of the app: the person may be typing there.
+    let same = unsafe { GetAncestor(now, GA_ROOT) == GetAncestor(field, GA_ROOT) };
+    if now == field || !(front || same) {
         return Ok(());
     }
-    // SAFETY: a live element of the target.
-    let _ = unsafe { live.SetFocus() };
+    if front {
+        // SAFETY: a live element of the target.
+        let _ = unsafe { live.SetFocus() };
+    } else {
+        move_keyboard(field);
+    }
     for _ in 0..10 {
-        if has_keyboard(field) {
+        if keyboard_in(field) == field {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

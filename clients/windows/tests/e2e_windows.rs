@@ -904,6 +904,80 @@ fn a_program_hears_of_the_text_typed_by_number() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An app that opens behind another one and never was in front still has the
+/// keyboard in its first box. Return after a text typed by number goes to the
+/// box with the text, and the other app stays in front.
+#[test]
+fn return_reaches_the_box_of_an_app_that_opened_behind() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
+    };
+    const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return ' + $this.Text) } }; \
+        foreach ($n in 'Chat','Search') { $c = New-Object Windows.Forms.TextBox; $c.AccessibleName = $n; \
+            $c.Top = $y; $y += 60; $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
+        $f.Add_Shown({ [Console]::Out.WriteLine([int64]$f.Controls[0].Handle) }); [Windows.Forms.Application]::Run($f)";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _form = Proc(child);
+    let chat = out.recv_timeout(Duration::from_secs(120)).expect("the form is open");
+    let chat = win::probe::hwnd(chat.parse().unwrap());
+    let _in_front = fixture();
+    std::thread::sleep(Duration::from_millis(500));
+    // As if it had opened behind: the keyboard is in "Chat", the other app in front.
+    // SAFETY: the test's own form; plain queries and calls.
+    let (front, focus) = unsafe {
+        let front = GetForegroundWindow();
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+        let (own, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(chat, None));
+        assert!(AttachThreadInput(own, theirs, true).as_bool());
+        let _ = SetFocus(Some(chat));
+        let _ = AttachThreadInput(own, theirs, false);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(theirs, &mut gui).unwrap();
+        (front, gui.hwndFocus)
+    };
+    assert_eq!((focus, unsafe { GetForegroundWindow() }), (chat, front));
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let search = |e: &&AxElement| e.role == "field" && e.title.as_deref() == Some("Search");
+    let search = table.iter().find(search).unwrap_or_else(|| panic!("{table:?}"));
+    let typed = b.ax.act(target, search, &AxAction::Insert("invoice".into()));
+    assert_eq!(typed, Ok("ax-value"));
+    let at = ((search.x + search.w / 2) as f64, (search.y + search.h / 2) as f64);
+    b.input.acted_in(search.window.expect("its window"), at);
+    let key = || "return".to_string();
+    let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+    b.input.post(&press, Mode::Background, Some(target)).unwrap();
+    let heard = out.recv_timeout(Duration::from_secs(5));
+    assert_eq!(heard.as_deref(), Ok("Search: Return invoice"));
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+}
+
 /// "Save this as ..." went over the old file: the dialog showed the new name
 /// and saved under the one it had. The box for the name is listed twice, as a
 /// drop-down and as a field.
