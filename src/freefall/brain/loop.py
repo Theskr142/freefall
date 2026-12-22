@@ -53,6 +53,7 @@ from ..safety.gate import (
     MODIFIER_KEYS,
     SafetyGate,
     Verdict,
+    is_focus_key,
     leaves_field_at,
 )
 from ..safety.acting import acting
@@ -68,6 +69,12 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
+# A press that changed nothing on screen within app_response_timeout_s may have
+# reached an app that is only slow. The next press waits until this long after
+# the first one (at most four times app_response_timeout_s): five seconds for
+# the app and one for the client's next picture. A second Send, or a second
+# "next song", is worse than a pause.
+SLOW_APP_S = 6.0
 # The CLI input monitor's interrupt for a key the user pressed. While a
 # terminal confirmation is open it is the user's answer, not a takeover.
 # The Return (or keypad Enter) that closed the prompt can reach the monitor's
@@ -597,6 +604,8 @@ class Brain:
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        self._quiet_since: float | None = None  # when the last press that changed nothing on screen went out
+        self._answered_late = False  # this turn was dropped because the screen changed after such a press
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -698,6 +707,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+            self._answered_late = False
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1546,6 +1556,21 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if self._quiet_since is not None and cmd.verb in MUTATING:
+            # Only the first acting line: after it, a change may be its own.
+            presses = cmd.verb in ("click", "double", "el_press") or is_focus_key(cmd)
+            if await self._answers_late(frame, presses):
+                self._answered_late = True
+                self.interrupt("the app answered late")
+                self.feedback.append(
+                    f"{cmd.as_written} did not run: the screen changed after your last screenshot, so your "
+                    "earlier action may have worked after all. Look at the new screenshot first."
+                )
+            if self._stopping():
+                if assessment is not None:
+                    assessment.cancel()
+                self._skip_stopped(cmd, timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1746,6 +1771,25 @@ class Brain:
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
+
+    async def _answers_late(self, frame: Frame, presses: bool) -> bool:
+        """Before a press that follows one with no visible effect. True once
+        the screen changes after `frame`, the picture the planner saw: this
+        line was written for the old screen. False when nothing changed until
+        SLOW_APP_S after the first press (the time the planner took counts),
+        so a dead button is pressed again as before."""
+        since, self._quiet_since = self._quiet_since, None
+        assert since is not None
+        if not presses:
+            return False  # typing or scrolling does not repeat a press
+        end = since + min(SLOW_APP_S, 4 * self.cfg.app_response_timeout_s)
+        while not self._stopping():
+            left = end - self.clock.now()
+            if await self.ring.wait_for(lambda f: f.changed and f.seq > frame.seq, max(0.0, min(left, 0.1))):
+                return True
+            if left <= 0:
+                break
+        return False
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
         # A release counts too: a declined `release mouse` lets go where the
@@ -2752,17 +2796,19 @@ class Brain:
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
                     self.feedback.append(
-                        f"No visible screen change after {cmd.as_written}. "
-                        "In web browsers or background mode, Return may not submit the form: "
-                        "try clicking the Search or Submit button or focusing the field first."
+                        f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
+                        "check the screenshot first. If nothing happened: in web browsers or background mode, "
+                        "Return may not submit the form. Click the Search or Submit button or focus the field first."
                     )
                 elif cmd.verb in ("click", "double", "el_press"):
                     no_change = True
                     self.feedback.append(
-                        f"No visible screen change after {cmd.as_written}. "
-                        "Verify the target position or try a different control."
+                        f"No visible screen change after {cmd.as_written} yet. The app may only be slow, so "
+                        "check the screenshot first. If nothing happened, verify the target position or try a "
+                        "different control."
                     )
             self._last_mutating_cmd = None
+            self._quiet_since = self._last_dispatch_t if no_change else None
         return no_change
 
     async def screen_moved(self) -> bool | None:
@@ -3030,7 +3076,9 @@ class Brain:
                 # dropped turn never ran: the next key is not checked against
                 # the field they planned.
                 self._focus = None
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if not self._answered_late:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                self._answered_late = False
                 # Check again from the top: Esc twice (or the time limit)
                 # while the user was busy ends the run here, before a new turn
                 # sends the screen to the model or to the step_done check.
@@ -3190,9 +3238,9 @@ class Brain:
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
                     self.feedback.append(
-                        "You wrote done, but your last action changed nothing on screen, so it did not take "
-                        "effect. If the task was already complete before it, reply with done alone; "
-                        "otherwise try another way."
+                        "You wrote done, but the screen has not changed since your last action. The app may only "
+                        "be slow. If the screenshot shows the task is complete, reply with done alone; otherwise "
+                        "try another way."
                     )
                     if self._after_repeat(changes0, result):
                         break
