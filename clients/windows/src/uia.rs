@@ -98,6 +98,31 @@ pub fn is_dialog(e: &UiaElement) -> bool {
     e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
 }
 
+/// Windows calls the arrow of a drop-down list "Open", and "Close" while the
+/// list is out: in a file dialog that makes three buttons "Open", and only the
+/// last one opens the file. Say whose arrow it is: "File name: list".
+pub fn name_list_arrow(e: &mut UiaElement) {
+    if e.control_type != control::COMBO_BOX {
+        return;
+    }
+    let whose = e.name.trim().trim_end_matches(':').trim_end();
+    let name = if whose.is_empty() {
+        "list".to_string()
+    } else {
+        format!("{whose}: list")
+    };
+    // A classic list, or the one of a program in Windows Forms. A button in the
+    // list of a web page, such as "Clear", keeps its name.
+    let class = e.class_name.to_ascii_lowercase();
+    let classic = matches!(class.as_str(), "combobox" | "comboboxex32") || class.contains(".combobox.");
+    let arrow = |c: &&mut UiaElement| {
+        c.control_type == control::BUTTON && (c.automation_id == "DropDown" || classic && c.automation_id.is_empty())
+    };
+    for c in e.children.iter_mut().filter(arrow) {
+        c.name.clone_from(&name);
+    }
+}
+
 /// Longest field value put in an element table.
 pub const MAX_VALUE_CHARS: usize = 200;
 
@@ -413,6 +438,32 @@ mod tests {
         let mut pane = el(50033, "x", [0, 0, 1, 1]);
         pane.class_name = DIALOG_CLASS.into();
         assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
+    fn the_arrow_of_a_drop_down_list_says_whose_it_is() {
+        let name = |class: &str, list: &str, id: &str| {
+            let mut e = UiaElement {
+                control_type: control::COMBO_BOX,
+                class_name: class.into(),
+                name: list.into(),
+                children: vec![UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Open".into(),
+                    automation_id: id.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            name_list_arrow(&mut e);
+            e.children.remove(0).name
+        };
+        assert_eq!(name("ComboBox", "File name:", ""), "File name: list");
+        assert_eq!(name("WindowsForms10.COMBOBOX.app.0.1", "Size", ""), "Size: list");
+        assert_eq!(name("ComboBox", "", ""), "list");
+        assert_eq!(name("AppControlHost", "File name:", "DropDown"), "File name: list");
+        assert_eq!(name("ComboBox", "Size", "help"), "Open");
+        assert_eq!(name("search combobox", "Search", ""), "Open", "a web page's own button");
     }
 
     #[test]
