@@ -2,7 +2,9 @@
 //! the chosen monitor. Private mode (opt-in): one item per top-level window of
 //! the bound app instance, composited on black; no window means no frame,
 //! and a failed window capture means no frame (never a fallback to the
-//! monitor). D3D11 staging readback, then JPEG through WIC.
+//! monitor). An open menu or dialog has no capture item on some Windows
+//! versions and draws itself instead (paint.rs). D3D11 staging readback,
+//! then JPEG through WIC.
 //!
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
@@ -39,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, IInspectable, Interface, Ref};
 
 use super::jpeg::Jpeg;
+use super::paint;
 use super::probe;
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
@@ -436,15 +439,27 @@ impl WinCapture {
         Ok((img, m.rect))
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
+    /// Reads the window into its stream. A window without a capture item has no
+    /// stream: what it drew comes back, if it may be shown and drew anything.
+    fn window_image(&mut self, hwnd: isize, rect: [f64; 4]) -> Result<Option<Bgra>, String> {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
+            let item: windows::core::Result<GraphicsCaptureItem> =
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) };
+            let item = match item {
+                // Some Windows versions refuse a menu, a drop-down list and a
+                // dialog this way, not an app's main window.
+                Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    return paint::window(probe::hwnd(hwnd), rect)
+                        .map_err(|why| format!("{}; {why}", err("window item")(e)));
+                }
+                item => item.map_err(err("window item"))?,
+            };
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        self.streams.get_mut(&hwnd).unwrap().latest(d3d)?;
+        Ok(None)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -528,7 +543,7 @@ impl WinCapture {
             }
             let clips = frame::window_clips(rect, keep);
             if !clips.is_empty() {
-                wanted.push((hwnd, [rect[0], rect[1]], clips));
+                wanted.push((hwnd, rect, clips));
             }
         }
         if wanted.is_empty() {
@@ -538,23 +553,29 @@ impl WinCapture {
         self.streams
             .retain(|k, _| *k < 0 || wanted.iter().any(|(hwnd, ..)| hwnd == k));
         // Refresh once per window. All clips in this grab use the same pixels.
-        for &(hwnd, ..) in &wanted {
-            self.window_image(hwnd)?;
+        let mut drawn = HashMap::new();
+        for &(hwnd, rect, _) in &wanted {
+            if let Some(img) = self.window_image(hwnd, rect)? {
+                drawn.insert(hwnd, img);
+            }
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
                 self.streams.remove(&hwnd);
+                drawn.remove(&hwnd);
             }
         }
         // All stream mutations are finished. Borrow the verified images in
         // paint order instead of cloning a full BGRA buffer for each clip.
         let mut layers = Vec::new();
-        for (hwnd, origin, clips) in wanted {
-            let Some(image) = self.streams.get(&hwnd).and_then(|s| s.last.as_ref()) else {
-                continue; // the owner changed after the read
+        for (hwnd, rect, clips) in wanted {
+            let streamed = self.streams.get(&hwnd).and_then(|s| s.last.as_ref());
+            let Some(image) = drawn.get(&hwnd).or(streamed) else {
+                continue; // kept out of captures, or the owner changed after the read
             };
+            let origin = [rect[0], rect[1]];
             for keep in clips {
                 layers.push(Layer { image, origin, keep });
             }

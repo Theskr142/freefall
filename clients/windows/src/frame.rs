@@ -43,6 +43,11 @@ impl Bgra {
         Bgra { width, height, data }
     }
 
+    /// Not one pixel of any color: nothing was drawn. Alpha does not count.
+    pub fn is_black(&self) -> bool {
+        self.data.chunks_exact(4).all(|px| px[..3] == [0, 0, 0])
+    }
+
     /// Rows of a mapped staging texture (`row_pitch` bytes apart, padded).
     pub fn from_rows(width: u32, height: u32, row_pitch: usize, src: &[u8]) -> Result<Bgra, String> {
         let row = (width as usize)
@@ -225,17 +230,21 @@ fn box_edge(i: u32, source: u32, target: u32) -> u64 {
     (i as u64 * source as u64 + (target as u64 - 1) / 2) / target as u64
 }
 
-fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
+/// To exactly `w` by `h`: a box filter when smaller, the nearest pixel when larger.
+pub fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
+    if (src.width, src.height) == (w, h) {
+        return src;
+    }
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
     }
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
-        let y0 = box_edge(y, src.height, h);
-        let y1 = box_edge(y + 1, src.height, h);
+        let y0 = box_edge(y, src.height, h).min(src.height as u64 - 1);
+        let y1 = box_edge(y + 1, src.height, h).max(y0 + 1);
         for x in 0..w {
-            let x0 = box_edge(x, src.width, w);
-            let x1 = box_edge(x + 1, src.width, w);
+            let x0 = box_edge(x, src.width, w).min(src.width as u64 - 1);
+            let x1 = box_edge(x + 1, src.width, w).max(x0 + 1);
             let mut acc = [0u64; 4];
             for sy in y0..y1 {
                 for sx in x0..x1 {
@@ -307,6 +316,30 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_picture_with_no_color_at_all_is_black() {
+        let mut img = Bgra::black(3, 2);
+        assert!(img.is_black());
+        img.data[3] = 0; // alpha
+        assert!(img.is_black());
+        img.data[5 * 4 + 2] = 1; // red of the last pixel
+        assert!(!img.is_black());
+    }
+
+    #[test]
+    fn a_window_drawn_at_two_thirds_fills_its_size_on_screen() {
+        let row = |px: [u8; 2]| px.iter().flat_map(|&v| [v, v, v, 255]).collect::<Vec<u8>>();
+        let small = Bgra {
+            width: 2,
+            height: 2,
+            data: [row([10, 20]), row([30, 40])].concat(),
+        };
+        let shown = resize(small.clone(), 3, 3);
+        let firsts: Vec<u8> = shown.data.iter().step_by(4).copied().collect();
+        assert_eq!(firsts, [10, 20, 20, 30, 40, 40, 30, 40, 40]);
+        assert_eq!(resize(small.clone(), 2, 2), small, "same size, same pixels");
+    }
 
     #[test]
     fn capture_in_session_zero_names_the_session_not_the_windows_version() {
