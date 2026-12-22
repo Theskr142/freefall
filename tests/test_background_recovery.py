@@ -724,7 +724,8 @@ def test_a_client_that_refuses_select_all_never_gets_the_dependent_write(monkeyp
 
     sent, writes = asyncio.run(run())
     assert writes == [], sent
-    assert sent.count("press ctrl+a") == MAX_RECOVERIES  # turn 3 is the repeat guard's: skipped, and the type with it
+    # The app did nothing, so trying again is no repeat; the refusal after the last recovery ends the task.
+    assert sent.count("press ctrl+a") == MAX_RECOVERIES + 1
 
 
 @pytest.mark.parametrize(("platform", "refusal"), SELECT_ALL_REFUSALS)
