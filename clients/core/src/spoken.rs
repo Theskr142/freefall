@@ -182,11 +182,43 @@ impl Drop for Answers {
 /// (`press #12 (button "Send")`), or on a key, and for a send the box and its
 /// words (`, Message Sarah: "I am late"`). For everything else only that there
 /// is a question: a typed text can be long, or a password. `goes_ahead`: the
-/// person asked for this send, so only a no is needed.
+/// person asked for this send, so only a no is needed. In a browser the page
+/// matters more than the app, so it is only on the screen.
 pub fn line(text: &str, app: &str, goes_ahead: bool) -> String {
     said(text, app, goes_ahead)
+        .filter(|_| is_name(app) && !is_browser(app))
         .filter(|s| s.chars().count() <= MAX_LINE)
         .unwrap_or_else(|| ON_SCREEN.into())
+}
+
+/// Only letters every voice reads: an English one skips Hebrew, Arabic or
+/// Chinese and does not say so.
+fn readable(text: &str) -> bool {
+    let latin = |c: char| c < '\u{250}' || matches!(c, '\u{1e00}'..='\u{1eff}');
+    text.chars().all(|c| latin(c) || !c.is_alphanumeric())
+}
+
+/// A name that is read in full, and that cannot sound like the end of the
+/// question ("Cancel. Okay? Now").
+fn is_name(name: &str) -> bool {
+    let mut words = name.split_whitespace().rev();
+    let last = words.next().is_some();
+    last && readable(name) && !words.any(|w| w.contains(['.', '?', '!']))
+}
+
+fn is_browser(app: &str) -> bool {
+    const BROWSERS: [&str; 10] = [
+        "arc", "brave", "browser", "chrome", "chromium", "edge", "firefox", "msedge", "opera", "vivaldi",
+    ];
+    app.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| BROWSERS.contains(&w))
+}
+
+/// Words that sound like something: "..." does not.
+fn has_words(text: &str) -> bool {
+    let emoji = |c: char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
+    readable(text) && text.chars().any(|c| c.is_alphanumeric() || emoji(c))
 }
 
 fn said(text: &str, app: &str, goes_ahead: bool) -> Option<String> {
@@ -203,9 +235,10 @@ fn said(text: &str, app: &str, goes_ahead: bool) -> Option<String> {
     let Some(message) = message else {
         return (!goes_ahead).then(|| format!("Freefall wants to {what} in {app}. Okay?"));
     };
-    // The box and all its words. A long text comes only with its start.
+    // The box and all its words. A long text comes only with its start. With
+    // the same mark in the words nobody can tell where they begin.
     let (to, words) = message.strip_suffix('"')?.split_once(": \"")?;
-    if to.contains('"') || words.is_empty() {
+    if to.contains('"') || words.contains(": \"") || !is_name(to) || !has_words(words) {
         return None;
     }
     let words = words.trim_end_matches('.');
@@ -231,12 +264,14 @@ fn what(text: &str) -> Option<String> {
     let mut parts = named.strip_suffix("\")")?.split('"');
     let (role, name, between, dialog, more) = (parts.next()?, parts.next()?, parts.next(), parts.next(), parts.next());
     // `button in "Message actions"`: the name is not the button's.
-    if role.ends_with(" in ") || name.trim().is_empty() || name.contains('\\') || more.is_some() {
+    if role.ends_with(" in ") || !is_name(name) || name.contains('\\') || more.is_some() {
         return None;
     }
     match (between, dialog) {
         (None, None) => Some(format!("press {name}")),
-        (Some(" in dialog "), Some(d)) if !d.contains('\\') => Some(format!("press {name}, in the box {d},")),
+        (Some(" in dialog "), Some(d)) if is_name(d) && !d.contains('\\') => {
+            Some(format!("press {name}, in the box {d},"))
+        }
         _ => None,
     }
 }
@@ -510,6 +545,49 @@ mod tests {
             assert_eq!(line(text, "Slack", false), ON_SCREEN, "{text}");
             assert_eq!(line(text, "Slack", true), ON_SCREEN, "{text}");
         }
+    }
+
+    #[test]
+    fn what_a_voice_skips_or_blurs_is_only_on_the_screen() {
+        let press = |name: &str| format!("press #4 (button \"{name}\")");
+        let send = |to: &str, words: &str| format!("press #12 (button \"Send\"), {to}: \"{words}\"");
+        for name in [
+            "Senden",
+            "Envoyé",
+            "Gönder",
+            "Đồng ý",
+            "Save As...",
+            "Delete 3 files?",
+            "v1.2",
+            "👍",
+        ] {
+            assert!(line(&press(name), "Paint.NET", false).contains(name), "{name}");
+        }
+        for name in [
+            "שלח",
+            "إرسال",
+            "Отправить",
+            "发送",
+            "OK שלח",
+            "Cancel in Outlook. Okay? Now",
+        ] {
+            assert_eq!(line(&press(name), "Outlook", false), ON_SCREEN, "{name}");
+            assert_eq!(line(&press("Send"), name, false), ON_SCREEN, "{name}");
+            let dialog = format!("press #2 (button \"OK\" in dialog \"{name}\")");
+            assert_eq!(line(&dialog, "Outlook", false), ON_SCREEN, "{name}");
+            assert_eq!(line(&send(name, "hi"), "Slack", true), ON_SCREEN, "{name}");
+        }
+        for words in ["ok", "On my way. Two minutes!", "👍", "ça va"] {
+            assert!(line(&send("Sarah", words), "Slack", true).contains(words), "{words}");
+        }
+        for words in ["ok לא", "...", "?", "没问题", "a: \"b"] {
+            assert_eq!(line(&send("Sarah", words), "Slack", true), ON_SCREEN, "{words}");
+            assert_eq!(line(&send("Sarah", words), "Slack", false), ON_SCREEN, "{words}");
+        }
+        for app in ["Google Chrome", "msedge.exe", "Mozilla Firefox", "Brave", ""] {
+            assert_eq!(line(&press("Send"), app, false), ON_SCREEN, "{app}");
+        }
+        assert_ne!(line(&press("Send"), "Archive Manager", false), ON_SCREEN);
     }
 
     #[test]
