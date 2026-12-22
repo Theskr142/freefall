@@ -1540,6 +1540,11 @@ mod tests {
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
         for (i, line) in (1..).zip(lines.lines()) {
+            if let Some(text) = line.strip_prefix("notice ") {
+                send("say", i * 10, json!({"text": text}));
+                c.pump(Duration::from_secs(1)).unwrap();
+                continue;
+            }
             // The brain sends what it says as an event and then as a line.
             let mut line = line.to_string();
             if let Some(text) = line.strip_prefix("say ") {
@@ -1634,6 +1639,8 @@ mod tests {
         let first = "say Let me look at the form.\nwait 1";
         assert_eq!(after(first), ["Let me look at the form.", "Your name is Dana."]);
         assert_eq!(after("wait 1\nsay It is Dana."), ["It is Dana."]);
+        // A notice of Freefall itself is no answer either.
+        assert_eq!(after("wait 1\nnotice I wait."), ["I wait.", "Your name is Dana."]);
     }
 
     #[test]
