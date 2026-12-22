@@ -102,6 +102,14 @@ async def ask(provider):
     return "".join([c async for c in provider().stream(MSGS)])
 
 
+async def end_of(codex):
+    """It is ended once nothing is asked of it any more. That takes a moment."""
+    for _ in range(50):
+        if codex.ended:
+            return
+        await asyncio.sleep(0.1)
+
+
 async def task(provider):
     """One whole task, with one step for the model; how often it clicked."""
     decider = FakeDecider({"risk": 0, "step_done": 0.99})
@@ -145,7 +153,7 @@ def test_a_stuck_codex_is_ended():
         with pytest.raises(ProviderError, match="did not answer thread/start"):
             await ask(provider)
         answer = await ask(provider)
-        await asyncio.sleep(0.4)
+        await end_of(started[0])
         return answer, [c.ended for c in started]
 
     (answer, ended), _ = run(use)
@@ -268,7 +276,7 @@ def test_a_request_that_still_waits_may_get_its_answer(monkeypatch):
         [late] = [m for m in old.unanswered if m.get("method") == "thread/start"]
         await old.send(late)
         answers = await first, second
-        await asyncio.sleep(0.4)
+        await end_of(old)
         return answers, [c.ended for c in started]
 
     (answers, ended), _ = run(use)
