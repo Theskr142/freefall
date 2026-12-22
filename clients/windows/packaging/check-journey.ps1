@@ -1,5 +1,5 @@
 # Called only by the fork's hosted install check. A whole visit to the
-# installed app with a scripted planner and no key: open an app with --open,
+# installed app with written replies in place of a model and no key: open an app with --open,
 # start the tray, let Guide open an app after a yes, press Stop in the middle
 # of a task, lose the brain during a task, run one more, then Quit.
 #
@@ -56,10 +56,10 @@ public static bool Type(string text) {
   }
   if (-not $Open.HasExited) { $Open.Kill(); throw "--open did not end in 30 s" }
   Set-Content -LiteralPath (Join-Path $Dir "open-code.txt") -Value $Open.ExitCode
-  # Only the tray and its children get the scripted planner.
-  $env:FREEFALL_PROVIDER = "fake:journey"
-  $env:FREEFALL_FAKE_SCRIPT_FILE = Join-Path $Dir "reply.txt"
-  $env:FREEFALL_FAKE_TTFT_MS = "500"
+  # Only the tray and its children use the model server below. (A fake: planner
+  # cannot open an app in Guide.)
+  $env:FREEFALL_PROVIDER = "openai-compatible:journey"
+  $env:FREEFALL_OPENAI_COMPATIBLE_BASE_URL = "http://127.0.0.1:$(Get-Content -LiteralPath (Join-Path $Dir 'port.txt'))/v1"
   $env:FREEFALL_DECIDER = "local"
   $Tray = Start-Process -FilePath (Join-Path $Bin "freefall-tray.exe") -PassThru
   Set-Content -LiteralPath (Join-Path $Dir "tray.tmp") -Value $Tray.Id
@@ -68,6 +68,52 @@ public static bool Type(string text) {
 } catch {
   Set-Content -LiteralPath (Join-Path $Dir "failed.txt") -Value "$_"
 }
+'@
+
+$JourneyModel = @'
+# A model server on this machine only, with written replies: reply.txt holds
+# one a turn, split by a line ---. The last one repeats; a new file starts over.
+import http.server, json, os, sys, time
+
+folder = sys.argv[1]
+path = os.path.join(folder, "reply.txt")
+state = [None, 0]
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def reply(self, kind, body):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply("application/json", json.dumps({"object": "list", "data": [{"id": "journey"}]}).encode())
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        version = os.stat(path).st_mtime_ns
+        if version != state[0]:
+            state[:] = [version, 0]
+        with open(path, encoding="utf-8") as f:
+            turns = f.read().split("\n---\n")
+        text = turns[min(state[1], len(turns) - 1)]
+        state[1] += 1
+        time.sleep(0.5)
+        parts = [{"choices": [{"index": 0, "delta": {"content": text}}]}, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+        self.reply("text/event-stream", "".join("data: " + json.dumps(p) + "\n\n" for p in parts).encode() + b"data: [DONE]\n\n")
+
+    def log_message(self, *args):
+        with open(os.path.join(folder, "model.log"), "a") as f:
+            f.write(f"{self.command} {self.path} turn {state[1]}\n")
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Model)
+with open(os.path.join(folder, "port.tmp"), "w") as f:
+    f.write(str(server.server_address[1]))
+os.replace(os.path.join(folder, "port.tmp"), os.path.join(folder, "port.txt"))
+server.serve_forever()
 '@
 
 function Invoke-Journey([string] $InstallDir) {
@@ -230,6 +276,7 @@ public static class FreefallJourneyLimited {
 
   $Dir = [IO.Directory]::CreateTempSubdirectory("freefall-journey-").FullName
   $LimitedPid = 0
+  $Model = $null
   $NotOpened = $null
   $TrayPid = 0
   $Window = $Zero
@@ -240,6 +287,10 @@ public static class FreefallJourneyLimited {
     $Script = Join-Path $Dir "limited.ps1"
     [IO.File]::WriteAllText($Script, $JourneyLimited)
     [IO.File]::WriteAllText((Join-Path $Dir "reply.txt"), "done `"nothing`"")
+    [IO.File]::WriteAllText((Join-Path $Dir "model.py"), $JourneyModel)
+    $Model = Start-Process -FilePath (Join-Path $InstallDir "brain\python\python.exe") -NoNewWindow -PassThru `
+      -ArgumentList "-I", "-B", "`"$(Join-Path $Dir 'model.py')`"", "`"$Dir`""
+    $null = Wait-For "model server" { Test-Path -LiteralPath (Join-Path $Dir "port.txt") }
     $Line = "`"$((Get-Process -Id $PID).Path)`" -NoProfile -ExecutionPolicy Bypass -File `"$Script`" -Bin `"$Bin`" -Dir `"$Dir`""
     Write-Host "journey: $([FreefallJourneyLimited]::Start($Line, 0x10, [ref]$LimitedPid))"  # its own console
 
@@ -326,6 +377,7 @@ public static class FreefallJourneyLimited {
     # 8. Quit takes everything along.
     $Hidden = [FreefallJourney.Win]::FindWindowExW([IntPtr](-3), $Zero, "FreefallTray", "Freefall tray")
     $Log = Get-Log
+    Stop-Process -Id $Model.Id -Force  # it runs from the install folder too
     if ($Hidden -eq $Zero -or -not [FreefallJourney.Win]::PostMessageW($Hidden, $Command, [IntPtr]4, $Zero)) { throw "journey: could not press Quit" }
     $null = Wait-For "end of everything after Quit" {
       -not (Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase) })
@@ -338,6 +390,7 @@ public static class FreefallJourneyLimited {
       Write-Host "journey: status '$(Get-Status)'"
     }
     if ($Log) { Write-Host "--- what the task window said ---`n$Log`n---" }
+    if ($Model) { Stop-Process -Id $Model.Id -Force -ErrorAction SilentlyContinue }
     if ($LimitedPid) { Stop-Process -Id $LimitedPid -Force -ErrorAction SilentlyContinue }
     Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force -ErrorAction SilentlyContinue
