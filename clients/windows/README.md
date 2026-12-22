@@ -127,7 +127,8 @@ starts nothing. Stop (and Quit,
 or saving Settings) ends it at any of those points, so a task you stopped
 before it started never starts. If its brain stops, the tray says so, shows
 the brain's last lines and starts it again with your Settings, once in five
-minutes. Until it is ready no task starts: the clients it runs
+minutes. It does the same when its brain is there and does not answer two
+connection checks in a row. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Alt+Space) records from the moment the status
@@ -138,7 +139,9 @@ the headless client. Settings also hold the Live model and its key, and the
 speech-to-text for Talk. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
-sign-in only the icon appears; click it for the task window. Uninstalling
+sign-in only the icon appears; click it for the task window. While that
+window is closed, a notice from the icon says when a request ends or cannot
+start, never what the answer was. Uninstalling
 Freefall takes it away for the user who uninstalls. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
