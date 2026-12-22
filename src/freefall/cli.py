@@ -813,6 +813,22 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def _print_displays(index: int) -> None:
+    from .capture.displays import cursor_position, list_displays, validate_display_index
+
+    displays = list_displays()
+    unit = "px" if sys.platform == "win32" else "pt"
+    for number, d in enumerate(displays, start=1):
+        main = " main" if d.is_main else ""
+        _print_doctor_line(
+            f"  --display {number} (id {d.display_id}{main}): origin ({d.x:.0f},{d.y:.0f}) "
+            f"{d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
+        )
+    validate_display_index(index, len(displays))
+    cx, cy = cursor_position()
+    _print_doctor_line(f"  --display 0 (default): display under the cursor at ({cx:.0f},{cy:.0f})")
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     capture_fix = None
@@ -840,20 +856,12 @@ def cmd_doctor(args) -> int:
         for line in app_lines:
             lead = line[: len(line) - len(line.lstrip())]
             print_report(line.lstrip(), first=lead, rest=lead + "    ")
+    _print_doctor_line("\nDisplays:")
+    display_fix = None
     try:
-        from .capture.displays import cursor_position, list_displays
-
-        _print_doctor_line("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
-        for d in list_displays():
-            main = " main" if d.is_main else ""
-            _print_doctor_line(
-                f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
-            )
-        cx, cy = cursor_position()
-        _print_doctor_line(f"  cursor at ({cx:.0f},{cy:.0f})")
+        _print_displays(cfg.display)
     except Exception as exc:
-        _print_doctor_line(f"\nDisplays: error {exc}")
+        display_fix = str(exc) or "Check that a display is available for capture."
     _print_doctor_line()
     print_report("Provider keys (env var names only, values never printed):")
     for vendor in (
@@ -929,6 +937,8 @@ def cmd_doctor(args) -> int:
             _print_doctor_line(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
+    if display_fix:
+        fixes.append(display_fix)
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:
@@ -1153,7 +1163,7 @@ async def _run_async(args, cfg: Config) -> int:
         return 2
     unit = "px" if sys.platform == "win32" else "pt"
     out(
-        f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
+        f"capture: {backend.name} display id {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
     capturer.start()
@@ -1841,7 +1851,11 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="VENDOR=ENV",
             help="read VENDOR's key from env var ENV (e.g. anthropic=MY_CLAUDE_KEY)",
         )
-        sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
+        sp.add_argument(
+            "--display",
+            type=int,
+            help="0 = display under cursor (default), N = display number from freefall doctor (main first)",
+        )
         sp.add_argument(
             "--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)"
         )

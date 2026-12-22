@@ -1476,9 +1476,10 @@ class Session:
         from ..capture.gate import ChangeGate
 
         loop = asyncio.get_running_loop()
+        display = pick_display(self.cfg.display)
         self.capture = Capturer(
             make_backend("auto", self.cfg.exclude_bundle_ids),
-            pick_display(self.cfg.display),
+            display,
             self.clock,
             self.ring,
             fps=self.cfg.fps,

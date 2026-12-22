@@ -219,7 +219,7 @@ class Config:
     change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
-    display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
+    display: int = 0  # 0 = display under the cursor, else 1-based position in freefall doctor (main first)
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain

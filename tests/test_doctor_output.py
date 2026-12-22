@@ -87,7 +87,7 @@ def test_doctor_reports_display_errors_even_when_stdout_has_no_encoding(doctor, 
     with TextIOWrapper(buf, encoding="ascii", write_through=True) as out:
         with redirect_stdout(SimpleNamespace(write=out.write, flush=out.flush, encoding=None)):
             assert cli.main(["doctor"]) == 0
-        assert rb"Displays: error \u5c4f\u5e55" in buf.getvalue()
+        assert rb"\u5c4f\u5e55" in buf.getvalue().partition(b"To fix")[2]
         assert b"ChatGPT plan: not used" in buf.getvalue()
 
 

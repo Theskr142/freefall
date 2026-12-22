@@ -8,6 +8,7 @@ from freefall import cli
 from freefall.config import Config
 from freefall.providers import gemini
 from freefall.providers.base import ProviderError
+from freefall.types import DisplayGeometry
 
 
 @pytest.fixture
@@ -24,7 +25,8 @@ def doctor(monkeypatch, capsys):
 
     from freefall.capture import displays
 
-    monkeypatch.setattr(displays, "list_displays", lambda: [])
+    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
+    monkeypatch.setattr(displays, "list_displays", lambda: [DisplayGeometry(1, 0, 0, 1280, 720)])
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
 
     def run(*args, parts=None, provider="gemini:selected", fail=False):
