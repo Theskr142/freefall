@@ -23,10 +23,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    IsWindow, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageCallbackW,
-    SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    GUITHREADINFO, GW_CHILD, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow,
+    GetWindowThreadProcessId, IsWindow, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageCallbackW, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 
 use super::{ax, monitor, probe};
@@ -70,23 +70,54 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         .ok_or("off_target_window")?;
     // A Store app's input thread is its CoreWindow's, not the frame host's.
     let top = probe::hwnd(probe::owner_of(top).1);
-    // SAFETY: plain queries on a window of the target.
-    unsafe {
-        let thread = GetWindowThreadProcessId(top, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
-        } else {
-            [0; 3]
-        };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
-        if !owned_by(h, target) {
-            return Err("off_target_window".into());
+    let h = probe::hwnd(winlist::first_window(&keyboard_of(top), top.0 as isize));
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
+    }
+    Ok(h)
+}
+
+/// The focused control, the caret's window and the active window of the thread
+/// `h` belongs to; 0 for each one Windows does not report.
+fn keyboard_of(h: HWND) -> [isize; 3] {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries with a valid out pointer.
+    let read = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) };
+    match read {
+        Ok(()) => [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize),
+        Err(_) => [0; 3],
+    }
+}
+
+/// No text field of the app has the keyboard, and the window throws text away.
+const NO_TEXT_FIELD: &str = "no_text_field";
+
+/// Text sent to `h` arrives: its app has the keyboard in a control, or it is a
+/// window that takes text all the same.
+fn takes_text(h: HWND) -> bool {
+    let [focus, caret, _] = keyboard_of(h);
+    // SAFETY: a plain query; an error for a stale handle or no child.
+    let has_children = || unsafe { GetWindow(h, GW_CHILD) }.is_ok_and(|c| !c.is_invalid());
+    focus != 0 || caret != 0 || winlist::takes_text_unfocused(&probe::class_name(h), has_children())
+}
+
+/// The control the text of this line goes to. A click or press just before
+/// may still be putting the keyboard there, so the app gets a moment.
+fn text_goes_to(target: TargetBinding, t: &mut Typist, go_on: &GoOn) -> Result<HWND, String> {
+    let start = Instant::now();
+    loop {
+        let h = t.ready(&mut || focus_window(target), go_on)?;
+        if takes_text(h) {
+            return Ok(h);
         }
-        Ok(h)
+        if start.elapsed() > AFTER_CLICK {
+            return Err(NO_TEXT_FIELD.into());
+        }
+        std::thread::sleep(TAKE);
+        go_on()?;
     }
 }
 
@@ -105,6 +136,9 @@ const BUSY: Duration = Duration::from_secs(1);
 const BUSY_LINE: Duration = Duration::from_secs(10);
 /// Windows itself calls an app that does not answer this long "Not Responding".
 const FROZEN: Duration = Duration::from_secs(5);
+
+/// How long an app gets after a click or press to put the keyboard in a control.
+const AFTER_CLICK: Duration = Duration::from_millis(500);
 
 const NOT_RESPONDING: &str = "app_not_responding: the app does not answer";
 
@@ -314,6 +348,10 @@ fn background(events: &[PlannedEvent], target: TargetBinding, t: &mut Typist) ->
     };
     let mut focus: Option<HWND> = None;
     t.waited = Duration::ZERO;
+    if events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
+        // Before the first character, so a refusal means that nothing was typed.
+        focus = Some(text_goes_to(target, t, &go_on)?);
+    }
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {

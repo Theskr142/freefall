@@ -497,6 +497,10 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
     "background_click": "this app does not take that click or scroll by position in Background mode, so nothing "
     "changed. Use press #N or type #N with an element listed this turn, or say so with say.",
+    # Windows: with another app in front, most apps drop text unless a field was clicked.
+    "no_text_field": "no text field of this app has the keyboard, so nothing was typed. If the field is listed, use "
+    "type #N. If not, click in the field first, then type. If you just did that, this app takes text only with "
+    "type #N; if no field is listed, tell the user with say.",
     # Windows, Background mode: refused before anything was sent to the app.
     "value_refused": "that control did not take the value and still shows the old one. Write a plain number in its "
     "range, or click it by its position and use the arrow keys.",

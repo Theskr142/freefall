@@ -150,6 +150,7 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
         "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode",
         # A click by position in an app that ignores mouse messages (Settings on Windows).
         "background_click: this app ignores mouse messages in Background mode and there is no control at that point",
+        "no_text_field",  # another app is in front and no field of this one was clicked
     ],
 )
 def test_background_refusals_reach_the_planner_with_their_reason(monkeypatch, refusal):
