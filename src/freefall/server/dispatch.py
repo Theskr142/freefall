@@ -11,6 +11,7 @@ from PIL import Image
 from .. import draw, guide_open
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
+from ..audio.answer import question_kind
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
@@ -178,15 +179,21 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        summary = what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else "")
+        s.question = (key, question_kind(summary, verdict.reason))
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=summary,
+                countdown_s=60,
+            )
+        finally:
+            s.question = None
+            s.close_ear()
         await s.label("Working")
         return approved is True
 

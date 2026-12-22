@@ -19,6 +19,7 @@ from .. import draw, guide_open, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.answer import HINTS, AnswerEar
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
@@ -317,6 +318,11 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # The question that waits for the user, (confirm_id, its kind), and what
+        # hears a spoken answer to it (hear_answer).
+        self.question = None
+        self.ear = self.ear_task = None
+        self.ear_open = False  # the microphone is open for a question, not for push to talk
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -537,6 +543,12 @@ class Session:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
             return
+        if kind == 2 and self.ear_open:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            if self.ear is not None:
+                self.ear.feed(payload)
+            return
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
@@ -614,6 +626,54 @@ class Session:
         if self.early is not None:
             self.early.cancel()
             self.early = None
+
+    async def hear_answer(self, key):
+        """The client has read the question `key` out and opened the microphone
+        for its answer (confirm.listen, capability voice.answer). Until its
+        input.audio.end the sound belongs to the question: written down on this
+        computer or not at all, and never push to talk."""
+        if "voice.answer" not in self.capabilities:
+            raise ValueError("confirm.listen needs the voice.answer capability")
+        self.close_ear()
+        self.drop_audio()
+        self.ear_open = True
+        if self.question is None or self.question[0] != key or self.live is not None:
+            return  # it closed meanwhile: what the microphone still sends is dropped
+        local = voice_stays_local(self.cfg) or split_spec(self.cfg.stt)[0] == "fake"
+        spec = self.cfg.stt if local else local_speech.downloaded()
+        if spec is None:
+            # Not a say: the client would read it out and ask to be heard again.
+            await self.emit(
+                "error", code="voice_answer", message="There is no speech model on this computer. Type the answer."
+            )
+            return
+
+        async def transcribe(pcm):
+            try:
+                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+            except Exception as exc:
+                self.last_error = f"spoken answer: {type(exc).__name__}: {exc}"[:300]
+                return ""
+
+        self.ear = AnswerEar(transcribe, self.question[1])
+        self.ear_task = asyncio.create_task(self.take_answer(key, self.ear))
+
+    async def take_answer(self, key, ear):
+        answer = await ear.answer()
+        # Closed first: a stop below must not cancel itself, and after a hint the
+        # client opens the microphone again once it has read the hint out.
+        self.ear = self.ear_task = None
+        if answer == "hint":
+            await self.emit("say", text=HINTS[ear.kind])
+            return
+        self.resolve(key, answer == "yes")
+        if answer == "stop":
+            await self.stop()
+
+    def close_ear(self):
+        task, self.ear, self.ear_task = self.ear_task, None, None
+        if task is not None:
+            task.cancel()
 
     def feed_early(self, payload):
         if self.early is None:
@@ -777,7 +837,13 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "confirm.listen":
+                await self.hear_answer(d["confirm_id"])
             case "input.audio.end":
+                if self.ear_open:
+                    self.ear_open = False
+                    self.close_ear()
+                    return
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()

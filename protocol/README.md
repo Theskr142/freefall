@@ -58,6 +58,13 @@ on one side and not here fails the tests.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
+- A client may take a spoken answer to `confirm.request` (capability
+  `voice.answer`): read the question out, wait 300 ms, open the microphone and
+  send `confirm.listen`, then the audio. The brain finds a clear yes, no or
+  stop and closes the question itself. A `say` meanwhile: read it out with the
+  microphone closed (`input.audio.end`), then listen again. Close the
+  microphone when the question closes, and for good after the error
+  `voice_answer`: there is no speech model here, so the answer is typed.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
