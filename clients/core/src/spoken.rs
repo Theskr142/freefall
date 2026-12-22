@@ -201,9 +201,8 @@ fn readable(text: &str) -> bool {
 /// A name that is read in full, and that cannot sound like the end of the
 /// question ("Cancel. Okay? Now").
 fn is_name(name: &str) -> bool {
-    let mut words = name.split_whitespace().rev();
-    let last = words.next().is_some();
-    last && readable(name) && !words.any(|w| w.contains(['.', '?', '!']))
+    let mut before_the_last = name.split_whitespace().rev().skip(1);
+    has_words(name) && !before_the_last.any(|w| w.contains(['.', '?', '!']))
 }
 
 fn is_browser(app: &str) -> bool {
@@ -215,10 +214,9 @@ fn is_browser(app: &str) -> bool {
         .any(|w| BROWSERS.contains(&w))
 }
 
-/// Words that sound like something: "..." does not.
+/// Words that sound like something: "...", an icon or an emoji alone may not.
 fn has_words(text: &str) -> bool {
-    let emoji = |c: char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
-    readable(text) && text.chars().any(|c| c.is_alphanumeric() || emoji(c))
+    readable(text) && text.chars().any(char::is_alphanumeric)
 }
 
 fn said(text: &str, app: &str, goes_ahead: bool) -> Option<String> {
@@ -559,7 +557,7 @@ mod tests {
             "Save As...",
             "Delete 3 files?",
             "v1.2",
-            "👍",
+            "Send 👍",
         ] {
             assert!(line(&press(name), "Paint.NET", false).contains(name), "{name}");
         }
@@ -570,6 +568,10 @@ mod tests {
             "发送",
             "OK שלח",
             "Cancel in Outlook. Okay? Now",
+            "\u{2715}",
+            "\u{e10f}",
+            "👍",
+            "...",
         ] {
             assert_eq!(line(&press(name), "Outlook", false), ON_SCREEN, "{name}");
             assert_eq!(line(&press("Send"), name, false), ON_SCREEN, "{name}");
@@ -577,10 +579,10 @@ mod tests {
             assert_eq!(line(&dialog, "Outlook", false), ON_SCREEN, "{name}");
             assert_eq!(line(&send(name, "hi"), "Slack", true), ON_SCREEN, "{name}");
         }
-        for words in ["ok", "On my way. Two minutes!", "👍", "ça va"] {
+        for words in ["ok", "On my way. Two minutes!", "ok 👍", "ça va"] {
             assert!(line(&send("Sarah", words), "Slack", true).contains(words), "{words}");
         }
-        for words in ["ok לא", "...", "?", "没问题", "a: \"b"] {
+        for words in ["ok לא", "...", "?", "👍", "没问题", "a: \"b"] {
             assert_eq!(line(&send("Sarah", words), "Slack", true), ON_SCREEN, "{words}");
             assert_eq!(line(&send("Sarah", words), "Slack", false), ON_SCREEN, "{words}");
         }
