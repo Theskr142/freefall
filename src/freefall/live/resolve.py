@@ -67,6 +67,8 @@ SHORT_ROLES = {
     "text": "AXStaticText",
     "image": "AXImage",
 }
+# What takes text by its number, as the clients call it.
+TEXT_INPUTS = TEXT_ROLES | {"field", "combobox", "document"}
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -531,9 +533,10 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 1.5, fields: bool = False) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        then the grounder. `fields`: text fields only, and no guess, since
+        text in the wrong field is worse than none."""
         # Only a genuinely blank description can skip all tiers. A symbol
         # or a name outside the tokenizer's vocabulary can still be visible.
         if not target.strip():
@@ -549,6 +552,8 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
+            if fields:  # not the label or the button of the same name
+                cands = [c for c in cands if c.get("role") in TEXT_INPUTS]
             m = match_ax(target, cands)
             if m:
                 c, s = m
@@ -558,6 +563,9 @@ class Resolver:
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
+        if fields:
+            self.stats["miss"] += 1
+            return None
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
