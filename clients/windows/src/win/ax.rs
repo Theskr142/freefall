@@ -505,7 +505,12 @@ impl Accessibility for WinAx {
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         let mut frozen = Vec::new();
-        for hwnd in winlist::ax_windows(&classes) {
+        let read = winlist::ax_windows(&classes);
+        let mut placed = winlist::paint_order(&windows, target);
+        placed.reverse();
+        placed.retain(|(h, _)| read.contains(h));
+        let others = probe::other_windows(&placed, region);
+        for hwnd in read {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -536,6 +541,7 @@ impl Accessibility for WinAx {
                 // SAFETY: a window handle of the target; GetWindow only reads it.
                 e.owned = unsafe { GetWindow(probe::hwnd(hwnd), GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
                 map_rects(&mut e, region, frame);
+                e.other_window = others.iter().find(|(h, _)| *h == hwnd).map(|(_, title)| title.clone());
                 self.last.push(e);
             }
         }

@@ -313,6 +313,10 @@ pub struct AxElement {
     /// it. For the client's own check before it acts: never on the wire.
     #[serde(skip)]
     pub window: Option<i64>,
+    /// Title of the app's window the element sits in, when that is not the
+    /// window in front; the window in front is listed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_window: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,

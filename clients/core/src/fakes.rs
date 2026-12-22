@@ -90,6 +90,8 @@ pub struct FakeAccessibility {
     pub cut_short: Rc<Cell<bool>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
+    /// The `other_window` of what was acted on.
+    pub acted_windows: Rc<RefCell<Vec<Option<String>>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     /// The app is frozen.
     pub frozen: Rc<RefCell<bool>>,
@@ -109,6 +111,7 @@ impl Accessibility for FakeAccessibility {
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
+        self.acted_windows.borrow_mut().push(element.other_window.clone());
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -211,6 +214,7 @@ pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub cut_short: Rc<Cell<bool>>,
+    pub acted_windows: Rc<RefCell<Vec<Option<String>>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub frozen: Rc<RefCell<bool>>,
@@ -246,6 +250,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tree: ax.tree.clone(),
         cut_short: ax.cut_short.clone(),
         acted: ax.acted.clone(),
+        acted_windows: ax.acted_windows.clone(),
         ax_reads: ax.reads.clone(),
         frozen: ax.frozen.clone(),
         posted: input.posted.clone(),

@@ -175,16 +175,23 @@ def element_dialog(el: dict) -> str:
     return d.strip() if isinstance(d, str) else ""
 
 
+def element_window(el: dict) -> str:
+    """`in another window "Ann - Chat"` for an element that is not in the
+    app's window in front, or ""."""
+    w = el.get("other_window")
+    return f"in another window {quote(w.strip()[:60])}" if isinstance(w, str) and w.strip() else ""
+
+
 def command_element(cmd: "Command") -> dict | None:
     return cmd.args.get("element") if cmd.verb in ELEMENT_REF_VERBS else None
 
 
 def element_text(cmd: "Command") -> str:
     """What an element id stands for: `button "Send"` (name capped at 80
-    characters), or "" for other commands. Role and name come from the
-    target app, so callers treat this as untrusted app text."""
+    characters), or "" for other commands. Role, name and window title come
+    from the target app, so callers treat this as untrusted app text."""
     el = command_element(cmd)
-    return element_describe(el) if el else ""
+    return f"{element_describe(el)} {element_window(el)}".rstrip() if el else ""
 
 
 def describe_command(cmd: "Command") -> str:

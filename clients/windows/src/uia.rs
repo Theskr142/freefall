@@ -298,6 +298,9 @@ pub struct UiaElement {
     pub top_level: bool,
     /// The top-level window has an owner window (GW_OWNER).
     pub owned: bool,
+    /// On the root of a window that is not the app's window in front
+    /// (`winlist::other_windows`): its title.
+    pub other_window: Option<String>,
     pub children: Vec<UiaElement>,
 }
 
@@ -452,6 +455,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         dialog: !e.is_password && is_dialog(e),
         layer: layer(e).map(str::to_string),
         window: (e.top_window != 0).then_some(e.top_window as i64),
+        other_window: e.other_window.clone(),
         children: if e.is_password {
             Vec::new()
         } else {

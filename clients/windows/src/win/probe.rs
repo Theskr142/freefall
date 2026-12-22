@@ -18,8 +18,9 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -123,8 +124,30 @@ pub fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// A window's title (only read to list the windows `--private NAME`
-/// considered when none matched).
+/// The titles of the app's windows that are not the one in front, from its
+/// windows topmost first (`winlist::other_windows`)
+/// and where they are; `region` is what the picture shows.
+pub fn other_windows(hwnds: &[(isize, [f64; 4])], region: [f64; 4]) -> Vec<(isize, String)> {
+    let windows: Vec<winlist::AppWindow> = hwnds
+        .iter()
+        // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
+        .map(|&(h, rect)| unsafe {
+            winlist::AppWindow {
+                hwnd: h,
+                owner: GetWindow(hwnd(h), GW_OWNER).map_or(0, |o| o.0 as isize),
+                title: title(h),
+                always_on_top: GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0,
+                rect,
+            }
+        })
+        .collect();
+    // SAFETY: no arguments; null when no window is in front.
+    let others = winlist::other_windows(&windows, unsafe { GetForegroundWindow() }.0 as isize, region);
+    others.into_iter().map(|h| (h, title(h))).collect()
+}
+
+/// A window's title: for the element table, and for the windows `--private
+/// NAME` considered when none matched.
 pub fn title(raw: isize) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: buf is a valid out buffer; a stale handle yields 0 characters.

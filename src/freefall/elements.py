@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from .commands import element_name, element_role, quote
+from .commands import element_name, element_role, element_window, quote
 
 MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
@@ -31,7 +31,9 @@ PROMPT_VALUE_CHARS = 60
 # help: the AX help text (tooltip); ancestor: the nearest named ancestor of an
 # element without a name of its own; dialog: the title and text of the dialog,
 # sheet or alert around it. The safety gate reads all three.
-TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog")
+# other_window: the title of the app's window it sits in, when that is not the
+# window in front. Two chats of one app have the same fields and buttons.
+TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog", "other_window")
 # layer: the open menu, popover, sheet or dialog an element sits in. The
 # client lists those elements first; the prompt marks them, so the model
 # targets what is on top instead of a control behind it with the same name.
@@ -125,6 +127,8 @@ class ElementTable:
                 line += " (disabled)"
             if el.get("layer"):
                 line += f" (in open {el['layer']})"
+            if window := element_window(el):
+                line += f" ({window})"
             out.append(f"{line} @{cx},{cy}")
         return out
 

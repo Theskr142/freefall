@@ -135,6 +135,56 @@ pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
         .collect()
 }
 
+/// A window of the target as `other_windows` needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppWindow {
+    pub hwnd: isize,
+    /// GetWindow(GW_OWNER), 0 for none: a dialog, menu or palette has one.
+    pub owner: isize,
+    /// GetWindowTextW.
+    pub title: String,
+    /// WS_EX_TOPMOST: over the others whether it is used or not.
+    pub always_on_top: bool,
+    /// `[left, top, width, height]` in screen pixels.
+    pub rect: [f64; 4],
+}
+
+/// The windows of an app that are not its window in front, nor a dialog, menu
+/// or palette of that one, from its windows topmost first. Two chats of one
+/// app look alike in the element table, so the ones from here carry their
+/// window's title. The front one is the window with the keyboard
+/// (`foreground`), or the topmost when the app is in the background. A window
+/// without a title (a menu, a tooltip) is never named, and one on another
+/// screen, outside the picture of `region`, does not count.
+pub fn other_windows(windows: &[AppWindow], foreground: isize, region: [f64; 4]) -> Vec<isize> {
+    let meets = |a: f64, len: f64, b: f64, blen: f64| a < b + blen && b < a + len;
+    let shown = |w: &&AppWindow| {
+        meets(w.rect[0], w.rect[2], region[0], region[2]) && meets(w.rect[1], w.rect[3], region[1], region[3])
+    };
+    let windows: Vec<&AppWindow> = windows.iter().filter(shown).collect();
+    // The window a dialog or menu belongs to. An owner that is not on screen
+    // (some apps have a hidden one for all their windows) does not count.
+    let main = |hwnd: isize| {
+        let mut at = windows.iter().find(|w| w.hwnd == hwnd)?;
+        for _ in 0..windows.len() {
+            match windows.iter().find(|w| w.hwnd == at.owner) {
+                Some(owner) => at = owner,
+                None => break,
+            }
+        }
+        Some(at).filter(|w| !w.title.trim().is_empty())
+    };
+    let mains = || windows.iter().filter_map(|w| main(w.hwnd));
+    let Some(front) = main(foreground)
+        .or_else(|| mains().find(|w| !w.always_on_top))
+        .or_else(|| mains().next())
+    else {
+        return Vec::new();
+    };
+    let other = |w: &&&AppWindow| main(w.hwnd).is_some_and(|m| m.hwnd != front.hwnd);
+    windows.iter().filter(other).map(|w| w.hwnd).collect()
+}
+
 /// The image path names the Store frame host (any folder, any case).
 pub fn is_frame_host_image(image_path: &str) -> bool {
     image_path
@@ -580,6 +630,48 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_windows_that_are_not_in_front_are_told_apart() {
+        let w = |hwnd, owner, title: &str| AppWindow {
+            hwnd,
+            owner,
+            title: title.into(),
+            always_on_top: false,
+            rect: [0.0, 0.0, 400.0, 300.0],
+        };
+        let other_windows = |all: &[AppWindow], front| other_windows(all, front, [0.0, 0.0, 1920.0, 1080.0]);
+        let (ben, ann) = (w(1, 0, "Ben - Chat"), w(2, 0, "Ann - Chat"));
+        let two = [ben.clone(), ann.clone()];
+        assert_eq!(other_windows(&two, 0), [2], "in the background the topmost is in front");
+        assert_eq!(other_windows(&two, 99), [2], "another app has the keyboard");
+        assert_eq!(other_windows(&two, 2), [1], "the one with the keyboard is in front");
+        assert!(other_windows(&two[..1], 0).is_empty());
+        assert!(other_windows(&[], 0).is_empty());
+
+        // A dialog and its menu belong to the window that opened them.
+        let (ask, menu) = (w(3, 1, "Delete chat?"), w(4, 3, ""));
+        let open = [menu.clone(), ask.clone(), ben.clone(), ann.clone()];
+        assert_eq!(other_windows(&open, 3), [2]);
+        assert_eq!(other_windows(&open, 2), [4, 3, 1]);
+        // A menu nobody owns is neither in front nor another window.
+        assert_eq!(other_windows(&[w(4, 0, ""), ben.clone(), ann.clone()], 0), [2]);
+        // An owner that is not on screen does not join its windows.
+        assert_eq!(other_windows(&[w(1, 7, "Ben"), w(2, 7, "Ann")], 0), [2]);
+        // A small window that always floats on top is not the one in use.
+        let mut call = w(5, 0, "Call");
+        call.always_on_top = true;
+        assert_eq!(other_windows(&[call.clone(), ben.clone()], 0), [5]);
+        assert_eq!(other_windows(&[call.clone(), ben], 5), [1]);
+        assert!(other_windows(&[call], 0).is_empty());
+        // The one with the keyboard is on the second screen, out of the picture.
+        let mut away = w(6, 0, "Notes");
+        away.rect[0] = 1920.0;
+        assert!(other_windows(&[away.clone(), ann.clone()], 6).is_empty());
+        assert_eq!(other_windows(&[away, ann.clone(), w(1, 0, "Ben - Chat")], 6), [1]);
+        // Owners in a circle end.
+        assert!(other_windows(&[w(1, 2, "a"), w(2, 1, "b")], 1).len() < 2);
     }
 
     #[test]

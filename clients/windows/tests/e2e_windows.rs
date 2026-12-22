@@ -750,6 +750,49 @@ fn a_slider_goes_to_the_typed_number() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// Two chats of one app, one exactly behind the other: the element table says
+/// which one is not in front, and a press goes to the window it was listed in.
+#[test]
+fn two_windows_of_one_app_are_told_apart() {
+    if !enabled() {
+        return;
+    }
+    const FORMS: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+        $made = foreach ($n in 'Ann','Ben') { $f = New-Object Windows.Forms.Form; $f.Text = $n + ' - Chat'; \
+            $f.StartPosition = 'Manual'; $b = New-Object Windows.Forms.Button; $b.Text = 'Send'; \
+            $b.Add_Click({ [Console]::Out.WriteLine($this.FindForm().Text) }); $f.Controls.Add($b); $f }; \
+        $made[1].Add_Shown({ $this.Activate(); [Console]::Out.WriteLine('ready') }); \
+        $made[0].Show(); [Windows.Forms.Application]::Run($made[1])";
+    win::init().unwrap();
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", FORMS])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    let pid = child.id();
+    let _forms = Proc(child);
+    assert_eq!(out.recv_timeout(Duration::from_secs(120)).as_deref(), Ok("ready"));
+    std::thread::sleep(Duration::from_millis(500));
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+    let screen = b.capture.display_bounds(1).unwrap();
+    let size = [screen[2] as u32, screen[3] as u32];
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let send: Vec<_> = table.iter().filter(|e| e.title.as_deref() == Some("Send")).collect();
+    let windows: Vec<_> = send.iter().map(|e| e.other_window.as_deref()).collect();
+    assert_eq!(windows, [None, Some("Ann - Chat")], "{table:?}");
+    for (button, window) in [(send[1], "Ann - Chat"), (send[0], "Ben - Chat")] {
+        b.ax.act(target, button, &AxAction::Press).unwrap();
+        assert_eq!(out.recv_timeout(Duration::from_secs(20)).as_deref(), Ok(window));
+    }
+}
+
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {

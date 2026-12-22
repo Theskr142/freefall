@@ -257,6 +257,9 @@ pub struct AxNode {
     pub layer: Option<String>,
     /// The top-level window this node was read from; None when unknown.
     pub window: Option<i64>,
+    /// On the root of a window that is not the app's window in front: its
+    /// title, for every element under it.
+    pub other_window: Option<String>,
     pub children: Vec<AxNode>,
 }
 
@@ -313,11 +316,12 @@ const CONTROLS: [&str; 13] = [
 const CONTENT: [&str; 2] = ["text", "image"];
 
 /// List controls in open dialogs and menus first. Within each group list
-/// enabled controls, disabled controls, then text and images in reading order.
+/// enabled controls, disabled controls, then text and images in reading order,
+/// and the window in front before the app's other windows.
 /// Keep at most 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>)>;
+    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>, Option<&'a str>)>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
@@ -327,6 +331,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         frame: [u32; 2],
         dialog: Option<&str>,
         layer: Option<&'a str>,
+        window: Option<&'a str>,
         out: &mut Found<'a>,
     ) {
         if n.secure || n.owner != Some(binding) {
@@ -343,24 +348,25 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         };
         let layer = n.layer.as_deref().or(layer);
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), layer));
+            out.push((g, n, dialog.map(str::to_string), layer, window));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
         for c in &n.children {
-            walk(c, binding, frame, inner, layer, out);
+            walk(c, binding, frame, inner, layer, window, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, None, &mut found);
+        walk(r, binding, frame, None, None, r.other_window.as_deref(), &mut found);
     }
-    found.sort_by_key(|(g, n, _, layer)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
+    found
+        .sort_by_key(|(g, n, _, layer, window)| (layer.is_none(), *g == 2, window.is_some(), *g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, layer))| AxElement {
+        .map(|(i, (_, n, dialog, layer, window))| AxElement {
             n: Some(i as u32 + 1),
             role: n.role.clone(),
             title: n.title.clone(),
@@ -372,6 +378,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             dialog,
             layer: layer.map(str::to_string),
             window: n.window,
+            other_window: window.map(str::to_string),
             x: n.rect[0],
             y: n.rect[1],
             w: n.rect[2],
@@ -575,6 +582,41 @@ mod tests {
             "omitted outside"
         );
         assert_eq!(serde_json::to_value(ok).unwrap()["dialog"], text);
+    }
+
+    #[test]
+    fn the_window_in_front_is_listed_first_and_the_other_ones_are_named() {
+        let chat = |title: &str, other: bool, y: i64| AxNode {
+            other_window: other.then(|| title.to_string()),
+            children: vec![
+                node("text", title, APP, [10, y, 90, 20]),
+                node("button", "Send", APP, [300, y + 40, 50, 20]),
+            ],
+            ..node("window", title, APP, [0, y, 400, 300])
+        };
+        let rows = |roots: &[AxNode]| {
+            let (table, _) = element_table(roots, APP, [1000, 800]);
+            let row = |e: AxElement| (e.title.unwrap(), e.other_window, e.y);
+            table.into_iter().map(row).collect::<Vec<_>>()
+        };
+        let ann = || Some("Ann - Chat".to_string());
+        // Ann's window is higher on the screen, but Ben's is in front.
+        assert_eq!(
+            rows(&[chat("Ben - Chat", false, 100), chat("Ann - Chat", true, 0)]),
+            vec![
+                ("Send".into(), None, 140),
+                ("Send".into(), ann(), 40),
+                ("Ben - Chat".into(), None, 100),
+                ("Ann - Chat".into(), ann(), 0),
+            ]
+        );
+        // The window in front has not filled in its controls yet.
+        let empty = node("window", "Ben - Chat", APP, [0, 100, 400, 300]);
+        let (table, _) = element_table(&[empty, chat("Ann - Chat", true, 0)], APP, [1000, 800]);
+        assert_eq!((table.len(), table[0].other_window.clone()), (2, ann()));
+        let one = element_table(&[chat("Ben - Chat", false, 0)], APP, [1000, 800]).0;
+        let wire = serde_json::to_value(&one[0]).unwrap();
+        assert!(wire.get("other_window").is_none(), "one window: as before");
     }
 
     #[test]

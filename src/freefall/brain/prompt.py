@@ -224,6 +224,7 @@ type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
+- Elements marked (in another window "title") are not in the window in front, which is listed first. Use one only when the task is about that window: the window in front can have the same field or button. When what you need in the window in front is not listed yet, wait, or use coordinates.
 - Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
 """
 
@@ -305,6 +306,7 @@ GUIDE_ELEMENT_PROMPT = """
 Element ids (this turn lists the app's accessibility elements as #N):
 point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
 - An element marked (in open menu), (in open popover), (in open sheet) or (in open dialog) is on top: point at it rather than a control with the same name behind it.
+- An element marked (in another window "title") is not in the window in front, which can have one with the same name.
 """
 
 GUIDE_ELEMENT_PROMPT_WORDS = """

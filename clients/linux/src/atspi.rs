@@ -111,6 +111,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
         layer: None,
         window: None,
+        other_window: None, // AT-SPI does not say which window is in front
         children: if secure {
             Vec::new()
         } else {
