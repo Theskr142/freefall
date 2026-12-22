@@ -228,7 +228,17 @@ unsafe fn set_range(e: &IUIAutomationElement, to: f64, slider: bool) -> Result<(
             return Err(format!("value_refused: this slider goes from {low} to {high}"));
         }
         let before = value()?;
-        range.SetValue(to).map_err(err("act"))?;
+        // A number box as text, when it takes text: Firefox sets the number and
+        // does not tell its page.
+        let text = e
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .filter(|p| !slider && p.CurrentIsReadOnly().is_ok_and(|r| !r.as_bool()));
+        match text {
+            Some(p) => p.SetValue(&BSTR::from(to.to_string())),
+            None => range.SetValue(to),
+        }
+        .map_err(err("act"))?;
         // Set all the same: an empty number box says 0 too.
         if before == to {
             return Ok(());
