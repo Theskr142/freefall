@@ -177,6 +177,8 @@ pub struct Client<T: Transport> {
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
+    /// The last table named only a part of the app's controls.
+    list_cut: bool,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -238,6 +240,7 @@ impl<T: Transport> Client<T> {
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
+            list_cut: false,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -595,6 +598,12 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
+        // A read that stopped early lists a part too: the planner and a saved
+        // routine must not take it for all there is. Say so when that changes.
+        let truncated = truncated || self.b.ax.cut_short();
+        if std::mem::replace(&mut self.list_cut, truncated) != truncated {
+            self.last_table = None;
+        }
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
