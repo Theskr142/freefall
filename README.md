@@ -479,6 +479,8 @@ point X Y ["label"] | point #N ["label"]                     (Guide mode: show, 
 circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the overlay)
 ```
 
+In quoted `type` text, `\n` inserts a newline, `\t` a tab and `\\` a literal backslash. For example, `type "C:\\new\\test.txt"` types `C:\new\test.txt`. Live passes these lines as JSON strings, so each backslash in the command is escaped again in JSON.
+
 **Instant commands.** These requests skip the model: the brain matches them first and sends the lines above through the same safety gate and mode.
 
 | Say or type | Runs |
