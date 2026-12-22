@@ -131,7 +131,8 @@ I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
 sign-in only the icon appears; click it for the task window. While that
 window is closed, a notice from the icon says when to speak, and when a
-request ends or cannot start, never what the answer was. Uninstalling
+request ends or cannot start, never what the answer was. An update installed
+while the tray runs closes it and brings its icon back. Uninstalling
 Freefall takes it away for the user who uninstalls. Plain Win32 through
 the pinned `windows` crate; decisions in `src/tray.rs`. From a source
 checkout, set `FREEFALL_PYTHON` to a Python with the brain installed

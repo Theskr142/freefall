@@ -57,6 +57,9 @@ mod app {
     use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Recovery::{
+        RESTART_NO_CRASH, RESTART_NO_HANG, RESTART_NO_REBOOT, RegisterApplicationRestart,
+    };
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
         RegGetValueW, RegSetKeyValueW,
@@ -1766,6 +1769,13 @@ mod app {
             let settings =
                 top_window(w!("FreefallTray"), w!("Freefall settings"), 560, 370).map_err(|e| e.to_string())?;
             build_settings(settings);
+            // An update closes the tray (`session_end`). Windows Installer
+            // then starts it again with this argument, so the icon comes back
+            // without a window. Only after an update: "Start when I sign in"
+            // stays the user's choice. Without it the user starts it as before.
+            let quietly = wide(t::AT_SIGN_IN);
+            let only_updates = RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT;
+            let _ = RegisterApplicationRestart(PCWSTR(quietly.as_ptr()), only_updates);
 
             TRAY_ICON.store(icon.0 as isize, std::sync::atomic::Ordering::Relaxed);
             // Just after sign-in the notification area may not take the icon
