@@ -195,6 +195,32 @@ pub fn typed_key(vk: u16, scan: u32) -> [(u32, usize, isize); 3] {
     ]
 }
 
+/// Firefox and Thunderbird act on a key by themselves when its character is not
+/// the next message, and then act again when the character comes: one Return
+/// pressed two buttons.
+pub fn wants_character_at_once(class: &str) -> bool {
+    class.starts_with("Mozilla")
+}
+
+/// The messages (msg, wParam, lParam) of a key that goes down in such a window,
+/// or None for a key without a character. An app makes the character of a posted
+/// key when it takes the key, behind everything already waiting, the release
+/// too. So the character is posted here, right behind the key, and the key
+/// carries the "released" bit, which keeps the app from making a second one.
+pub fn key_with_character(vk: u16, scan: u32) -> Option<[(u32, usize, isize); 2]> {
+    let unit = match vk {
+        // Backspace, Tab, Return, Escape, Space and digits have the code of their character.
+        0x08 | keys::VK_TAB | keys::VK_RETURN | 0x1B | 0x20 | 0x30..=0x39 => vk,
+        0x41..=0x5A => vk + 0x20,
+        _ => return None,
+    };
+    let down = key_lparam(WM_KEYDOWN, scan, false);
+    Some([
+        (WM_KEYDOWN, vk as usize, down | i32::MIN as isize),
+        (WM_CHAR, unit as usize, down),
+    ])
+}
+
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
 /// for key up the previous-state and transition bits.
 pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
@@ -216,6 +242,38 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firefox_gets_the_character_of_a_key_right_behind_it() {
+        assert!(wants_character_at_once("MozillaWindowClass"));
+        assert!(!wants_character_at_once("Chrome_RenderWidgetHostHWND"));
+        assert_eq!(
+            key_with_character(keys::VK_RETURN, 0x1C),
+            Some([
+                // Bit 31, "released": TranslateMessage makes no character.
+                (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize),
+                (WM_CHAR, '\r' as usize, 0x001C_0001),
+            ])
+        );
+        for (key, unit) in [
+            ("a", 'a'),
+            ("7", '7'),
+            ("space", ' '),
+            ("delete", '\x08'),
+            ("esc", '\x1b'),
+        ] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_with_character(vk, 1).unwrap()[1].1, unit as usize, "{key}");
+        }
+        for key in ["down", "f5", "home", "forwarddelete"] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_with_character(vk, 1), None, "{key}");
+        }
+    }
 
     #[test]
     fn a_click_is_down_and_up_at_the_planned_point() {

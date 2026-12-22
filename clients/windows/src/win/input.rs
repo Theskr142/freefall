@@ -91,6 +91,12 @@ fn post_typed(h: HWND, m: &Msg) -> Result<(), String> {
     let scan = |vk: u16| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
     match *m {
         Msg::Key { msg, vk } => {
+            if msg == background::WM_KEYDOWN
+                && background::wants_character_at_once(&probe::class_name(h))
+                && let Some(both) = background::key_with_character(vk, scan(vk))
+            {
+                return both.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
+            }
             let extended = keys::EXTENDED_VKS.contains(&vk);
             post(h, msg, vk as usize, background::key_lparam(msg, scan(vk), extended))
         }
@@ -346,8 +352,9 @@ mod tests {
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW, IsWindowVisible,
-        MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+        GetMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXT, WNDCLASSW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -446,5 +453,44 @@ mod tests {
                 assert_eq!(arrived(h, 4), lines.concat(), "{name}");
             }
         }
+    }
+
+    unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: the default handling of a window of this thread.
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    /// The key messages a window of this class takes for one Return, in order.
+    fn return_in(class: PCWSTR) -> Vec<u32> {
+        // SAFETY: a window of this thread that is never shown; the class name is static.
+        unsafe {
+            let made = WNDCLASSW {
+                lpfnWndProc: Some(window),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&made), 0);
+            let ex = WINDOW_EX_STYLE(0);
+            let h = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 9, 9, None, None, None, None).unwrap();
+            for msg in [background::WM_KEYDOWN, background::WM_KEYUP] {
+                let vk = keys::VK_RETURN;
+                post_typed(h, &Msg::Key { msg, vk }).unwrap();
+            }
+            let (mut m, mut got) = (MSG::default(), Vec::new());
+            while PeekMessageW(&mut m, Some(h), background::WM_KEYDOWN, background::WM_CHAR, PM_REMOVE).as_bool() {
+                got.push(m.message);
+                let _ = TranslateMessage(&m);
+            }
+            DestroyWindow(h).unwrap();
+            got
+        }
+    }
+
+    #[test]
+    fn one_return_makes_one_character_right_behind_the_key_in_firefox() {
+        use background::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+        assert_eq!(return_in(w!("MozillaWindowClass")), [WM_KEYDOWN, WM_CHAR, WM_KEYUP]);
+        // Elsewhere the app makes it when it takes the key: behind the release.
+        assert_eq!(return_in(w!("SomeOtherApp")), [WM_KEYDOWN, WM_KEYUP, WM_CHAR]);
     }
 }
