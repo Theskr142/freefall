@@ -448,6 +448,13 @@ RECOVERY_HINTS = {
     'press ctrl+a then type #N "the whole new text". Otherwise use single '
     "keys (arrows to move, backspace or delete to remove, then type) or the listed elements; if only a shortcut "
     "will do, say so with say.",
+    # Windows, Background mode: refused before anything was sent to the app.
+    "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
+    "another listed element that leads to the same place, or say so with say.",
+    "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
+    "or say so with say.",
+    "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
+    "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
     # The client will not set a whole text the planner cannot have seen.
     "replace_too_long": "that field holds more text than the screen shows, so it was not replaced and nothing "
     "changed. Click where the change belongs, then use single keys (arrows, backspace, delete) and type, or say "
@@ -479,7 +486,14 @@ def _cmd_serial(cmd_id) -> int:
 # refusals as bad_command, before they had their own codes: the same refusal,
 # nothing posted. Matched by OS and message prefix; any other bad_command stops.
 RELEASED_REFUSALS = {
-    "windows": {"bad_command: shortcuts with modifiers need drive mode on Windows": "background_modifiers"},
+    "windows": {
+        "bad_command: shortcuts with modifiers need drive mode on Windows": "background_modifiers",
+        "bad_command: element has no press action": "element_no_press",
+        "bad_command: the field is read-only": "element_read_only",
+        "bad_command: could not read the current field value": "element_read_only",
+        "bad_command: no point for the click": "background_drag",
+        "bad_command: dragging with a button held": "background_drag",
+    },
     "linux": {
         "bad_command: background mode on Linux acts on elements only": "elements_only",
         "bad_command: the element has no action": "element_no_action",

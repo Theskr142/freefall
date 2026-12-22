@@ -642,8 +642,8 @@ def test_a_released_clients_bad_command_refusal_is_feedback_too(monkeypatch, pla
 @pytest.mark.parametrize(
     ("platform", "error"),
     [
-        ("windows", "bad_command: no point for the click"),
-        ("windows", "bad_command: element has no press action"),
+        ("windows", "bad_command: secure text fields are never read or typed by element"),
+        ("windows", "bad_command: something new"),
         ("linux", "bad_command: the action was refused"),
         ("linux", "bad_command: shortcuts with modifiers need drive mode on Windows"),
     ],
