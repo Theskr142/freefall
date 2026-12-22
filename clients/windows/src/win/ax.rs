@@ -66,6 +66,53 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// The control that had the keyboard at the last look, to tell it from the
+/// one that has it now.
+#[derive(Default)]
+struct KeyboardFocus {
+    /// The id given out, the id the app gave last, and the row it was on.
+    last: Option<(Vec<i32>, Vec<i32>, Option<Row>)>,
+}
+
+/// A row of a list: its control type, its name and where it is on the screen.
+type Row = (i32, String, [i32; 4]);
+
+impl KeyboardFocus {
+    /// The id for the control that has the keyboard now. A list that fills
+    /// itself again gives the same row a new id, so a row of the same kind and
+    /// name in the same place keeps the one it had. The name alone is not
+    /// enough: many programs give all their rows one name. Any control that is
+    /// no `row` goes by its id: two message boxes often share name and place.
+    fn id(&mut self, id: Vec<i32>, row: Option<Row>) -> Vec<i32> {
+        let given = match &self.last {
+            Some((given, last, was)) if *last == id || (row.is_some() && row == *was) => given.clone(),
+            _ => id.clone(),
+        };
+        self.last = Some((given.clone(), id, row));
+        given
+    }
+}
+
+/// `e` as a row with a name, None for any other control.
+unsafe fn row(e: &IUIAutomationElement) -> Option<Row> {
+    use uia::control::{DATA_ITEM, LIST_ITEM, TREE_ITEM};
+    // SAFETY: property reads on a live element.
+    unsafe {
+        let control_type = e.CurrentControlType().ok()?.0;
+        if !matches!(control_type, LIST_ITEM | TREE_ITEM | DATA_ITEM) {
+            return None;
+        }
+        let name = e.CurrentName().ok()?.to_string();
+        let r = e.CurrentBoundingRectangle().ok()?;
+        // A row out of view has no place.
+        (!name.is_empty() && r.right > r.left && r.bottom > r.top).then_some((
+            control_type,
+            name,
+            [r.left, r.top, r.right, r.bottom],
+        ))
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -74,6 +121,7 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    focus: KeyboardFocus,
 }
 
 impl WinAx {
@@ -100,6 +148,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                focus: KeyboardFocus::default(),
             })
         }
     }
@@ -252,7 +301,8 @@ impl Accessibility for WinAx {
             let n = read.ok()? as usize;
             let id = (!native.is_null()).then(|| std::slice::from_raw_parts(native, n).to_vec());
             CoTaskMemFree(Some(native as *const _));
-            id.filter(|id| !id.is_empty())
+            let id = id.filter(|id| !id.is_empty())?;
+            Some(self.focus.id(id, row(&e)))
         }
     }
 
@@ -309,5 +359,33 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uia::control::{LIST_ITEM, TREE_ITEM};
+
+    #[test]
+    fn a_row_keeps_the_keyboard_when_its_list_is_filled_again() {
+        let row = |control_type, name: &str, top| Some((control_type, name.to_owned(), [0, top, 200, top + 20]));
+        let mut focus = KeyboardFocus::default();
+        let ann = focus.id(vec![42, 1], row(LIST_ITEM, "Ann", 0));
+        for (n, what) in [(2, "filled again"), (2, "read twice"), (3, "and once more")] {
+            assert_eq!(focus.id(vec![42, n], row(LIST_ITEM, "Ann", 0)), ann, "{what}");
+        }
+        // Many programs give all their rows the same name.
+        let next = focus.id(vec![42, 4], row(LIST_ITEM, "Ann", 20));
+        assert_ne!(next, ann, "the row below");
+        let bob = focus.id(vec![42, 5], row(LIST_ITEM, "Bob", 20));
+        assert_ne!(bob, next, "another name");
+        assert_ne!(focus.id(vec![42, 6], row(TREE_ITEM, "Bob", 20)), bob, "another kind");
+        // Any other control, and a row without a name or a place: by the id alone.
+        let message = focus.id(vec![42, 7], None);
+        assert_ne!(focus.id(vec![42, 8], None), message, "the box of another chat");
+        // The same id is the same control, wherever it is and whatever it is called.
+        let mail = focus.id(vec![42, 9], row(LIST_ITEM, "1 new", 0));
+        assert_eq!(focus.id(vec![42, 9], row(LIST_ITEM, "2 new", 40)), mail);
     }
 }
