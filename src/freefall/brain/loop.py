@@ -884,8 +884,13 @@ class Brain:
         """A line that did not run (refused, skipped, denied or failed) was
         planned at stream time as if it would: drop the focus it planned."""
         if moves_focus(cmd):
-            self._focus = None
-            self._area.refused()
+            self._forget_focus()
+
+    def _forget_focus(self) -> None:
+        """Lines that were planned did not run, so it is not known where the
+        next key goes."""
+        self._focus = None
+        self._area.refused()
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
@@ -2297,6 +2302,7 @@ class Brain:
                 # The reader can fail or be cancelled before the parent wakes.
                 # Only normal EOF should let queued commands finish.
                 if reader.done() and (reader.cancelled() or reader.exception() is not None):
+                    self._forget_focus()
                     return
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if timing.extra.get("skipped") and self.timings and self.timings[-1] is timing:
@@ -2511,6 +2517,7 @@ class Brain:
                 self.print(f"{label}: {detail[:300]}")
                 self._log(event, error=detail)
             stopped = True
+            self._forget_focus()
             children = [reader, disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()

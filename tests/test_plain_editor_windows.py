@@ -36,6 +36,18 @@ BAR = el(3, "field", "Formula Bar", 44, id="FormulaBar")
 OK = el(4, "button", "OK", 64, dialog="Find what?")
 
 
+class Stalls(FakeProvider):
+    """The first reply is still open when its turn is dropped."""
+
+    async def stream(self, *a, **kw):
+        first = not self.calls
+        async for piece in super().stream(*a, **kw):
+            yield piece
+        if first:
+            await asyncio.sleep(1)
+            yield "\n"
+
+
 async def replay(
     monkeypatch,
     app,
@@ -48,10 +60,12 @@ async def replay(
     platform="windows",
     cut=False,
     yes=False,
+    replan=False,
 ):
-    """Each turn is planned on the next screen of `screens` (the last one stays)."""
+    """Each turn is planned on the next screen of `screens` (the last one stays).
+    `replan`: the first turn is dropped while its first line still runs."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": 0, "step_done": 0}))
-    planner = FakeProvider(script=turns)
+    planner = (Stalls if replan else FakeProvider)(script=turns)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     as_brain_host(monkeypatch, platform)
     ran, asked, seq = [], [], 17
@@ -77,6 +91,10 @@ async def replay(
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
+                        if replan and not ran:
+                            await asyncio.sleep(0.05)  # the lines behind it are planned
+                            s.planning.interrupt("needs_replan")
+                            await asyncio.sleep(0.05)
                         ran.append(c["line"])
                         await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
                         seq += 1
@@ -118,6 +136,14 @@ def test_a_later_turn_may_go_on_writing(monkeypatch):
         monkeypatch, "notepad", ['click 20 12\ntype "milk"\n', 'press enter\ntype "two eggs"\n', DONE], [[NOTE]]
     )
     assert asked == [] and len(ran) == 4
+
+
+def test_a_click_in_a_dropped_turn_does_not_count(monkeypatch):
+    # The box the first click went to has the keys, not the document.
+    dropped = 'click 90 90\nclick 20 12\ntype "milk"\n'
+    ran, asked = run(monkeypatch, "notepad", [dropped, "press enter\n", DONE], [[NOTE]], replan=True)
+    assert ran == ["click 90 90"]
+    assert asked == ["press enter (the focused element is unknown)"]
 
 
 def test_a_number_goes_into_a_cell_through_the_name_box(monkeypatch):
