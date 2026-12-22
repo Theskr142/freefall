@@ -273,13 +273,21 @@ impl UiaAct {
 /// hold lines it never saw, which its new text would drop.
 pub const REPLACE_LIMIT: usize = 2_000;
 
+/// Whether programs made with this framework take over a box's text only when
+/// the focus leaves it. Without the automatic focus they would show the new
+/// text and save the old one.
+pub fn takes_text_on_focus_change(framework: &str) -> bool {
+    matches!(framework, "WPF" | "WinForm")
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
 /// Background mode the client must not steal foreground focus (#747), so
 /// actions whose whole point is focusing are refused with a recoverable
 /// `background_focus` error. WinAx disables UIA's automatic focus before
-/// pattern actions. A control can still take focus while handling an action.
+/// pattern actions, except for [`takes_text_on_focus_change`]. A control can
+/// still take focus while handling an action.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
         return Err("bad_command: secure text fields are never read or typed by element".into());
@@ -650,6 +658,16 @@ mod tests {
             "the value is never in the cache request"
         );
     }
+    #[test]
+    fn wpf_and_windows_forms_need_the_focus_to_move() {
+        for framework in ["WPF", "WinForm"] {
+            assert!(takes_text_on_focus_change(framework), "{framework}");
+        }
+        for framework in ["Win32", "XAML", "Chrome", "DirectUI", ""] {
+            assert!(!takes_text_on_focus_change(framework), "{framework}");
+        }
+    }
+
     #[test]
     fn background_refuses_focus_stealing_actions() {
         // #747: in Background mode, Focus and Press-on-a-field (which plans

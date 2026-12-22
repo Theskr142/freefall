@@ -200,7 +200,9 @@ simulated capture, so either can succeed when Windows denies the check.
 Background mode refuses explicit focus requests and disables UI Automation's
 automatic focus before pattern actions. If the client cannot disable it,
 background initialization fails. A control can still take focus itself,
-for example when a native Win32 button handles a click.
+for example when a native Win32 button handles a click. For controls made with
+WPF or Windows Forms the automatic focus stays on: such programs usually take a
+box's text only when the focus leaves it, and would save the old text.
 
 Esc twice stops the session in every mode. In dry-run, moving the mouse alone
 lets the preview continue. Clicking, scrolling or pressing a key can still

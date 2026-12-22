@@ -277,6 +277,16 @@ impl Accessibility for WinAx {
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
+            if self.background {
+                // Lost text is worse than a window in front: on when Windows does not say.
+                let on = live
+                    .CurrentFrameworkId()
+                    .map_or(true, |f| uia::takes_text_on_focus_change(&f.to_string()));
+                self.uia
+                    .cast::<IUIAutomation2>()
+                    .and_then(|options| options.SetAutoSetFocus(on))
+                    .map_err(err("UIA auto-focus"))?;
+            }
             match &act {
                 UiaAct::Invoke => live
                     .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
