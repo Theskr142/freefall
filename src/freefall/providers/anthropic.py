@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import AsyncIterator, Sequence
 
-from ._http import read_to_end, sse_json
+from ._http import read_to_end, sse_json, stream_wait
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
@@ -93,7 +93,9 @@ class AnthropicProvider:
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":
-                raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
+                err = ev.get("error", {})
+                name = err.get("type", "unknown")
+                raise ProviderError(f"Anthropic error: {name}", code=name, retry_after=stream_wait(err), in_stream=True)
             elif kind == "message_stop":
                 self.timing.mark_done()
                 await read_to_end(events, self.base_url)

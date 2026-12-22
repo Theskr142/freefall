@@ -6,7 +6,7 @@ import re
 from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import sse_json, stream_wait
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
@@ -133,6 +133,7 @@ class GeminiProvider:
                         raise ProviderError(
                             f"Gemini error: {status}" + (f": {detail}" if detail else ""),
                             code=err.get("code"),
+                            retry_after=stream_wait(err),
                             in_stream=True,
                         )
                     for cand in ev.get("candidates", []):
