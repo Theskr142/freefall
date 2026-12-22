@@ -2701,7 +2701,7 @@ mod app {
                         .unwrap()
                     };
                     work_until(3, || false);
-                    assert!(heading().contains("goes in 1 s"), "{}", heading());
+                    assert!(heading().contains("sends this in 1 s"), "{}", heading());
                     unsafe { DestroyWindow(cover) }.unwrap();
                     let sent = || heading() == "Sending.";
                     assert!(work_until(5, sent), "{:?} {}", ask_window::sight(window), heading());

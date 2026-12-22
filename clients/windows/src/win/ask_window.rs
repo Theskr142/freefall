@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PtInRect, ReleaseDC, SelectObject,
     TEXTMETRICW,
 };
+use windows::Win32::UI::Controls::ShowScrollBar;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Shell::{QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -134,7 +135,9 @@ pub fn show(window: HWND, question: &Question) {
         let area = monitor.rcWork;
         let lines = SendMessageW(text, EM_GETLINECOUNT, None, None).0 as i32;
         let most = area.bottom - area.top - 100 - ABOVE - BELOW;
-        let height = (lines * line_height(text) + 10).min(most).max(40);
+        let needed = lines * line_height(text) + 10;
+        let height = needed.min(most).max(40);
+        let _ = ShowScrollBar(text, SB_VERT, needed > height);
         move_to(text, EDGE, ABOVE, (WIDTH - 2 * EDGE, height));
         let buttons = ABOVE + height + 10;
         let no = WIDTH - EDGE - BUTTON.0;

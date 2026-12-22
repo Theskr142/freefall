@@ -211,7 +211,7 @@ impl Question {
             "Sending.".into()
         } else {
             let left = wait.saturating_sub(self.counted).as_secs_f32().ceil() as u64;
-            format!("You asked for this. It goes in {left} s. Say no or press Cancel to stop it.")
+            format!("Freefall sends this in {left} s, as you asked. Say no or press Cancel to stop it.")
         };
         (head, "Send now", "Cancel")
     }
@@ -398,9 +398,9 @@ mod tests {
     fn the_window_says_what_happens() {
         let mut goes = Clock::new(Some(3));
         goes.0.voice(&Line::Listening);
-        assert!(goes.0.words().0.contains("goes in 3 s"));
+        assert!(goes.0.words().0.contains("sends this in 3 s"));
         goes.run(SEEN, 11);
-        assert!(goes.0.words().0.contains("goes in 2 s"));
+        assert!(goes.0.words().0.contains("sends this in 2 s"));
         assert_eq!(goes.0.words().2, "Cancel");
         let (head, yes, no) = Clock::new(None).0.words();
         assert!(head.contains("Say yes or no"));
