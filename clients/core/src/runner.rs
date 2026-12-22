@@ -30,6 +30,7 @@ use crate::guide_apps::GuideApps;
 use crate::owner;
 use crate::privacy::{CaptureScope, SCREEN_GONE, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::MONITOR_LOST;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 use crate::voice::{self, AudioSink, Control, OpenMic};
@@ -182,6 +183,7 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 };
 /// The shared app is gone, often because the request closed it.
 const APP_CLOSED: &str = "The app you shared has closed.";
+const APP_CRASHED: &str = "The app you shared crashed, so the request is not finished.";
 const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
 const SCREEN_LEFT: &str = "The screen you shared is no longer connected, so Freefall stopped.";
 const TASK_TIMEOUT: &str = "timed out before the task ended";
@@ -515,8 +517,8 @@ pub fn run_with_output(
     for s in &c.said {
         output(format!("say: {s}"));
     }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+    if let Some(line) = stopped_line(&c) {
+        output(line);
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -530,7 +532,22 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.and_then(|()| lost_monitor(&c))
+}
+
+/// The exit line for a run that Esc twice or a lost input monitor stopped.
+fn stopped_line<T: Transport>(c: &Client<T>) -> Option<String> {
+    c.stopped()
+        .then(|| format!("stopped: {}", c.stop_reason().unwrap_or("Esc pressed twice")))
+}
+
+/// A run that a lost input monitor stopped failed: exit 1, with the reason
+/// on stderr. The user's own Esc twice did not.
+fn lost_monitor<T: Transport>(c: &Client<T>) -> Result<(), String> {
+    match c.stop_reason() {
+        Some(reason) if c.stopped() && reason == MONITOR_LOST => Err(reason.into()),
+        _ => Ok(()),
+    }
 }
 
 /// One confirmation: the question on stdout, the answer from the launcher
@@ -783,8 +800,11 @@ fn reached_the_app(r: &CommandResult) -> bool {
 
 /// How a run ends once nothing of the shared app is left to see. "Close
 /// Notepad" did what was asked, so after a line that reached the app this is
-/// no error; the lines above it say what was done.
+/// no error; the lines above it say what was done. A crash always is one.
 fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
+    if c.app_crashed() {
+        return Err(APP_CRASHED.into());
+    }
     if c.results.iter().any(reached_the_app) {
         c.said.push(why.into());
         return Ok(());
@@ -1571,6 +1591,11 @@ mod tests {
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
         for (i, line) in (1..).zip(lines.lines()) {
+            if let Some(text) = line.strip_prefix("notice ") {
+                send("say", i * 10, json!({"text": text}));
+                c.pump(Duration::from_secs(1)).unwrap();
+                continue;
+            }
             // The brain sends what it says as an event and then as a line.
             let mut line = line.to_string();
             if let Some(text) = line.strip_prefix("say ") {
@@ -1626,6 +1651,20 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_of_the_app_is_an_error_also_after_a_line_that_reached_it() {
+        let crashed = |h: &fakes::FakeHandles| {
+            h.alive.borrow_mut().clear();
+            h.crashed.set(true);
+        };
+        for state in ["", "active", "stopped"] {
+            for lines in ["", "click 200 200"] {
+                let got = end_of_task(lines, state, serde_json::Value::Null, crashed);
+                assert_eq!(got, (Err(APP_CRASHED.to_string()), vec![]), "{state:?} {lines:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_window_that_is_out_of_sight_is_named_when_the_task_stops() {
         let hidden = |h: &fakes::FakeHandles| h.hide.set(true);
         let none = serde_json::Value::Null;
@@ -1665,6 +1704,8 @@ mod tests {
         let first = "say Let me look at the form.\nwait 1";
         assert_eq!(after(first), ["Let me look at the form.", "Your name is Dana."]);
         assert_eq!(after("wait 1\nsay It is Dana."), ["It is Dana."]);
+        // A notice of Freefall itself is no answer either.
+        assert_eq!(after("wait 1\nnotice I wait."), ["I wait.", "Your name is Dana."]);
     }
 
     #[test]
@@ -1860,6 +1901,46 @@ mod tests {
             "done",
         ];
         assert_eq!(frame_times(Mode::Background, &[(0, lines)], 1100), [0, 1000]);
+    }
+
+    #[test]
+    fn the_stopped_line_names_why_the_run_stopped() {
+        use crate::safety::{MONITOR_LOST_TAG, UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+
+        let esc = |tag, t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag,
+            t,
+        };
+        // The exit line and the run's result.
+        let end = |events: &[UserEvent]| {
+            let (transport, _brain) = mem_pair();
+            let (backends, _) = fakes::backends(None);
+            let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+            assert_eq!((stopped_line(&c), lost_monitor(&c)), (None, Ok(())));
+            for e in events {
+                c.on_user_event(*e).unwrap();
+            }
+            (stopped_line(&c), lost_monitor(&c))
+        };
+        let lost = [esc(MONITOR_LOST_TAG, 5.0), esc(MONITOR_LOST_TAG, 5.01)];
+        assert_eq!(
+            end(&lost),
+            (Some(format!("stopped: {MONITOR_LOST}")), Err(MONITOR_LOST.to_string()))
+        );
+        assert_eq!(
+            MONITOR_LOST,
+            "the input monitor stopped, so Esc twice could no longer be heard"
+        );
+        // The user's own stop is not a failure.
+        let real = [esc(0, 1.0), esc(0, 1.2)];
+        assert_eq!(end(&real), (Some("stopped: Esc pressed twice".into()), Ok(())));
+        // A loss after a real Esc twice keeps the first reason.
+        assert_eq!(
+            end(&[real[0], real[1], lost[0], lost[1]]),
+            (Some("stopped: Esc pressed twice".into()), Ok(()))
+        );
     }
 
     #[test]

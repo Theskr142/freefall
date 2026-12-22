@@ -418,6 +418,8 @@ With `run --voice-file`, the decision model checks whether you were addressing F
 
 Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by default, `deepseek:asr`, `gemini:<model>`, or on this computer, with no key (table below). `freefall serve` and the app use `deepseek:asr` by themselves when DeepSeek is the model and no OpenAI key is set.
 
+On Windows, `canary:180m-flash` checks `FREEFALL_SPEECH_LANGUAGE`, then `LANG`, then your Windows preferred languages in order. It uses the first language it supports and falls back to English if none match.
+
 | Model | Download | Notes |
 |---|---|---|
 | `parakeet:v3` | 670 MB | recommended, 25 European languages |

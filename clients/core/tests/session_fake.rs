@@ -342,6 +342,80 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn typing_requires_a_fresh_table_after_a_field_value_changes() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("1".into()),
+        ..button("Quantity", [20, 20, 80, 30], true)
+    });
+    for (seq, value) in [(1, "1"), (2, "10")] {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["value"], value);
+        // Only the value changes between capture and the first insert.
+        h.tree.borrow_mut()[0].value = Some("10".into());
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        if seq == 1 {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn typing_rejects_a_lost_value_but_allows_an_initially_unknown_one() {
+    for (listed, refreshed, stale) in [
+        (None, None, false),
+        (None, Some(""), false),
+        (None, Some("10"), false),
+        (Some(""), Some(""), false),
+        (Some(""), Some("10"), true),
+        (Some("1"), Some("1"), false),
+        (Some("1"), Some(""), true),
+        (Some(""), None, true),
+        (Some("1"), None, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(AxNode {
+            role: "field".into(),
+            value: listed.map(String::from),
+            ..button("Quantity", [20, 20, 80, 30], true)
+        });
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(h.ax_reads.borrow().as_slice(), &[APP]);
+        h.tree.borrow_mut()[0].value = refreshed.map(String::from);
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
+                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
+        );
+        assert_eq!(h.ax_reads.borrow().as_slice(), &[APP, APP]);
+        if stale {
+            assert_eq!(r[0]["error"], "stale_target");
+            assert!(h.acted.borrow().is_empty());
+        } else {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
@@ -462,6 +536,59 @@ fn a_frozen_app_keeps_its_controls_for_the_same_picture_only() {
     assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
     let r = command(&mut brain, &mut c, line);
     assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
+}
+
+#[test]
+fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
+    let tree = |dialog: Option<&str>, x| {
+        let ok = button("OK", [x, 300, 80, 30], true);
+        match dialog {
+            Some(title) => AxNode {
+                role: "window".into(),
+                title: Some(title.into()),
+                owner: Some(APP),
+                rect: [0, 0, 800, 480],
+                dialog: true,
+                children: vec![ok],
+                ..Default::default()
+            },
+            None => ok,
+        }
+    };
+    let open = Some("Open document?");
+    let discard = Some("Discard changes?");
+    for (before, after, x, stale) in [
+        (open, open, 600, false),
+        (open, open, 605, true),
+        (open, discard, 600, true),
+        (None, discard, 600, true),
+        (open, None, 600, true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        h.tree.borrow_mut().push(tree(before, 600));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["elements"][0]["dialog"], json!(before));
+
+        h.tree.borrow_mut()[0] = tree(after, x);
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+                    "element": {"table": table["table"], "n": 1}}]),
+        );
+        if stale {
+            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
+            assert!(h.acted.borrow().is_empty());
+            assert!(h.posted.borrow().is_empty());
+            assert!(!c.stopped());
+        } else {
+            assert_eq!(result[0]["observed"]["via"], "ax-press");
+            assert_eq!(h.acted.borrow().len(), 1);
+        }
+    }
 }
 
 #[test]
@@ -809,6 +936,12 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     assert!(brain.idle(), "nothing sent after the guard tripped");
     assert_eq!(*h.grabs.borrow(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "type \"hello\"", "seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["error"], json!("stale_target"));
 }
 
 #[test]

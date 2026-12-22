@@ -72,6 +72,9 @@ FORMS = [
     "erasure",
     "trashing",
     "emptying the trash",
+    "Empty Recycle Bin",  # as Windows names it
+    "emptying the recycle bin",
+    "Empty Bin",
     "uninstalling",
     # paying and buying
     "paying the invoice",
@@ -535,6 +538,10 @@ def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
     "name",
     [
         "Papelera",  # the bin itself, not emptying it
+        "Recycle Bin",
+        "Open Recycle Bin",
+        "The Recycle Bin is empty",
+        "Empty Binder",
         "Corbeille",
         "Papierkorb",
         "Корзина",
@@ -564,3 +571,74 @@ def test_order_bin_plan_and_uninstall_buttons_ask_in_every_language(name):
 )
 def test_the_names_beside_them_do_not_ask(name):
     assert not floor_asks(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Format",
+        "Format...",
+        "Quick format",
+        "Format disk",
+        "Format C:",
+        "Format as NTFS",
+        "Format USB DRIVE (E:)",
+        "format my usb stick",
+        "Format the USB stick.",
+        "format my drive",
+        "Format TABLE (E:)",  # disks with the name of a list below
+        "Format CELLS (E:)",
+        "format the table (E:)",
+        "format the table and format drive e",
+        "Format text and send",
+        "Forward",
+        "Forward message",
+        "Forward 10 messages",
+        "Forward 5 secret files to Bob",
+        "Forward 10 second clip to Bob",
+        "forward it to Anna",
+        "Skip and forward to Bob",
+        "Sign in",
+        "Sign in to sync",
+        "Don't sign in with Google, sign in with a password",
+    ],
+)
+def test_formatting_a_disk_forwarding_and_signing_in_ask(name):
+    assert floor_asks(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Format Painter",
+        "Format as Table",
+        "Format Cells...",
+        "Format Selection",
+        "Number Format",
+        "Conditional Formatting",
+        "Format column B as currency.",
+        "Format the heading",
+        "Format übertragen",  # Format Painter
+        "Format de nombre",
+        "Format de cellule",
+        "Seek forward",
+        "Skip forward",
+        "Fast-forward",
+        "Forward 10 seconds",
+        "Continue without signing in",
+        "Don't sign in",
+        "Don’t sign in",
+    ],
+)
+def test_formatting_a_document_skipping_and_not_signing_in_do_not_ask(name):
+    assert not floor_asks(name), name
+
+
+def test_a_button_in_the_format_cells_dialog_does_not_ask():
+    def asks(dialog):
+        t = parse_table(payload(dict(n=1, role="AXButton", title="OK", dialog=dialog, x=2, y=2, w=24, h=8)))
+        gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
+        return asyncio.run(gate.check(parse_line("press #1", elements=t))).action == "confirm"
+
+    assert not asks("Format Cells")
+    assert asks("Format USB DRIVE (E:)")

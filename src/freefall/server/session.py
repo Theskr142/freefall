@@ -25,7 +25,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, second_try, voice_stays_local
 from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import REFUSED_STUCK
+from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT, NO_REPLACE_HINTS, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import from_tray, split_spec
@@ -211,6 +211,22 @@ def log(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+def crash_site(exc: BaseException) -> str:
+    """Where an unexpected error left Freefall's own code, for brain.log: the
+    innermost frame of a freefall module, as "freefall.server.dispatch:594 in
+    SessionBrain.report". A module name, never a file path, so a log pasted
+    into an issue names the line but no folder on the user's computer. Empty
+    when no frame is Freefall's."""
+    site = ""
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__")
+        if isinstance(module, str) and module.split(".", 1)[0] == "freefall":
+            site = f"{module}:{tb.tb_lineno} in {tb.tb_frame.f_code.co_qualname}"
+        tb = tb.tb_next
+    return site
+
+
 def slow_local_hint(cfg, platform) -> str:
     """What helps when a model on this computer timed out (public #1225): it is
     usually slow on a large screenshot. "" for a hosted model."""
@@ -273,12 +289,26 @@ def failure_message(result) -> str:
         text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
-    elif result.status == "stuck" and (result.error or "").startswith(REFUSED_STUCK):
-        # No model text in it: the reason only counts turns (public #1226).
-        text = (
-            "Stopped: every planned line was refused for several turns, so nothing ran "
-            "(for example a system shortcut, which Background and Private mode never send)"
-        )
+    elif result.status == "stuck" and (result.error or "").startswith((MIXED_STUCK, UNREAD_STUCK, REFUSED_STUCK)):
+        # No model text in these: the reason only counts turns (public #1226).
+        # Nothing ran on the desktop (a task-list line may have), and only in
+        # those turns when an earlier one acted.
+        error = result.error or ""
+        none = "nothing ran on the desktop"
+        if RAN_BEFORE in error:
+            none += " in them, after earlier desktop actions ran"
+        if error.startswith(MIXED_STUCK):
+            text = f"Stopped: for several turns every planned desktop line was refused or could not be read, so {none}"
+        elif error.startswith(UNREAD_STUCK):
+            text = (
+                f"Stopped: for several turns the model wrote no line Freefall could run, so {none} "
+                "(only text, or lines it does not accept)"
+            )
+        else:
+            text = (
+                f"Stopped: every planned desktop line was refused for several turns, so {none} "
+                "(for example a system shortcut, which Background and Private mode never send)"
+            )
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
         # text the model typed: never echoed to the overlay, History or log.
@@ -356,6 +386,8 @@ class Session:
         self.acting_owner = None
         self.current = None
         self.stopping = False
+        self._stop_run = None
+        self._stop_waiting = 0
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
@@ -688,6 +720,31 @@ class Session:
             seq=seq,
         )
 
+    async def wait_for_frame_meta(self, frame):
+        """Native clients send the JPEG first, then its mapping in a separate message."""
+        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
+        return ready is not None
+
+    # (frame, mapping) the running instant line's pointer was mapped with.
+    planned_mapping = None
+
+    @staticmethod
+    def frame_mapping(frame):
+        """How a global point maps into `frame`'s pixels: through the window
+        crop the frame names, else through its display (as
+        instant.pointer_in_frame does)."""
+        region = frame.meta.get("region")
+        if isinstance(region, list) and len(region) == 4 and all(isinstance(v, (int, float)) for v in region):
+            return ("region", tuple(region))
+        return ("display", frame.meta.get("display"))
+
+    def remapped(self, frame):
+        """True when the running instant line's pointer was mapped into
+        `frame` and the frame's own metadata, which arrives after the JPEG and
+        updates it in place, now maps it to another display or crop."""
+        planned = self.planned_mapping
+        return planned is not None and planned[0] is frame and self.frame_mapping(frame) != planned[1]
+
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
@@ -721,7 +778,7 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
-            spec = local_speech.downloaded(exclude=self.cfg.stt)
+            spec = await asyncio.to_thread(local_speech.downloaded, exclude=self.cfg.stt)
             if spec is None:
                 wait = second_try(self.cfg.stt, exc)
                 if wait is None:
@@ -1460,13 +1517,15 @@ class Session:
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
-        """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
+        """An unexpected exception ended the task: name it instead of a bare
+        "Task failed". brain.log also says where it was raised (crash_site)."""
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
-        log(f"task {t.id} failed: {message}")
+        site = crash_site(exc)
+        log(f"task {t.id} failed: {message}" + (f" (at {site})" if site else ""))
         await self.emit("error", code="task", message=message)
 
     # ------------------------------------------------------- instant commands
@@ -1519,12 +1578,18 @@ class Session:
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, text))
         return self.describe(t)
 
-    def pointer_px(self, frame):
+    async def pointer_px(self, frame):
         """The pointer sent with this request (push to talk), in `frame`
         pixels, or None: typed text carries none, so its scrolls land at the
         frame centre and a typed "click" asks the user to point and say it."""
         p = self.request_pointer
-        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+        if not p:
+            return None
+        # Keep this request's point across the wait. The full display gives
+        # the wrong pixel while the app window's crop is still in flight.
+        if self.private_capture and not await self.wait_for_frame_meta(frame):
+            raise instant.InstantError("No window position yet. Please try again.")
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
     async def run_instant(self, t, intent, decider=None, text=""):
         """The matched lines go through the same safety gate, mode checks and
@@ -1544,9 +1609,14 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
+                if point is not None:
+                    self.planned_mapping = (frame, self.frame_mapping(frame))
+                lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
-                await b.raw(lines)
+                # A newer frame can arrive during the update. Keep the frame
+                # whose coordinates instant.plan used so stale() can compare it.
+                await b.raw(lines, frame=frame)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
@@ -1606,6 +1676,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            self.planned_mapping = None
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         if planner is not None:
@@ -1957,54 +2028,113 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
-        self.stopping = True
+        # The request this stop is for, by its run: the task and the job running
+        # it. Another stop can overlap this one (the app's Esc and an MCP or Live
+        # stop). Overlapping stops share the first one's snapshot, and the first
+        # to finish closes the run and lets the next request start. A stop that
+        # is still waiting after that never closes the next request, even when it
+        # re-activates this task, and never opens that request's own stop.
+        if not self.stopping:
+            # A fresh object each time: two stops of an idle session have the
+            # same task and job.
+            self._stop_run = (self.current, self.job)
+            self._stop_done = asyncio.Event()
+            self._stop_notify = False
+            self._stop_waiting = 0
+            self.stopping = True
+        run = self._stop_run
+        if run is None:
+            # The first finisher is already sending its notice. A socket Stop
+            # can be followed at once by another request: wait for that notice
+            # without sending a second one.
+            if notify:
+                await self._stop_done.wait()
+            return
+        # The frame guard's silent stop can finish first while an explicit stop
+        # still waits for Live: whichever finishes owes the client the notice.
+        self._stop_notify |= notify
+        done = self._stop_done
+        # Stops of this run still waiting: one that fails while another waits
+        # leaves closing the run and the notice to that one.
+        self._stop_waiting += 1
         try:
-            cancelled = []
-            tools = []
-            # The request this stop is for, by its run: the task and the job running
-            # it. Another stop can overlap this one (the app's Esc and an MCP or Live
-            # stop): the first to finish lets the next request start, which this stop
-            # never cancelled and must not close, even when it re-activates this task.
-            run = (self.current, self.job)
-            self.drop_audio()
-            self.audio_overflow = False
-            if self.live is not None:
-                # Live act/draw/delegate tools, not the one calling stop (the
-                # Live `task stop` tool runs this and must finish it).
-                tools = self.live.cancel_tools()
-            self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
-                if job and not job.done() and job != asyncio.current_task():
-                    job.cancel()
-                    cancelled.append(job)
-            # Cancel all before waiting so the planner cannot send another
-            # command while the speech recognizer closes, and a Live batch
-            # has let go of the turn before the next request is accepted.
-            waits = [asyncio.gather(*cancelled, return_exceptions=True)]
-            if tools:
-                # A cancelled Live tool lets go of the turn first, then sends
-                # its "stopped by the user" reply. A stalled provider socket can
-                # hold that send for tens of seconds: stop waits for it only briefly.
-                waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
-            await asyncio.gather(*waits)
+            try:
+                cancelled = []
+                tools = []
+                self.drop_audio()
+                self.audio_overflow = False
+                if self.live is not None:
+                    # Live act/draw/delegate tools, not the one calling stop (the
+                    # Live `task stop` tool runs this and must finish it).
+                    tools = self.live.cancel_tools()
+                self.fresh_after = self.clock.now()
+                for job in (self.transcription, self.job):
+                    if job and not job.done() and job != asyncio.current_task():
+                        job.cancel()
+                        cancelled.append(job)
+                # Cancel all before waiting so the planner cannot send another
+                # command while the speech recognizer closes, and a Live batch
+                # has let go of the turn before the next request is accepted.
+                waits = [asyncio.gather(*cancelled, return_exceptions=True)]
+                if tools:
+                    # A cancelled Live tool lets go of the turn first, then sends
+                    # its "stopped by the user" reply. A stalled provider socket can
+                    # hold that send for tens of seconds: stop waits for it only briefly.
+                    waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
+                await asyncio.gather(*waits)
+            finally:
+                if self._stop_done is done:  # not a newer stop's count
+                    self._stop_waiting -= 1
         except asyncio.CancelledError:
             # This stop was cancelled while it waited (Live cancels the `task
             # stop` call that runs it). The job it cancelled left closing its
             # request to the stop, so the stop still closes it and says so.
-            self._close_stopped(run)
-            self.stopping = False
-            if notify:
-                with suppress(Exception):  # a disconnected client must not mask cancellation
-                    await self._stopped_notice(run)
+            with suppress(Exception):  # a disconnected client must not mask cancellation
+                await self._finish_stop(run, done)
+            raise
+        except BaseException:
+            # Never leave the session busy for good, but while another stop of
+            # this run still waits, that stop closes the run and says so.
+            if self._stop_run is run and not self._stop_waiting:
+                self._stop_run = None
+                self.stopping = False
+                done.set()
             raise
         else:
+            await self._finish_stop(run, done)
+
+    async def _finish_stop(self, run, done):
+        if self._stop_run is not run:
+            # Another stop of this run finished first and owns the notice. The
+            # next socket request may follow this stop at once.
+            await done.wait()
+            return
+        # Claim the cleanup before the first await: a stop still waiting must
+        # neither send the notice again nor let a request start before it is out.
+        self._stop_run = None
+        try:
             self._close_stopped(run)
+            if self._stop_notify:
+                await self._send_stop_notice(run)
         finally:
-            # Never leave the session busy for good, even when the caller is
-            # cancelled while waiting.
             self.stopping = False
-        if notify:
-            await self._stopped_notice(run)
+            done.set()
+
+    async def _send_stop_notice(self, run):
+        # Live can cancel the stop even while it sends. Send the whole notice
+        # before the next request may start, then pass the cancellation on.
+        notice = asyncio.create_task(self._stopped_notice(run))
+        cancelled = None
+        try:
+            while not notice.done():
+                try:
+                    await asyncio.shield(notice)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            notice.result()
+        finally:
+            if cancelled is not None:
+                raise cancelled
 
     def _close_stopped(self, run):
         if self.current and (self.current, self.job) == run:
@@ -2018,18 +2148,67 @@ class Session:
         await self.publish_tasks()
 
     async def close(self):
-        async with AsyncExitStack() as cleanup:
-            if self.telemetry:
-                cleanup.callback(self.telemetry.close)
-            cleanup.callback(self.tasks.close)
-            if self.capture:
-                cleanup.callback(self.capture.stop)
-            cleanup.push_async_callback(self.live_stop, notify=False)
-            if self.warming and not self.warming.done():
-                self.warming.cancel()  # a half-started app-server is closed by shared_client
-                with suppress(asyncio.CancelledError):
-                    await self.warming
+        # The socket handler runs this in its finally block, and a shutdown
+        # cancels socket tasks: the caller of a close in flight can be
+        # cancelled, once or repeatedly. Speech, planning and the warm-up are
+        # stopped right here, before the first yield to the loop, and the
+        # cleanup stack runs to the end whatever happens to the caller: a
+        # cancellation is parked and takes effect only after the warm-up join
+        # and the cleanup have finished.
+        cleanup = AsyncExitStack()
+        if self.telemetry:
+            cleanup.callback(self.telemetry.close)
+        cleanup.callback(self.tasks.close)
+        if self.capture:
+            cleanup.callback(self.capture.stop)
+        cleanup.push_async_callback(self.live_stop, notify=False)
+        if self.warming and not self.warming.done():
+            self.warming.cancel()  # a half-started app-server is closed by shared_client
+            # Stop speech and planning before yielding to warm-up cleanup: a
+            # transcription that is ready to run must not reach its provider
+            # while the session goes away. The join also consumes the warm-up's
+            # result or exception (the old inline gather(return_exceptions=True)),
+            # so a warm() that cleans up asynchronously and then fails never
+            # leaves the loop reporting "Task exception was never retrieved".
+            cleanup.push_async_callback(asyncio.gather, self.warming, return_exceptions=True)
+        parked = None
+        failure = None
+        try:
             await self.stop(False)
+        except asyncio.CancelledError as cancel:
+            parked = cancel  # the job cancels were already issued; the cleanup still runs
+        except BaseException as exc:
+            failure = exc  # unwind the cleanup stack first, then report it
+        finishing = asyncio.create_task(cleanup.aclose())
+        while True:
+            try:
+                await asyncio.shield(finishing)
+                break
+            except asyncio.CancelledError as cancel:
+                # AsyncExitStack itself may finish cancelled if a cleanup
+                # callback raises CancelledError. Do not retry a completed
+                # task forever; its callbacks have already unwound.
+                if finishing.done():
+                    if parked is None:
+                        parked = cancel
+                    break
+                parked = cancel
+            except BaseException as exc:
+                # The cleanup itself failed (a backend that will not close);
+                # when the caller was cancelled as well, the parked
+                # cancellation wins and the failure stays chained to it.
+                if parked is not None:
+                    raise parked from exc
+                raise
+        if parked is not None:
+            # Consume the cleanup outcome so it is never left unretrieved,
+            # then let the parked cancellation through.
+            if not finishing.cancelled():
+                finishing.exception()
+            raise parked
+        if failure is not None:
+            raise failure
+        return finishing.result()
 
     async def call(self, op, **args):
         if self.local and op == "run_task":

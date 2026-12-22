@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -29,6 +30,7 @@ from ..elements import _clean_text
 from ..config import from_tray
 from ..platforms import resolve_platform
 from ..providers import unknown_vendor
+from ..providers.base import BLIP_MAX_WAIT_S
 from ..act.keys import normalize_key
 from ..safety.gate import FORMULA_REASON, MODIFIER_KEYS, SELECTION_REASON, SafetyGate, _unside
 from ..safety.plain_editor import program
@@ -50,6 +52,7 @@ def target(cmd, frame):
 
 
 CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
+LIMIT_NOTICE = "The model takes no more requests for now, so I wait {:.0f} seconds."
 
 # Windows Drive types one character per SendInput call with a 15 ms pause
 # (keys.rs TYPE_GAP_MS, public #939, #1129): 1,000 characters take about 15 s,
@@ -101,15 +104,15 @@ def stale(cmd, frame, latest, now):
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
-    ):
+    # Clients map coordinates using the original frame. Even an identical
+    # JPEG can now cover a different part of the desktop after a window moves.
+    if (frame.width, frame.height) != (latest.width, latest.height):
         return True
-    if frame.jpeg == latest.jpeg:
+    if any(frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
+        return True
+    if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
@@ -337,6 +340,28 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
+    async def _stale_target(self, cmd, frame):
+        if cmd.verb not in COORD_VERBS or cmd.verb in READS_ITS_FRAME:
+            return False
+        s = self.s
+        latest = s.ring.newest()
+        if latest is None:
+            return True
+        # Older clients may send only JPEGs. If just one mapping is
+        # missing, give its metadata a chance to catch up.
+        if frame.meta.get("meta_received") != latest.meta.get("meta_received"):
+            pending = latest if frame.meta.get("meta_received") else frame
+            if not await s.wait_for_frame_meta(pending) or s.ring.newest() is not latest:
+                return True
+        remapped = getattr(s, "remapped", None)  # stand-in sessions map no pointer
+        if remapped is not None and remapped(frame):
+            # The frame's first metadata arrived after the server mapped the
+            # pointer into it, and it names another display or crop. The
+            # metadata updates the frame in place, so stale() compares the
+            # frame with itself and cannot see it.
+            return True
+        return stale(cmd, frame, latest, s.clock.now())
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -358,8 +383,6 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -369,8 +392,6 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
-        if point := target(cmd, frame):
-            item["target"] = point
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
@@ -389,13 +410,19 @@ class WireSink(Executor):
                 item["ax_only"] = True
         decided = s.clock.now()
         await s.label("Working")
+        # The window can move during the label. Check stop and hold after
+        # the metadata wait too, so they still take priority.
+        outdated = await self._stale_target(cmd, frame)
         if self.stopping():
-            # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if outdated:
+            return ExecResult(cmd, error="stale_target")
+        if point := target(cmd, frame):
+            item["target"] = point
         s.sent_cmd_id = s.cmd_id
         wait_s = 30
         if s.mode == "guide" and cmd.verb == "open":
@@ -617,6 +644,7 @@ class SessionBrain(Brain):
     _recoveries = 0
     _selected_all = False  # the line before this one was a Background select-all
     _refused_line = None  # the last action line, when the client refused it
+    _skip_settle = False
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -624,6 +652,10 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    async def _waits_for_model(self, seconds):
+        if seconds > BLIP_MAX_WAIT_S:
+            await self.executor.s.emit("say", text=LIMIT_NOTICE.format(seconds))
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -746,6 +778,9 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        previous_dispatch = self._last_dispatch_t
+        previous_dispatch_client = self._last_dispatch_client_t
+        previous_client_t = self._last_posted_client_t
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
@@ -792,6 +827,7 @@ class SessionBrain(Brain):
                 # Trying it again is no repeat. A line the user had to approve
                 # still is: they are not asked a third time.
                 self._turn_actions.pop()
+                self._turn_points.pop()
                 self._turn_cmds.pop()
             if error == "stale_target" or held_back(error, s, frame):
                 # The picture was too old or held, nobody refused the line: this
@@ -828,6 +864,12 @@ class SessionBrain(Brain):
             ):
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
+                # Nothing was posted. Keep both clocks on the last real input
+                # and wait only if an earlier action still needs a reaction.
+                self._last_dispatch_t = previous_dispatch
+                self._last_dispatch_client_t = previous_dispatch_client
+                self._last_posted_client_t = previous_client_t
+                self._skip_settle = self._last_mutating_cmd is None
                 self._recoveries += 1
                 code = refusal_code(error, s.mode, platform)
                 if select_all(cmd) and code in NO_REPLACE_RECOVERY_HINTS:
@@ -887,6 +929,19 @@ class SessionBrain(Brain):
         elif table is not None and table.frame_seq >= fresh.seq:
             return
         self.killswitch.trigger("no fresh element list")
+
+    async def _settle(self) -> bool:
+        if self._skip_settle:
+            return False
+        return await super()._settle()
+
+    async def _watch_app_response(self, timing: ActionTiming) -> None:
+        # Don't attribute a later screen change to an action the client refused.
+        s = getattr(self.executor, "s", None)
+        error = timing.extra.get("error")
+        if isinstance(self.executor, WireSink) and recoverable(error, s.mode, resolve_platform(s.platform)):
+            return
+        await super()._watch_app_response(timing)
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
@@ -951,7 +1006,30 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
-        result = await super()._turn(turn)
+        self._skip_settle = False
+        try:
+            result = await super()._turn(turn)
+        except Exception as exc:
+            # The task's error keeps only the text (Brain.run), so brain.log
+            # also gets where Freefall's own code raised it. The loop counts
+            # every error of the stream as the model's, also a bug in the line
+            # parser or the stream guard: only a ProviderError, or an error a
+            # library raised under an adapter (a network error), is the model
+            # call's own. A bug in the adapter's own code still gets its site.
+            from ..providers.base import ProviderError
+            from .session import crash_site, log  # session imports this module
+
+            site = crash_site(exc)
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            raised_in = tb.tb_frame.f_globals.get("__name__") if tb is not None else None
+            library = not (isinstance(raised_in, str) and raised_in.split(".", 1)[0] == "freefall")
+            adapter = site.startswith("freefall.providers.") and library
+            model = self._model_failed and (isinstance(exc, ProviderError) or adapter)
+            if site and not model:
+                log(f"turn {turn} raised {type(exc).__name__} at {site}")
+            raise
         await self.report_updates()
         return result
 
@@ -979,8 +1057,9 @@ class SessionBrain(Brain):
         self._finish_timing(timing)
         return True
 
-    async def raw(self, lines):
-        frame = self.ring.newest()
+    async def raw(self, lines, *, frame=None):
+        if frame is None:
+            frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
@@ -1016,7 +1095,13 @@ class SessionBrain(Brain):
             finally:
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
+                task = asyncio.current_task()
+                before = task.cancelling() if task is not None else 0
                 await self._let_go_bounded("direct commands ended")
+            # Cleanup catches cancellation to finish releasing input. Only a
+            # new cancellation during cleanup should turn success into Stop.
+            if task is not None and task.cancelling() > before:
+                raise asyncio.CancelledError
         return self.confirmed
 
     async def _release_after_stalled_move(self):

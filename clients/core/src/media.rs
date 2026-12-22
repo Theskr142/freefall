@@ -44,7 +44,11 @@ pub fn decode(frame: &[u8]) -> Result<(MediaKind, f64, u32, &[u8]), String> {
     if !ts.is_finite() || ts < 0.0 {
         return Err("invalid media timestamp".into());
     }
-    Ok((kind, ts, seq, &frame[HEADER_BYTES..]))
+    let payload = &frame[HEADER_BYTES..];
+    if matches!(kind, MediaKind::AudioIn | MediaKind::VoiceOut) && payload.len() % 2 != 0 {
+        return Err("invalid PCM16".into());
+    }
+    Ok((kind, ts, seq, payload))
 }
 
 #[cfg(test)]
@@ -60,5 +64,27 @@ mod tests {
         assert_eq!((k, ts, seq, p), (MediaKind::ScreenFrame, 0.5, 17, &b"jpeg"[..]));
         assert!(decode(&f[..5]).is_err());
         assert!(decode(&encode(MediaKind::VoiceOut, f64::NAN, 1, b"")).is_err());
+    }
+
+    #[test]
+    fn rejects_incomplete_pcm16_samples() {
+        for kind in [MediaKind::AudioIn, MediaKind::VoiceOut] {
+            for payload in [&[1][..], &[1, 0, 2]] {
+                let frame = encode(kind, 0.5, 17, payload);
+                assert!(decode(&frame).is_err(), "{kind:?} accepted {payload:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sample_alignment_applies_only_to_the_audio_payload() {
+        for kind in [MediaKind::AudioIn, MediaKind::VoiceOut] {
+            for payload in [&[][..], &[1, 0], &[1, 0, 255, 127]] {
+                let frame = encode(kind, 0.5, 17, payload);
+                assert_eq!(decode(&frame).unwrap(), (kind, 0.5, 17, payload));
+            }
+        }
+        let screen = encode(MediaKind::ScreenFrame, 0.5, 17, b"odd");
+        assert_eq!(decode(&screen).unwrap().3, b"odd");
     }
 }

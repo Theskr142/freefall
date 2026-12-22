@@ -16,6 +16,29 @@ OUR_TAG = 0x05C7D1FE
 _DPI_AWARE = False
 
 
+def preferred_ui_languages() -> list[str]:
+    """The user's Windows UI language tags in order, or none if the lookup failed."""
+    if sys.platform != "win32":
+        return []
+    from ctypes import wintypes
+
+    try:
+        get = ctypes.WinDLL("kernel32").GetUserPreferredUILanguages
+    except (AttributeError, OSError):
+        return []
+    get.argtypes = [wintypes.DWORD, wintypes.PULONG, wintypes.LPWSTR, wintypes.PULONG]
+    get.restype = wintypes.BOOL
+    mui_language_name = 0x8
+    count, size = wintypes.ULONG(), wintypes.ULONG()
+    # The size is in wide characters and includes the terminating double NUL.
+    if not get(mui_language_name, ctypes.byref(count), None, ctypes.byref(size)) or not size.value:
+        return []
+    names = ctypes.create_unicode_buffer(size.value)
+    if not get(mui_language_name, ctypes.byref(count), names, ctypes.byref(size)):
+        return []
+    return names[: size.value].split("\0")[: count.value]
+
+
 def ensure_dpi_aware() -> None:
     """Put the process in per-monitor DPI-aware mode (once).
 

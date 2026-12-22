@@ -7,8 +7,8 @@ from dataclasses import asdict
 import httpx
 
 from ..config import env_key
-from ._http import _safe_error_text, client, read_to_end
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
+from ._http import _safe_error_text, client, read_to_end, stated_wait, stream_wait
+from .base import Frame, Message, ProviderError, StreamTiming
 
 
 def image_part(frame: Frame):
@@ -62,11 +62,12 @@ class OpenAIResponses:
             if not response.is_success:
                 # The body says why (invalid_api_key, model_not_found,
                 # rate_limit_exceeded); keys are scrubbed from it.
-                reason = _safe_error_text(await response.aread(), limit=200)
+                body = await response.aread()
+                reason = _safe_error_text(body, limit=200)
                 raise ProviderError(
                     f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
                     status=response.status_code,
-                    retry_after=parse_retry_after(response.headers.get("retry-after")),
+                    retry_after=stated_wait(response, body),
                 )
             saw_event = False
             lines = response.aiter_lines()
@@ -100,20 +101,32 @@ class OpenAIResponses:
                     "response.incomplete",
                     "response.refusal.done",
                 ):
-                    raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                    # An `error` event has its code and message on the event itself.
+                    err = _event_error(event) or {k: event.get(k) for k in ("code", "message")}
+                    raise ProviderError(
+                        f"OpenAI Responses: {kind}" + _event_reason(event),
+                        code=err.get("code"),
+                        retry_after=stream_wait(err),
+                        in_stream=True,
+                    )
             if not saw_event:
                 kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
                 raise ProviderError(f"{host} sent no stream events (reply type {kind})")
             raise ProviderError("Responses stream ended prematurely")
 
 
-def _event_reason(event: dict) -> str:
-    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+def _event_error(event: dict) -> dict:
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
         err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
-    if not isinstance(err, dict):
+    return err if isinstance(err, dict) else {}
+
+
+def _event_reason(event: dict) -> str:
+    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    err = _event_error(event)
+    if not err:
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
     return f": {text}" if text else ""

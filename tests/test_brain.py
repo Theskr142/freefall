@@ -1,10 +1,14 @@
 import asyncio
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import pytest
+
+from freefall import platforms
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
-from freefall.brain import Brain, BrainConfig, timing_table
+from freefall.brain import Brain, BrainConfig, loop, timing_table
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
@@ -13,6 +17,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
+from brain_host import as_brain_host
 
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
 
@@ -37,6 +42,35 @@ def make(script, decider=None, delay=0.0, **cfg):
         printer=lambda msg: None,
     )
     return brain, provider, backend, decider
+
+
+@pytest.mark.parametrize(
+    "host, client, hint",
+    [
+        ("win32", None, "Windows is unlocked"),
+        ("darwin", "windows", "Windows is unlocked"),
+        ("darwin", None, "Screen Recording permission?"),
+        ("win32", "macos", "Screen Recording permission?"),
+        ("win32", "linux", "check that the selected display is active"),
+        ("linux", None, "check that the selected display is active"),
+    ],
+)
+def test_first_frame_timeout_uses_the_clients_platform(monkeypatch, host, client, hint):
+    if client is not None:
+        as_brain_host(monkeypatch, client)  # its gate reads key names like its own brain (tests/conftest.py)
+    for module in (platforms, loop):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform=host))
+    brain, provider, backend, decider = make('done "unexpected"', platform=client)
+    brain.ring = SimpleNamespace(wait_first=AsyncMock(return_value=None))
+
+    result = asyncio.run(brain.run("test"))
+
+    brain.ring.wait_first.assert_awaited_once_with(timeout=5.0)
+    assert (result.status, result.turns, result.commands) == ("error", 0, 0)
+    assert not provider.calls and not decider.calls and not backend.posted
+    assert result.error.startswith("no frames captured") and hint in result.error
+    assert ("Screen Recording" in result.error) == ("Screen Recording" in hint)
+    assert ("Windows" in result.error) == ("Windows" in hint)
 
 
 def test_lines_after_a_rejected_line_never_run():
@@ -146,6 +180,60 @@ def test_rejected_lines_feed_back_and_risky_commands_are_flagged():
     typed = [t for t in result.timings if t.command.startswith("type")][0]
     assert typed.extra["verdict"] == "confirm" and typed.extra["risk"] == 1.0
     assert "risk" in decider.calls[0]["questions"]
+
+
+def test_rejected_target_skips_typing_return_and_done_until_a_new_plan():
+    for target in ("click 99999 1", "focus #42", 'type "cut off'):
+        for chunk in (3, 1000):  # across chunks and in a single chunk
+            scripts = [f'{target}\ntype "wrong field"\npress return\ndone "wrong"', 'done "corrected"\n']
+            brain, provider, backend, _ = make(scripts)
+            provider.chunk = chunk
+            result = asyncio.run(brain.run("fill the field"))
+            assert backend.posted == []
+            assert result.status == "done" and result.summary == "corrected"
+            assert result.turns == 2 and result.commands == 1
+            assert "rejected" in provider.calls[1]["messages"][1].content
+
+
+def test_rejection_preserves_earlier_actions_and_allows_release():
+    scripts = [
+        'hold shift\nclick 99999 1\npress return\nrelease shift\ndone "wrong"\nrelease all\n',
+        'release shift\ntype "corrected"\ndone "ok"\n',
+    ]
+    brain, provider, backend, _ = make(scripts, dry_run=False, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("fill the field"))
+    assert result.status == "done" and result.summary == "ok" and result.turns == 2
+    # The rejected reply may skip its release. The corrected plan releases
+    # Shift before typing even if the first reply already let go.
+    first = [t.command for t in result.timings if t.turn == 1]
+    assert first in (["hold shift"], ["hold shift", "release shift"])
+    assert [t.command for t in result.timings if t.turn == 2] == ["release shift", 'type "corrected"', 'done "ok"']
+    assert [(e.kind, e.key) for e in backend.posted] == [
+        ("key_down", "shift"),
+        ("key_up", "shift"),
+        ("unicode", None),
+    ]
+    assert backend.posted[-1].text == "corrected"
+    assert brain.executor.held.describe() == "none"
+    assert "rejected" in provider.calls[1]["messages"][1].content
+
+
+@pytest.mark.parametrize("guide", [False, True])
+def test_narration_before_a_rejected_target_is_not_a_finished_answer(guide):
+    scripts = ['say "Looking now"\npoint 99999 1\n', 'say "Here it is"\npoint 5 5\ndone "found"\n']
+    brain, provider, *_ = make(scripts, guide=guide)
+    result = asyncio.run(brain.run("show me the field"))
+    assert result.status == "done" and result.summary == "found" and result.turns == 2
+    assert "rejected" in provider.calls[1]["messages"][1].content
+
+
+def test_valid_prefix_of_a_rejected_plan_still_counts_for_repeat_detection():
+    script = 'click 5 5\nclick 99999 1\ntype "wrong"\ndone "wrong"\n'
+    brain, _, backend, _ = make([script] * 5, dry_run=False, max_turns=5, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("fill the field"))
+    assert result.status == "stuck" and result.turns == 3
+    assert len(clicks(backend)) == 2
+    assert not any(e.kind == "unicode" for e in backend.posted)
 
 
 def test_live_mode_denies_unconfirmed_risky_action():
