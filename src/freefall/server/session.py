@@ -2044,7 +2044,7 @@ class Session:
         if self.live is agent and not self.turn_busy():
             await self.label("Listening")
 
-    async def live_stop(self, notify=True, *, disconnected=False):
+    async def live_stop(self, notify=True, *, disconnected=False, reason: str | None = None):
         connecting = self.live_connecting if self.live_is_connecting() else None
         agent, self.live, self.live_connecting = self.live, None, None
         self.live_waiting_audio = []
@@ -2063,7 +2063,8 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
-                detail = {"error": "live session closed"} if disconnected else {}
+                why = reason or ("live session closed" if disconnected else "")
+                detail = {"error": why} if why else {}
                 name = agent.backend.name if agent is not None else self.live_connecting_to
                 await self.emit("live.state", on=False, provider=name, **detail)
 
