@@ -42,7 +42,11 @@ Add-Type -Namespace FreefallUpdate -Name User32 -MemberDefinition @'
 function Invoke-Msiexec([string] $Verb, [string] $Package, [string] $Log) {
   $Watch = [System.Diagnostics.Stopwatch]::StartNew()
   $Arguments = @($Verb, "`"$Package`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs $Log)`"")
-  $Code = (Start-Process -FilePath "msiexec.exe" -ArgumentList $Arguments -Wait -PassThru).ExitCode
+  # Not -Wait: that also waits for what msiexec starts, and it starts the tray again.
+  $Process = Start-Process -FilePath "msiexec.exe" -ArgumentList $Arguments -PassThru
+  $null = $Process.Handle # without it ExitCode stays empty
+  if (-not $Process.WaitForExit(600000)) { throw "msiexec $Verb $(Split-Path -Leaf $Package) did not end in 10 minutes" }
+  $Code = $Process.ExitCode
   Write-Host "msiexec $Verb $(Split-Path -Leaf $Package): exit $Code after $([int]$Watch.Elapsed.TotalSeconds) s"
   $Code
 }
