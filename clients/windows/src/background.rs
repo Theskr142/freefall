@@ -148,6 +148,33 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     Ok(out)
 }
 
+/// Firefox and Thunderbird act on a Return by themselves when its character is
+/// not the next message, and then act again when the character comes: one Return
+/// pressed two buttons.
+pub fn acts_on_the_key(class: &str) -> bool {
+    class.starts_with("Mozilla")
+}
+
+/// The messages (msg, wParam, lParam) of a key that goes down in such a window,
+/// or None for a key without a character. An app makes the character of a posted
+/// key when it takes the key, behind everything already waiting, the release
+/// too. The "released" bit keeps it from making one. Return, Tab, Backspace and
+/// Escape work without it. Sent as a second message it could still come late.
+/// Space, letters and digits do nothing until their character comes.
+pub fn key_down_once(vk: u16, scan: u32) -> Option<Vec<(u32, usize, isize)>> {
+    let unit = match vk {
+        0x08 | keys::VK_TAB | keys::VK_RETURN | 0x1B => None,
+        // Space and digits have the code of their character.
+        0x20 | 0x30..=0x39 => Some(vk),
+        0x41..=0x5A => Some(vk + 0x20),
+        _ => return None,
+    };
+    let down = key_lparam(WM_KEYDOWN, scan, false);
+    let mut out = vec![(WM_KEYDOWN, vk as usize, down | i32::MIN as isize)];
+    out.extend(unit.map(|u| (WM_CHAR, u as usize, down)));
+    Some(out)
+}
+
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
 /// for key up the previous-state and transition bits.
 pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
@@ -282,6 +309,34 @@ mod tests {
         assert_eq!(point_lparam(-1, 0), 0x0000_FFFF);
         assert_eq!(key_lparam(WM_KEYDOWN, 0x1C, false), 0x001C_0001);
         assert_eq!(key_lparam(WM_KEYUP, 0x1C, false) as u32, 0xC01C_0001);
+    }
+
+    #[test]
+    fn firefox_gets_no_character_it_could_act_on_a_second_time() {
+        assert!(acts_on_the_key("MozillaWindowClass"));
+        assert!(!acts_on_the_key("Chrome_RenderWidgetHostHWND"));
+        // Bit 31, "released": TranslateMessage makes no character.
+        let key = (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize);
+        assert_eq!(key_down_once(keys::VK_RETURN, 0x1C), Some(vec![key]));
+        for key in ["tab", "delete", "esc"] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_down_once(vk, 1).unwrap().len(), 1, "{key}");
+        }
+        for (key, unit) in [("a", 'a'), ("7", '7'), ("space", ' ')] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            let got = key_down_once(vk, 1).unwrap();
+            assert_eq!(got[1..], [(WM_CHAR, unit as usize, 0x0001_0001)], "{key}");
+        }
+        for key in ["down", "f5", "home", "forwarddelete"] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_down_once(vk, 1), None, "{key}");
+        }
     }
 
     #[test]

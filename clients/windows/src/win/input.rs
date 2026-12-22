@@ -83,6 +83,19 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+fn post_key(h: HWND, msg: u32, vk: u16) -> Result<(), String> {
+    // SAFETY: a pure mapping call.
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    if msg == background::WM_KEYDOWN
+        && background::acts_on_the_key(&probe::class_name(h))
+        && let Some(msgs) = background::key_down_once(vk, scan)
+    {
+        return msgs.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
+    }
+    let extended = keys::EXTENDED_VKS.contains(&vk);
+    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
@@ -127,10 +140,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                // SAFETY: a pure mapping call.
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                post_key(h, msg, vk)?;
             }
             Msg::Char { unit } => {
                 let h = match focus {
@@ -323,5 +333,60 @@ impl WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, TranslateMessage,
+        WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use super::*;
+
+    unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: the default handling of a window of this thread.
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    /// The key messages a window of this class takes for one Return and one
+    /// Space, in order.
+    fn keys_in(class: PCWSTR) -> [Vec<u32>; 2] {
+        // SAFETY: a window of this thread that is never shown; the class name is static.
+        unsafe {
+            let made = WNDCLASSW {
+                lpfnWndProc: Some(window),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&made), 0);
+            let ex = WINDOW_EX_STYLE(0);
+            let h = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 9, 9, None, None, None, None).unwrap();
+            let got = [keys::VK_RETURN, 0x20].map(|vk| {
+                for msg in [background::WM_KEYDOWN, background::WM_KEYUP] {
+                    post_key(h, msg, vk).unwrap();
+                }
+                let (mut m, mut got) = (MSG::default(), Vec::new());
+                while PeekMessageW(&mut m, Some(h), background::WM_KEYDOWN, background::WM_CHAR, PM_REMOVE).as_bool() {
+                    got.push(m.message);
+                    let _ = TranslateMessage(&m);
+                }
+                got
+            });
+            DestroyWindow(h).unwrap();
+            got
+        }
+    }
+
+    #[test]
+    fn one_return_is_one_key_and_no_character_in_firefox() {
+        use background::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
+        let firefox = [vec![WM_KEYDOWN, WM_KEYUP], vec![WM_KEYDOWN, WM_CHAR, WM_KEYUP]];
+        assert_eq!(keys_in(w!("MozillaWindowClass")), firefox);
+        // Elsewhere the app makes it when it takes the key: behind the release.
+        let other = [WM_KEYDOWN, WM_KEYUP, WM_CHAR];
+        assert_eq!(keys_in(w!("SomeOtherApp")), [other, other]);
     }
 }
