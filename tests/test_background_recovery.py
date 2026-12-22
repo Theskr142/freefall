@@ -113,6 +113,30 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
 
 
+def test_an_app_that_stops_answering_is_feedback_and_ends_the_turn(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    line = "press down"
+    planner(monkeypatch, [[line, "press down"], ['done "moved"']], seen)
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="go one row down")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == line
+            await refuse(ws, first, "app_not_responding: the app does not answer")
+            # The key behind it is not sent.
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "moved"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    assert f"{line} did not run (app_not_responding): {RECOVERY_HINTS['app_not_responding']}" in seen[1][1]
+
+
 @pytest.mark.parametrize(
     ("first", "sent"),
     [
