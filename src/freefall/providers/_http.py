@@ -131,9 +131,9 @@ async def read_to_end(rest: AsyncIterator[Any], url: str | httpx.URL) -> None:
         pass  # a connection that broke after the last event is simply not reused
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
-    saw_data = False
+    saw_data = done = False
     lines = resp.aiter_lines()
     async for line in lines:
         if not line:
@@ -144,6 +144,7 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                done = True
                 await read_to_end(lines, resp.url)
                 break
             yield data
@@ -151,6 +152,9 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
         raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
     yield None
+    # After the last event: it may still bring the stop reason.
+    if done and timing:
+        timing.mark_end()
 
 
 def model_not_found_hint(model_spec: str) -> str:
@@ -195,7 +199,7 @@ async def sse_json(
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        async for data in _sse_data(resp, timing):
             if data is None:
                 if not pending:
                     continue

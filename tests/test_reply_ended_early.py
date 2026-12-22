@@ -1,5 +1,5 @@
 """A planner reply whose stream closes before its stop event (no
-finish_reason, no finishReason) may have been cut anywhere: `click 640 300`
+finish_reason, no finishReason, no [DONE]) may have been cut anywhere: `click 640 300`
 cut to `click 640 3`, or `press #12` cut to `press #1`, is a valid command the
 model never meant. The finished lines still run; the unfinished last line runs
 only when it does not act. A reply that did send its stop event still runs a
@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from freefall.act.events import HeldState
+from freefall.decide.fake import FakeDecider
 from freefall.providers import get_provider
 from test_brain import _clicks, _live
 import test_providers
@@ -46,6 +47,9 @@ ADAPTERS = {
     "vercel:google/gemini-3.1-flash-lite": ({"AI_GATEWAY_API_KEY": "k"}, chat, chat_stop, True),
     "gemini:gemini-3.1-flash-lite": ({"GEMINI_API_KEY": "g"}, gemini, gemini_stop, False),
 }
+CHAT = [spec for spec, adapter in ADAPTERS.items() if adapter[3]]
+# Computer use streams function calls and plain text, not command lines.
+COMPUTER_USE = "gemini-computer-use:gemini-4-neon"
 
 
 def body(events, done):
@@ -88,7 +92,10 @@ def run(mock, monkeypatch, spec, first, *, ended_early, reason=None, refused_fir
         return stream(messages, **kw)
 
     brain.provider.stream = recording
-    result = asyncio.run(brain.run("click the button"))
+    try:
+        result = asyncio.run(brain.run("click the button"))
+    finally:
+        brain.tasks.close()
     run.requests = calls
     return result, backend, logged, told
 
@@ -196,10 +203,10 @@ def test_other_replies_still_name_a_rejected_last_line(mock, monkeypatch, spec, 
 
 
 @pytest.mark.parametrize("spec", ["openrouter:some/model", "vercel:google/gemini-3.1-flash-lite"])
-@pytest.mark.parametrize("reason", ["insufficient_system_resource", "error", ""])
+@pytest.mark.parametrize("reason", ["insufficient_system_resource", "error"])
 def test_a_reply_that_failed_for_a_technical_reason_may_be_resent(mock, monkeypatch, spec, reason):
-    """The host ran out of resources, or sent an empty reason: like a dropped
-    stream, the model may write the line again."""
+    """The host ran out of resources: like a dropped stream, the model may
+    write the line again. The `[DONE]` after the reason does not change that."""
     env, deltas, stop, _ = ADAPTERS[spec]
     calls = []
 
@@ -211,7 +218,10 @@ def test_a_reply_that_failed_for_a_technical_reason_may_be_resent(mock, monkeypa
     mock(handler)
     brain, _, backend, _ = _live(TEXT, max_turns=2)
     brain.provider = get_provider(spec, cfg_with(monkeypatch, **env))
-    asyncio.run(brain.run("click the button"))
+    try:
+        asyncio.run(brain.run("click the button"))
+    finally:
+        brain.tasks.close()
     told = calls[1].content.decode()
     assert _clicks(backend) == 1
     assert "'click 640 3' did not run" in told and "Resend that command if it is still needed" in told
@@ -223,6 +233,74 @@ def test_every_normal_finish_reason_still_runs_the_last_line(mock, monkeypatch, 
     _, backend, logged, _ = run(mock, monkeypatch, "openrouter:some/model", TEXT, ended_early=False, reason=reason)
     assert _clicks(backend) == 2
     assert not any(kind == "reply_ended_early" for kind, _ in logged)
+
+
+def replies(mock, monkeypatch, spec, *bodies, env=None, max_turns=None):
+    """Turn n gets `bodies[n]`. Returns the run's result, its backend and the requests."""
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return bodies[len(calls) - 1]
+
+    mock(handler)
+    brain, _, backend, _ = _live("", max_turns=max_turns or len(bodies))
+    brain.provider = get_provider(spec, cfg_with(monkeypatch, **(env or ADAPTERS[spec][0])))
+    try:
+        result = asyncio.run(brain.run("click the button"))
+    finally:
+        brain.tasks.close()
+    return result, backend, [request.content.decode() for request in calls]
+
+
+@pytest.mark.parametrize("spec", CHAT)
+@pytest.mark.parametrize("reason", [None, "", False], ids=["none", "empty", "false"])
+@pytest.mark.parametrize("marker", [True, False], ids=["done-marker", "closed"])
+def test_the_done_marker_ends_a_reply_without_a_stop_reason(mock, monkeypatch, spec, reason, marker):
+    """Some servers send no finish_reason, or an empty one, and then [DONE]."""
+    last = body(chat(TEXT) + chat_stop(reason), done=marker)
+    _, backend, told = replies(mock, monkeypatch, spec, last, body(chat('done "ok"\n') + chat_stop(), done=True))
+    assert _clicks(backend) == (2 if marker else 1)
+    assert ("ended before it was finished" in told[1]) is not marker
+
+
+@pytest.mark.parametrize("reason, finished", [("content_filter", False), ("stop", True), (None, True)])
+def test_the_last_event_is_read_before_the_done_marker_counts(mock, monkeypatch, reason, finished):
+    """An event spread over lines, with no blank line before [DONE]."""
+    lines = json.dumps(chat_stop(reason)[0], indent=1).splitlines()
+    text = f"data: {json.dumps(chat(TEXT)[0])}\n\n" + "".join(f"data: {line}\n" for line in lines) + "data: [DONE]\n\n"
+    mock(lambda r: httpx.Response(200, content=text.encode(), headers={"content-type": "text/event-stream"}))
+    p = get_provider("openrouter:some/model", cfg_with(monkeypatch, OPENROUTER_API_KEY="k"))
+    assert "".join(collect(p)) == TEXT
+    assert (p.timing.finished, p.timing.stop_reason) == (finished, reason)
+
+
+@pytest.mark.parametrize("spec", list(ADAPTERS))
+@pytest.mark.parametrize("cut", ["do", "done", 'done "clic', "say", 'say "Which o', "say Which o", "click 640"])
+def test_a_reply_cut_before_any_complete_line_is_not_a_result(mock, monkeypatch, spec, cut):
+    """It is neither done nor a question: the run goes on with the next turn."""
+    _, deltas, stop, sends_done = ADAPTERS[spec]
+    whole = body(deltas('done "ok"\n') + stop(), done=sends_done)
+    result, backend, told = replies(mock, monkeypatch, spec, body(deltas(cut), done=False), whole)
+    assert len(told) == 2 and result.turns == 2
+    assert result.summary == "ok" and _clicks(backend) == 0
+
+
+@pytest.mark.parametrize("cut, summary", [("done", "ok"), ('done "clicked"', "clicked")])
+def test_a_cut_done_does_not_end_the_task_even_when_the_screen_agrees(mock, monkeypatch, cut, summary):
+    """`done` may be the start of `done "..."`; with its quote closed it is whole."""
+    monkeypatch.setitem(_live.__globals__, "FakeDecider", lambda _: FakeDecider({"risk": 0, "step_done": 0.9}))
+    whole = body(chat('done "ok"\n') + chat_stop(), done=True)
+    result, _, told = replies(mock, monkeypatch, "openrouter:some/model", body(chat(cut), done=False), whole)
+    assert (result.status, result.summary) == ("done", summary)
+    assert len(told) == (2 if summary == "ok" else 1)
+
+
+@pytest.mark.parametrize("spec", list(ADAPTERS))
+def test_a_stream_that_closes_with_no_text_is_an_error(mock, monkeypatch, spec):
+    """As it already was: an empty plan is not asked for again."""
+    result, _, told = replies(mock, monkeypatch, spec, body(ADAPTERS[spec][1](""), done=False), max_turns=2)
+    assert (result.status, result.error, len(told)) == ("error", "the planner returned no text", 1)
 
 
 DRAG = "move 300 300\nhold mouse\nmove 400 300\nmove 640 3"
@@ -280,6 +358,83 @@ def test_the_gemini_thinking_retry_reports_whether_the_reply_ended(mock, monkeyp
     assert "thinkingConfig" in first["generationConfig"] and "thinkingConfig" not in retry["generationConfig"]
     assert _clicks(backend) == (1 if ended_early else 2)
     assert any(kind == "reply_ended_early" for kind, _ in logged) is ended_early
+
+
+# ------------------------------------------- Gemini Computer Use
+
+
+CLICK = {"functionCall": {"name": "click", "args": {"x": 500, "y": 500}}}
+
+
+def computer_use(*parts, reason=None):
+    events = [{"candidates": [{"content": {"parts": [part]}}]} for part in parts]
+    return body(events + (gemini_stop(reason) if reason else []), done=False)
+
+
+def computer_use_run(mock, monkeypatch, *bodies, **kw):
+    return replies(mock, monkeypatch, COMPUTER_USE, *bodies, env={"GEMINI_API_KEY": "g"}, **kw)
+
+
+def test_computer_use_asks_the_question_of_a_finished_reply(mock, monkeypatch):
+    result, _, told = computer_use_run(
+        mock, monkeypatch, computer_use({"text": "Which one?"}, reason="STOP"), max_turns=2
+    )
+    assert (result.status, result.summary, len(told)) == ("asked", "Which one?", 1)
+
+
+@pytest.mark.parametrize(
+    "reason, feedback, quoted",
+    [
+        (None, "rejected", True),
+        ("MAX_TOKENS", "cut off at the token limit", True),
+        ("SAFETY", "Do not write that line again", False),
+        ("OTHER", "Do not write that line again", False),
+    ],
+)
+def test_computer_use_does_not_ask_half_a_question(mock, monkeypatch, reason, feedback, quoted):
+    cut = computer_use({"text": "Which zqx o"}, reason=reason)
+    click = computer_use(CLICK, reason="STOP")
+    result, backend, told = computer_use_run(mock, monkeypatch, cut, click)
+    assert result.status == "max_turns" and len(told) == 2
+    assert _clicks(backend) == 1  # the next turn went on with the task
+    assert feedback in told[1] and ("zqx" in told[1]) is quoted
+
+
+@pytest.mark.parametrize("reason", [None, "MAX_TOKENS"])
+@pytest.mark.parametrize("text", ["\nWhich zqx o", "Ready.\nWhich zqx o"])
+def test_computer_use_does_not_ask_half_a_question_after_a_line_break(mock, monkeypatch, text, reason):
+    """The whole text came in one piece, with a line break before the part that was cut."""
+    click = computer_use(CLICK, reason="STOP")
+    result, backend, told = computer_use_run(mock, monkeypatch, computer_use({"text": text}, reason=reason), click)
+    assert result.status == "max_turns" and len(told) == 2
+    assert _clicks(backend) == 1  # the next turn went on with the task
+
+
+def test_computer_use_runs_the_actions_that_arrived_before_a_cut(mock, monkeypatch):
+    """A function call arrives whole, so it is never half an action."""
+    result, backend, told = computer_use_run(
+        mock, monkeypatch, computer_use(CLICK), computer_use({"text": "Which one?"}, reason="STOP")
+    )
+    assert _clicks(backend) == 1 and len(told) == 2 and result.status == "asked"
+
+
+@pytest.mark.parametrize("reason, finished", [("STOP", True), (None, False), ("", False), ("MAX_TOKENS", False)])
+@pytest.mark.parametrize("refused_first", [False, True])
+def test_computer_use_says_whether_the_reply_finished(mock, monkeypatch, reason, finished, refused_first):
+    """Also when a bad request was retried without thinking: the retry is the one judged."""
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if refused_first and len(calls) == 1:
+            return httpx.Response(400, json={"error": {"message": "thinking is not supported"}})
+        return body([{"candidates": [{"content": {"parts": [CLICK]}, "finishReason": reason}]}], done=False)
+
+    mock(handler)
+    p = get_provider(COMPUTER_USE, cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    assert [line.split()[0] for line in collect(p)] == ["click"]
+    assert len(calls) == 1 + refused_first
+    assert p.timing.finished is finished and p.timing.truncated is (reason == "MAX_TOKENS")
 
 
 # ------------------------------------------- each adapter reports the stop event
