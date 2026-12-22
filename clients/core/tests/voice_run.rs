@@ -332,10 +332,13 @@ fn the_wait_for_live_does_not_use_up_its_time() {
 fn audio_that_cannot_work_is_refused_before_connecting() {
     let missing = std::env::temp_dir().join("freefall-no-such-recording.wav");
     let missing = missing.to_str().unwrap();
+    let long = silent_wav("too-long", 110_000);
+    let long = long.to_str().unwrap();
     let no_mic = "this client has no microphone backend";
     for (args, why) in [
         (vec!["--voice-file", missing], "cannot read"),
         (vec!["--live", "--voice-file", missing], "cannot read"),
+        (vec!["--voice-file", long], "is too long"),
         (vec!["--voice"], no_mic),
         (vec!["--live"], no_mic),
     ] {
@@ -346,4 +349,5 @@ fn audio_that_cannot_work_is_refused_before_connecting() {
         assert_eq!(run.grabs, 0, "{args:?} captured the screen");
         assert!(!run.seen.contains(&Seen::Connected), "{args:?} connected");
     }
+    let _ = std::fs::remove_file(long);
 }
