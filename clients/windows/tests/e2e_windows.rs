@@ -878,6 +878,127 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }
 
+/// The person types in one window of an app while a Background task works in
+/// another window of it, or in another app altogether.
+#[test]
+fn background_keys_stay_in_the_window_the_task_works_in() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetDlgItem, GetForegroundWindow, SendMessageW, SetCursorPos, WM_GETTEXT,
+    };
+    use windows::core::{PCWSTR, w};
+
+    win::init().unwrap();
+    let fx = fixture_with(&["--second"]);
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    // SAFETY: looks up the fixture's windows and their Name fields.
+    let window = |title: PCWSTR| unsafe { FindWindowW(w!("FreefallFixture"), title) }.unwrap();
+    let name = |h: HWND| unsafe { GetDlgItem(Some(h), 1) }.unwrap();
+    let (task, mine) = (window(w!("Freefall Fixture")), window(w!("Freefall Fixture 2")));
+    let text = |h: HWND| {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut b = [0u16; 256];
+        // SAFETY: the buffer outlives the call and its length is passed.
+        let n = unsafe {
+            SendMessageW(
+                name(h),
+                WM_GETTEXT,
+                Some(WPARAM(256)),
+                Some(LPARAM(b.as_mut_ptr() as isize)),
+            )
+        };
+        String::from_utf16_lossy(&b[..n.0 as usize])
+    };
+    // The person's own click, not Freefall's.
+    let person_clicks = |x: i32, y: i32| {
+        let mouse = |flags: MOUSE_EVENT_FLAGS| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: two initialized mouse records on the runner's desktop.
+        unsafe {
+            SetCursorPos(x, y).unwrap();
+            SendInput(
+                &[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)],
+                size_of::<INPUT>() as i32,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let types = |t: &str| [PlannedEvent::Unicode { text: t.into() }];
+    let enter = [
+        PlannedEvent::KeyDown { key: "return".into() },
+        PlannedEvent::KeyUp { key: "return".into() },
+    ];
+    // The Name fields are at 100,12 in windows at 120,120 and 600,120.
+    let (task_at, mine_at) = ((300.0, 145.0), (780, 145));
+
+    person_clicks(mine_at.0, mine_at.1);
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        mine,
+        "the person's window is in front"
+    );
+    let mut b = win::backends(Some(target), true).unwrap();
+    let post = |b: &mut freefall_client_core::backend::Backends, e: &[PlannedEvent]| {
+        b.input.post(e, Mode::Background, Some(target))
+    };
+
+    // One window works as before: the task is in the window that was in front.
+    post(&mut b, &types("a")).unwrap();
+    assert_eq!((text(task), text(mine)), (String::new(), "a".into()));
+
+    // A numbered line acted in the first one, then the person goes on typing.
+    let click = [
+        PlannedEvent::MouseMove {
+            x: task_at.0,
+            y: task_at.1,
+        },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    for by_click in [false, true] {
+        if by_click {
+            post(&mut b, &click).unwrap();
+        } else {
+            b.input.acted_in(task.0 as i64, task_at);
+        }
+        person_clicks(mine_at.0, mine_at.1);
+        for line in [&types("b")[..], &enter] {
+            assert_eq!(post(&mut b, line).unwrap_err(), "other_window", "by click: {by_click}");
+        }
+        assert_eq!((text(task), text(mine)), (String::new(), "a".into()));
+    }
+
+    // Another app in front: the keys still reach the field typed in last.
+    let other = fixture();
+    person_clicks(300, 145);
+    let front = unsafe { GetForegroundWindow() };
+    assert!(front != task && front != mine, "another app is in front");
+    post(&mut b, &types("c")).unwrap();
+    post(&mut b, &enter).unwrap();
+    assert_eq!((text(task), text(mine)), ("c".into(), "a".into()));
+    let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
+    assert_eq!(got, "return in 1 of Freefall Fixture");
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+    assert!(other.out.try_recv().is_err());
+}
+
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);
 /// this drives the real input backend directly on the runner's desktop.
 #[test]
