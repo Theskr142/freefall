@@ -4,7 +4,8 @@
 # "Mine" is open from the start: the person's own window of the same program.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+# Add-Type warns on standard output that Quiet adds nothing public.
+Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 public class Quiet : System.Windows.Forms.Form {
     protected override bool ShowWithoutActivation { get { return true; } }
 }
