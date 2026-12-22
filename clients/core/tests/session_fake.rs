@@ -1612,3 +1612,36 @@ fn an_accessibility_query_that_fails_is_answered_with_no_elements() {
         c.log
     );
 }
+
+#[test]
+fn a_label_that_cannot_be_read_ends_what_is_queued() {
+    // It may have been "Paused". The brain never sends such a message; this is
+    // about what the client does with the input it still holds.
+    let left = |bad: &str| {
+        let (mut c, mut brain, h) = drive_session();
+        brain.say(
+            "computer.commands",
+            json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 60"), cmd("c3", "press a")]}),
+        );
+        c.pump(T).unwrap();
+        brain.expect("computer.command.results");
+        brain.0.send_text(bad.into()).unwrap();
+        std::thread::sleep(Duration::from_millis(80)); // the wait is over too
+        c.pump(T).unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        assert!(c.log.iter().any(|l| l.starts_with("bad event: ")), "{:?}", c.log);
+        let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+        posted
+    };
+    let ended = ["key_down shift", "key_up shift"];
+    for bad in [
+        r#"{"type":"computer.label.updated","data":42}"#,
+        r#"{"data":{"label":"Paused"}}"#,
+        "not json",
+    ] {
+        assert_eq!(left(bad), ended, "{bad}");
+    }
+    // Control: another message that cannot be read leaves the task going.
+    let going = left(r#"{"type":"say","data":42}"#);
+    assert!(going.contains(&"key_down a".to_string()), "{going:?}");
+}

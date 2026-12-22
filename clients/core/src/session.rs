@@ -641,12 +641,24 @@ impl<T: Transport> Client<T> {
         let event = match BrainEvent::parse(&text) {
             Ok(event) => event,
             Err(why) => {
+                // It may have been the end of the task: a label that cannot
+                // be read, or a message that does not say what it is.
+                if why.starts_with("bad envelope") || why.contains(ev::LABEL_UPDATED) {
+                    self.end_queue();
+                }
                 self.log.push(format!("bad event: {why}"));
                 return Ok(None);
             }
         };
         self.handle(&event)?;
         Ok(Some(event))
+    }
+
+    /// What is left of the task's commands never runs, and nothing stays held.
+    fn end_queue(&mut self) {
+        self.queue.clear();
+        self.wake = None;
+        self.release_input();
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -656,9 +668,7 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
-                    self.queue.clear();
-                    self.wake = None;
-                    self.release_input();
+                    self.end_queue();
                 }
                 self.labels.push(l.label.clone());
             }
