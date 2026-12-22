@@ -131,10 +131,27 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+# How servers refuse a picture for a model that reads text only: OpenRouter,
+# OpenAI, DeepSeek, Ollama, llama.cpp, vLLM, LM Studio.
+_NO_PICTURES = re.compile(
+    r"(?:support|missing data required for) image input|image input is not supported|"
+    r"image_url\W{1,3}is (?:not|only) supported|unknown variant \W?image_url|"
+    r"at most 0 image|not a multimodal model|not support images(?=[.,;\"]|$)|image inputs are not supported",
+    re.I,
+)
+
+
+def reads_text_only(error: str) -> bool:
+    """The server refused the picture of the screen: this model cannot see it."""
+    return bool(_NO_PICTURES.search(error))
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
         status = _status(e)
+        if isinstance(e, ProviderError) and reads_text_only(str(e)):
+            return "This model cannot see your screen: it reads text only. Pick a model that takes images."
         if status in (401, 403):
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
         if status == 429:

@@ -10,7 +10,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import ProviderError, StreamTiming, parse_retry_after, reads_text_only
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -143,7 +143,7 @@ async def sse_json(
         if resp.status_code >= 400:
             body = await resp.aread()
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
-            if resp.status_code == 404 and model_spec:
+            if resp.status_code == 404 and model_spec and not reads_text_only(text):
                 text += model_not_found_hint(model_spec)
             raise ProviderError(
                 text,
