@@ -699,6 +699,10 @@ fn live_rate(asked: Option<f64>) -> f64 {
     asked.filter(|f| *f > 0.0).unwrap_or(1.0).clamp(1.0, 4.0)
 }
 
+/// How soon after an action a picture is taken: one repaint at the 4 fps
+/// cadence of the Swift and Python clients.
+const REPAINT: Duration = Duration::from_millis(250);
+
 /// Live: the screen and the microphone stream to the Live model, which
 /// talks back (transcripts, and its voice with `--speak`) and acts through
 /// the same commands as a task, until Enter, Esc twice, the brain ends it, or
@@ -743,6 +747,9 @@ fn live<T: Transport>(
     let mut heard_at: Option<Instant> = None;
     let mut ended_by_brain = false;
     let mut sight = Sight::default();
+    // The brain answers a step of the model once it has a picture of what it
+    // did. So one is taken soon after, besides the regular ones.
+    let mut soon: Option<Duration> = None;
     loop {
         let now = start.elapsed();
         if now >= budget || control.is_some_and(|l| l.try_line().is_some()) {
@@ -795,7 +802,12 @@ fn live<T: Transport>(
         if let Some(line) = sight.changed(c.frames_held()) {
             output(line);
         }
-        if last_frame.is_none_or(|t| start.elapsed().saturating_sub(t) >= every) {
+        let now = start.elapsed();
+        if c.take_background_actions() != 0 {
+            soon = Some(now + REPAINT);
+        }
+        let regular = last_frame.is_none_or(|t| now.saturating_sub(t) >= every);
+        if regular || soon.is_some_and(|t| now >= t) {
             let shown = c.capture_once();
             // Nothing is left to see, and the app opened again is another one.
             // Only hidden or minimized, it can come back.
@@ -804,7 +816,10 @@ fn live<T: Transport>(
                 break;
             }
             shown?;
-            last_frame = Some(start.elapsed());
+            if regular {
+                last_frame = Some(start.elapsed());
+            }
+            soon = soon.filter(|t| *t > now);
         }
     }
     drop(mic); // off before the brain has said its last word
@@ -1009,8 +1024,6 @@ fn wait_for_task<T: Transport>(
     output: &mut impl FnMut(String),
     spoken: bool,
 ) -> Result<(), String> {
-    // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
-    const REPAINT: Duration = Duration::from_millis(250);
     const PERIOD: Duration = Duration::from_secs(1);
     let mut response: Option<Duration> = None;
     // After talking a fresh frame goes out at once, not a second later.
