@@ -43,7 +43,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, too_long, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -169,6 +169,27 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+# What a turn sends when the model has little room (too_long). The Windows app
+# lists controls before texts, so the first ones are the useful ones. With 50
+# long names and the picture, 4,096 tokens left too little for the answer.
+TIGHT_ELEMENTS = 40
+TIGHT_EDGE = 1280
+
+
+def _smaller(frame: Frame) -> Frame:
+    if max(frame.width, frame.height) <= TIGHT_EDGE:
+        return frame
+    from io import BytesIO
+
+    from PIL import Image
+
+    from ..capture.gate import downscale, encode_jpeg
+
+    with Image.open(BytesIO(frame.jpeg)) as full:
+        im = downscale(full, TIGHT_EDGE)
+    return replace(frame, jpeg=encode_jpeg(im, 80), width=im.width, height=im.height)
 
 
 @dataclass
@@ -495,6 +516,7 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
+        self._tight = False  # the model has little room: fewer elements and a smaller picture (too_long)
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
         self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
         self.last_point = None  # PointResult of the last `point` line
@@ -1777,6 +1799,9 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
+        if self._tight and parts["elements"]:
+            parts["elements_truncated"] |= len(parts["elements"]) > TIGHT_ELEMENTS
+            parts["elements"] = parts["elements"][:TIGHT_ELEMENTS]
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -1785,6 +1810,8 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
+        if self._tight and self.space == "norm1000":  # it points on a grid, whatever the picture's size
+            images = [_smaller(f) for f in images]
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
@@ -2349,6 +2376,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._tight = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2451,6 +2479,23 @@ class Brain:
                         "Your last reply could not be read by the model server. Answer in plain command "
                         "lines only, one per line, with no XML or tool-call markup."
                     )
+                    turn -= 1  # the same turn again
+                    continue
+                if (
+                    self._model_failed
+                    and too_long(exc)
+                    and not self._tight
+                    and self._turn_commands == 0
+                    and not self.killswitch.stopped
+                ):
+                    # The server refused the request before the model read it,
+                    # so nothing ran: the same turn again with less in it, and
+                    # so on until the task ends. A second refusal ends the run.
+                    self._tight = True
+                    self.print("too much for the model's context; trying this turn once more with less of the window")
+                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
+                    self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                    self.extra_images = images_before + self.extra_images
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None

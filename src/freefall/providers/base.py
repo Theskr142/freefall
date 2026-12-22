@@ -81,6 +81,14 @@ BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+# How servers refuse a request that does not fit in the model's context: Ollama
+# (two forms), llama.cpp (two forms), vLLM (two forms), LM Studio (two forms).
+_NO_ROOM = re.compile(
+    r"longer than the context length|exceeds the available context size|larger than the max context size|"
+    r"maximum context length|longer than the maximum model length|greater than the context length|"
+    r"loaded with context length",
+    re.I,
+)
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -131,8 +139,24 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+def too_long(exc: BaseException) -> bool:
+    """The model server refused the request because it does not fit in the
+    model's context. Ollama gives a model 4,096 tokens on a PC with less than
+    24 GB of graphics memory, and one app's picture and controls can need
+    more. Any other bad request is not this. LM Studio says it in an error
+    event of a stream that began with HTTP 200, so there is no status."""
+    return any(
+        isinstance(e, ProviderError) and _status(e) in (400, None) and _NO_ROOM.search(str(e)) for e in _chain(exc)
+    )
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
+    if too_long(exc):
+        return (
+            "This window is too much for the model's context length. For a model on this computer, set it to 16k "
+            "or more (in Ollama: Settings), then try again. Or pick another model."
+        )
     for e in _chain(exc):
         status = _status(e)
         if status in (401, 403):
