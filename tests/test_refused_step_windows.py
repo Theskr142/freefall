@@ -23,6 +23,7 @@ READ_ONLY = "bad_command: the field is read-only"
 UNREADABLE = "bad_command: could not read the current field value"
 NO_POINT = "bad_command: no point for the click"
 DRAG = "bad_command: dragging with a button held needs drive mode on Windows"
+WEB_PAGE = "web_page: the app shows a web page there, which Background mode cannot click or scroll. Use Drive mode"
 NO_DRAG = "background_drag: a mouse button cannot be held down in Background mode"
 
 STEPS = [
@@ -32,6 +33,8 @@ STEPS = [
     pytest.param(["move 20 20", "hold mouse left"], NO_POINT, "cannot be held", id="hold the mouse button"),
     pytest.param(["drag 10 10 60 60"], DRAG, "cannot be held", id="a drag"),
     pytest.param(["drag 10 10 60 60"], NO_DRAG, "cannot be held", id="a drag, by its own code"),
+    pytest.param(["click 20 20"], WEB_PAGE, "shows a web page", id="click in the web page of an app"),
+    pytest.param(["scroll 0 5"], WEB_PAGE, "shows a web page", id="scroll it"),
 ]
 
 
