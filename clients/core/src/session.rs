@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::ask::{self, AskEvent, Asks, Kind, Look, Outcome, Question};
 use crate::backend::{AxAction, Backends};
 use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
@@ -31,6 +32,12 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// The brain listens for the answer to a question too, and then closes the
+    /// question itself: the command that follows is its yes.
+    pub voice_answers: bool,
+    /// The launcher shows what goes ahead by itself (`ask::Question::goes_ahead`):
+    /// a send the user asked for in so many words then needs no yes.
+    pub sends_as_asked: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -52,6 +59,8 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            voice_answers: false,
+            sends_as_asked: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             live: false,
@@ -64,6 +73,17 @@ impl ClientConfig {
 pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 /// Opens an app, a folder or a URL by name (the OS shell); returns how.
 pub type Opener = Box<dyn FnMut(&str) -> Result<String, String>>;
+
+/// The same number for the same picture: a frame of an unchanged screen has the same bytes.
+fn picture(jpeg: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    jpeg.hash(&mut h);
+    h.finish()
+}
+
+/// The brain's label while it waits for the answer to a question.
+const WAITING: &str = "Waiting for you";
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
@@ -105,7 +125,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// One frame goes out a second, and a line names the frame it was planned on:
 /// two minutes, for a slow model.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
+/// As long as the frames: an app whose table changes with every frame would
+/// otherwise lose the one a slow model or a slow answer still points to.
+const KEEP_TABLES: usize = KEEP_FRAMES;
 /// Consecutive capture failures before the run ends: a capture that fails is
 /// reported and retried (a device reset, a window being redrawn), but one
 /// that never comes back ends the run with its reason instead of running out
@@ -169,11 +191,15 @@ pub struct Client<T: Transport> {
     /// mode the target's windows in it, by frame seq: pushed and dropped
     /// together with `frames`.
     frame_bounds: VecDeque<(u32, [f64; 4], Vec<[f64; 4]>)>,
+    /// A fingerprint of each kept frame's picture, by frame seq.
+    pictures: VecDeque<(u32, u64)>,
     frames: VecDeque<(u32, Mapping)>,
     /// Consecutive capture failures (`grab` errors), reset by a good frame.
     capture_failures: u32,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
+    /// Each with the first frame it was sent for: it holds until the next one.
+    /// Last, what the brain's list had no room for, when an approved click needs it.
+    tables: VecDeque<(String, u32, Vec<AxElement>, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
@@ -181,6 +207,8 @@ pub struct Client<T: Transport> {
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
     wake: Option<Instant>,
+    /// The question that waits for the person, and the answers given.
+    asks: Asks,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
@@ -225,6 +253,7 @@ impl<T: Transport> Client<T> {
             background_actions: 0,
             seq: 0,
             frame_bounds: VecDeque::new(),
+            pictures: VecDeque::new(),
             frames: VecDeque::new(),
             capture_failures: 0,
             guard,
@@ -234,6 +263,7 @@ impl<T: Transport> Client<T> {
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
+            asks: Asks::default(),
             finished: Vec::new(),
             stopped: false,
             select_all: false,
@@ -279,6 +309,13 @@ impl<T: Transport> Client<T> {
             &crate::voice::pcm_bytes(samples),
         );
         self.t.send_binary(frame)
+    }
+
+    /// The microphone is open for the answer to the question with this ID: the
+    /// sound belongs to it until [`Client::end_audio`].
+    pub fn listen_for(&mut self, id: &str) -> Result<(), String> {
+        let confirm_id = id.to_string();
+        self.send(ev::CONFIRM_LISTEN, &ConfirmListen { confirm_id })
     }
 
     /// The push to talk is over: the brain transcribes what it got and starts the task.
@@ -368,6 +405,13 @@ impl<T: Transport> Client<T> {
         }
         if self.guide_apps.is_some() && self.opens_in_guide() {
             capabilities.push(CAP_APP_OPEN.to_string());
+        }
+        if self.cfg.voice_answers {
+            capabilities.push(CAP_VOICE_ANSWER.to_string());
+        }
+        let asks = self.cfg.confirm == ConfirmPolicy::Ask && self.cfg.mode == Mode::Background;
+        if self.cfg.sends_as_asked && asks && target_app.is_some() {
+            capabilities.push("send.asked".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -527,6 +571,10 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
             self.frame_bounds.pop_front();
         }
+        self.pictures.push_back((seq, picture(&frame.jpeg)));
+        while self.pictures.len() > KEEP_FRAMES {
+            self.pictures.pop_front();
+        }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
@@ -535,9 +583,18 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let mut elements = privacy::every_element(&tree, target, size);
+        let truncated = elements.len() > privacy::MAX_ELEMENTS;
+        // The check before an approved click needs the rest of its row too.
+        let rest = elements.split_off(elements.len().min(privacy::MAX_ELEMENTS));
+        let rest = if self.cfg.confirm == ConfirmPolicy::Ask {
+            rest
+        } else {
+            Vec::new()
+        };
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+            && let Some((table, .., before)) = self.tables.back()
+            && *before == rest
         {
             let table = table.clone();
             return self.send(
@@ -554,7 +611,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back((table.clone(), seq, elements.clone(), rest));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
@@ -645,13 +702,17 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = self.asks.until().map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.pending.pop_front() {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.close_late_question()?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(frame)) => {
                 // The Live model's voice: played when this session asked for it, dropped otherwise.
                 if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
@@ -662,9 +723,13 @@ impl<T: Transport> Client<T> {
                 }
                 return Ok(None);
             }
-            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+            Some(Incoming::Closed) => {
+                self.asks.close(Outcome::Gone, Instant::now());
+                return Err(closed(self.t.close_reason()));
+            }
             Some(Incoming::Text(t)) => t,
         };
+        self.close_late_question()?;
         // An event this client cannot read is reported and dropped: the
         // macOS client ignores a payload it cannot decode too, and ending the
         // session over one bad frame loses the user's task.
@@ -674,7 +739,7 @@ impl<T: Transport> Client<T> {
                 // It may have been the end of the task: a label that cannot
                 // be read, or a message that does not say what it is.
                 if why.starts_with("bad envelope") || why.contains(ev::LABEL_UPDATED) {
-                    self.end_queue();
+                    self.end_queue()?;
                 }
                 self.log.push(format!("bad event: {why}"));
                 return Ok(None);
@@ -685,11 +750,15 @@ impl<T: Transport> Client<T> {
     }
 
     /// What is left of the task's commands never runs, and nothing stays held.
-    fn end_queue(&mut self) {
+    /// A question to the person ends with it, and so does a yes not used yet.
+    fn end_queue(&mut self) -> Result<(), String> {
         self.queue.clear();
         self.wake = None;
         self.no_app_opens();
         self.release_input();
+        self.close_question(Outcome::Gone)?;
+        self.asks.forget_yes();
+        Ok(())
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -699,7 +768,9 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
-                    self.end_queue();
+                    self.end_queue()?;
+                } else if l.label != WAITING {
+                    self.asks.closed_by_brain(self.cfg.voice_answers, Instant::now());
                 }
                 self.labels.push(l.label.clone());
             }
@@ -715,6 +786,7 @@ impl<T: Transport> Client<T> {
                     self.run_queue()?;
                 }
             }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask => self.ask(r)?,
             BrainEvent::ConfirmRequest(r) => {
                 let approved = !self.stopped
                     && match self.confirmer.as_mut() {
@@ -773,6 +845,182 @@ impl<T: Transport> Client<T> {
             | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// Open the brain's question, or answer no when it cannot be asked here.
+    fn ask(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        // The brain asks one thing at a time: the one before is over for it.
+        self.close_question(Outcome::Gone)?;
+        let asked = if self.stopped {
+            Err("stopped by the user".to_string())
+        } else if self.cfg.mode != Mode::Background || self.binding().is_none() {
+            Err("only Background mode in one app asks".into())
+        } else {
+            Asks::question(r).map_err(str::to_string)
+        };
+        let asked = asked.and_then(|(mut q, cmd_id)| {
+            if self.asks.knows(&cmd_id) && !self.asks.ask_again(&cmd_id, &q) {
+                return Err("this command was asked about before".into());
+            }
+            let look = self.look().and_then(|mut look| {
+                q.text = look.question(&q.line).ok_or("it cannot be shown in full")?;
+                Ok(look)
+            });
+            let look = look.inspect_err(|_| {
+                let step = if q.kind == Kind::Send {
+                    "press Send"
+                } else {
+                    "do this step"
+                };
+                self.asks.tell(&format!(
+                    "Freefall cannot check this window well enough to ask you. Please {step} yourself."
+                ));
+            })?;
+            // Only words the person can see go ahead without a yes.
+            q.goes_ahead = q.goes_ahead.filter(|_| look.words_asked && self.cfg.sends_as_asked);
+            Ok((q, cmd_id, look))
+        });
+        match asked {
+            Ok((question, cmd_id, look)) => {
+                self.asks.open(question, cmd_id, look, Instant::now());
+                Ok(())
+            }
+            Err(why) => {
+                if let Some(cmd_id) = r.cmd_id.as_deref().filter(|c| !c.is_empty()) {
+                    self.asks.refuse(cmd_id);
+                }
+                self.log
+                    .push(format!("confirm no ({why}): {}", ask::one_line(&r.summary)));
+                self.reply(&r.confirm_id, false)
+            }
+        }
+    }
+
+    fn reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// The question that waits for an answer now.
+    pub fn question(&self) -> Option<&Question> {
+        self.asks.current()
+    }
+
+    /// The person's answer to the question with this ID, spoken or typed.
+    /// False when it changed nothing: another ID, a question that is closed,
+    /// or Esc twice before the answer.
+    pub fn answer(&mut self, id: &str, yes: bool) -> Result<bool, String> {
+        self.close_late_question()?;
+        self.poll_user()?;
+        if self.question().is_none_or(|q| q.id != id) {
+            return Ok(false);
+        }
+        self.close_question(if yes { Outcome::Yes } else { Outcome::No })?;
+        Ok(true)
+    }
+
+    /// Close the open question, if there is one, and tell the brain. The run
+    /// calls it with [`Outcome::Gone`] when it ends.
+    pub fn close_question(&mut self, how: Outcome) -> Result<(), String> {
+        let Some(q) = self.asks.close(how, Instant::now()) else {
+            return Ok(());
+        };
+        let word = match how {
+            Outcome::Yes => "yes",
+            Outcome::No => "no",
+            Outcome::Gone => "gone",
+        };
+        self.log.push(format!("confirm {word}: {}", q.text));
+        self.reply(&q.id, how == Outcome::Yes)
+    }
+
+    fn close_late_question(&mut self) -> Result<(), String> {
+        if self.asks.until().is_some_and(|t| Instant::now() >= t) {
+            self.close_question(Outcome::Gone)?;
+        }
+        Ok(())
+    }
+
+    /// Questions opened and closed since the last call.
+    pub fn ask_events(&mut self) -> Vec<AskEvent> {
+        self.asks.events()
+    }
+
+    /// How long questions have waited for the person in this session. A
+    /// run's time limit leaves it out.
+    pub fn time_asked(&self) -> Duration {
+        self.asks.waited(Instant::now())
+    }
+
+    /// The target app as it is now, for the check before an approved command.
+    fn look(&mut self) -> Result<Look, String> {
+        let target = self.binding().ok_or("no_target_app")?;
+        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        self.b.capture.refresh();
+        let bounds = self.b.capture.display_bounds(self.cfg.scope.display());
+        let windows = self.b.capture.windows();
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds.ok_or("unknown display")?, &windows)
+            .map_err(|_| "the app has no window")?;
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let typed = self.b.ax.typed()?;
+        let control = self.b.input.focus(target);
+        let focus = control.and_then(|c| Some((c, self.b.ax.focused(target, c)?)));
+        let elements = privacy::every_element(&tree, target, m.frame);
+        Ok(Look::new(plan.keep.unwrap_or_default(), focus, typed, &tree, &elements))
+    }
+
+    /// The person said yes to what they saw. Look again: other words in the
+    /// app's boxes or dialogs, or another control for a key, and nothing is
+    /// sent. `stale_target` makes the brain plan, and ask, again. A click by
+    /// position (`same_place`) and a numbered press check the row they are on too.
+    fn as_approved(&mut self, then: Look, line: &Line) -> Result<[Look; 2], String> {
+        let now = self.look().map_err(|_| "stale_target")?;
+        let place = line.is_element() || line.point().is_some();
+        if !then.same_words(&now) || !place && (now.focus.is_none() || now.focus != then.focus) {
+            return Err("stale_target".into());
+        }
+        Ok([then, now])
+    }
+
+    /// A click by position the person said yes to: what is at the point must be
+    /// what the model saw there. The row it is on is read again, and where the
+    /// app names nothing at the point, its whole picture must be the same.
+    fn same_place(&mut self, seq: u32, m: Mapping, line: &Line) -> Result<(), String> {
+        const STALE: &str = "stale_target";
+        let target = self.binding().ok_or("no_target_app")?;
+        let mut points: Vec<[i64; 2]> = line.point().into_iter().map(|(x, y)| [x, y]).collect();
+        if let Line::Drag { x2, y2, .. } = *line {
+            points.push([x2, y2]);
+        }
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let now = privacy::every_element(&tree, target, m.frame);
+        let then = self.tables.iter().rev().find(|(_, first, ..)| *first <= seq);
+        let (.., then, rest) = then.ok_or(STALE)?;
+        let then = [then.as_slice(), rest].concat();
+        let rows: Vec<Option<bool>> = points.iter().map(|p| ask::same_row(&then, &now, *p)).collect();
+        if rows.contains(&Some(false)) {
+            return Err(STALE.into());
+        }
+        if rows.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        let display = self.cfg.scope.display();
+        let bounds = self.b.capture.display_bounds(display).ok_or(STALE)?;
+        let windows = self.b.capture.windows();
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds, &windows).map_err(|_| STALE)?;
+        if plan.region != m.region {
+            return Err(STALE.into());
+        }
+        // Compared here and thrown away.
+        let frame = self.b.capture.grab(display, &plan)?;
+        let same = self.guard.allow(frame.owner, self.b.probe.as_ref())
+            && self.pictures.iter().any(|p| *p == (seq, picture(&frame.jpeg)));
+        if same { Ok(()) } else { Err(STALE.into()) }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -897,6 +1145,15 @@ impl<T: Transport> Client<T> {
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         // A select-all holds for the very next input line only.
         let select_all = std::mem::take(&mut self.select_all);
+        // A command the person was asked about runs once, on their yes.
+        if self.cfg.voice_answers && self.asks.is_open_for(&c.cmd_id) {
+            self.asks.closed_by_brain(true, Instant::now());
+        }
+        let approved = match self.asks.take(&c.cmd_id) {
+            None => None,
+            Some(None) => return Err("bad_command: the person did not say yes to this".into()),
+            Some(Some(look)) => Some(self.as_approved(look, &line)?),
+        };
         if self.holds_select_all() && is_select_all(&line) {
             // No key reaches the app here: remember it, and let the next
             // `type #N` set the field's whole text through accessibility.
@@ -904,7 +1161,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "ax-select-all" }));
         }
         if line.is_element() {
-            return self.run_element(c, &line, select_all);
+            return self.run_element(c, &line, select_all, approved.as_ref());
         }
         // Nothing is selected in the app: `press delete` would remove one
         // character and `type "..."` would add to the text.
@@ -939,6 +1196,9 @@ impl<T: Transport> Client<T> {
         }
         if line.point().is_some() {
             self.frame_in_place(seq, &events)?;
+            if approved.is_some() {
+                self.same_place(seq, mapping, &line)?;
+            }
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => {
@@ -1079,7 +1339,15 @@ impl<T: Transport> Client<T> {
         self.cfg.mode == Mode::Background && matches!(self.cfg.platform.as_deref(), Some("linux" | "windows"))
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line, select_all: bool) -> Result<Value, String> {
+    /// `approved`: the app as it looks now and as the person saw it, when they
+    /// said yes to this press.
+    fn run_element(
+        &mut self,
+        c: &WireCommand,
+        line: &Line,
+        select_all: bool,
+        approved: Option<&[Look; 2]>,
+    ) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -1089,12 +1357,12 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let (.., table, rest) = self.tables.iter().find(|(t, ..)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let fresh = privacy::every_element(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -1113,7 +1381,20 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let listed = &fresh[..fresh.len().min(privacy::MAX_ELEMENTS)];
+        let current = listed.iter().find(|e| same(e)).cloned().ok_or("stale_target")?;
+        if let Some([then, now]) = approved {
+            // A look-alike in another window, or the same button under other words.
+            let at = m.to_global(current.x + current.w / 2, current.y + current.h / 2)?;
+            let at = [at.0, at.1];
+            let row = [current.x + current.w / 2, current.y + current.h / 2];
+            if ask::same_row(&[table.as_slice(), rest].concat(), &fresh, row) == Some(false)
+                || current.dialog != el.dialog
+                || privacy::window_at(&then.windows, at) != privacy::window_at(&now.windows, at)
+            {
+                return Err("stale_target".into());
+            }
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1216,6 +1497,8 @@ impl<T: Transport> Client<T> {
         };
         self.send(ev::INPUT_NACK, &nack)?;
         self.send_results()?;
+        self.close_question(Outcome::Gone)?;
+        self.asks.forget_yes();
         Ok(d)
     }
 

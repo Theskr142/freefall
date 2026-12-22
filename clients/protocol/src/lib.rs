@@ -26,6 +26,7 @@ pub mod ev {
     pub const TASK_DISMISS: &str = "task.dismiss";
     pub const TASK_FINISH: &str = "task.finish";
     pub const CONFIRM_REPLY: &str = "confirm.reply";
+    pub const CONFIRM_LISTEN: &str = "confirm.listen";
     pub const CLIENT_STATE: &str = "client.state";
     pub const FRAME_META: &str = "media.frame.meta";
     pub const LIVE_START: &str = "live.start";
@@ -57,7 +58,7 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 19] = [
+pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_AUDIO_END,
@@ -67,6 +68,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::TASK_DISMISS,
     ev::TASK_FINISH,
     ev::CONFIRM_REPLY,
+    ev::CONFIRM_LISTEN,
     ev::CLIENT_STATE,
     ev::FRAME_META,
     ev::LIVE_START,
@@ -104,6 +106,8 @@ pub const CAP_LIVE: &str = "live";
 pub const CAP_VOICE_OUT: &str = "voice.out";
 /// Guide mode may ask this client to open an app; the client asks the user.
 pub const CAP_APP_OPEN: &str = "app.open";
+/// Sent by a session that opens the microphone for the answer to a question.
+pub const CAP_VOICE_ANSWER: &str = "voice.answer";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -264,6 +268,12 @@ pub struct ConfirmReply {
     pub approved: bool,
 }
 
+/// The microphone is open for the answer to this question.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ConfirmListen {
+    pub confirm_id: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f64,
@@ -405,6 +415,13 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+    /// What it is about: send, delete, pay or other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The user asked for exactly this: it needs no yes, only this many seconds
+    /// in which the user can see or hear it and say no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_ahead_s: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
