@@ -359,6 +359,9 @@ def failure_note(result, message: str) -> str:
 
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
+# A big page or a busy PC needs seconds to read an app's controls, and the
+# client reads one thing at a time.
+AX_QUERY_S = 10.0
 # Microphone chunks kept while Live connects: as many as LiveAgent.audio_q holds.
 MAX_LIVE_WAITING_CHUNKS = 500
 
@@ -1985,7 +1988,7 @@ class Session:
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
         key = "ax_" + uuid.uuid4().hex
-        reply = await self.request(key, "ax.query", 2.0, query_id=key)
+        reply = await self.request(key, "ax.query", AX_QUERY_S, query_id=key)
         if not reply:
             return None
         wins = reply.get("windows")
