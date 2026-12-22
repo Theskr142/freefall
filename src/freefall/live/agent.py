@@ -27,14 +27,15 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import NAME_KEYS, POINTER, VERB_ALIASES, Command, Rejected, element_name, parse_line
 from ..decide.base import Question
+from ..elements import ElementTable, _clean_text
 from ..platforms import resolve_platform
 from ..providers.base import ProviderError
 from ..redact import MARK, error_text, redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import TEXT_INPUTS, Found, Resolver
 
 
 def live_prompt(platform: str | None = None) -> str:
@@ -66,6 +67,14 @@ Tools:
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 LIVE_PROMPT = live_prompt()
+
+# Windows and Linux in Background mode: one app, and not the user's keyboard.
+ONE_APP = """
+
+Here you see and act on one app only, in the background; the user may be working in another window. Instead of the above:
+- To write into a field: type @"the field" "text", without a click. The text is added to what is in it.
+- No shortcut with ctrl, alt or win works, so you cannot replace the text that is in a field: say so.
+- What opens in another app does not show."""
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -198,6 +207,25 @@ def _draw_ref(line: str) -> re.Match[str] | None:
     if not coords or (len(coords) == 2 and verb in {"line", "arrow"}):
         return token
     return None
+
+
+# How Live names what the planner writes as `type #N "text"`.
+INTO_FIELD = 'type @"the field" "text"'
+_SELECT_ALL = re.compile(r"press\s+(?:ctrl|control)\s*\+\s*a$", re.IGNORECASE)
+
+
+def typed_into(line: str) -> tuple[str | None, str | None, str] | None:
+    """`type @"the field" "text"` and `type @t1 "text"` as (description, ref,
+    quoted text), None for any other line. `type @t1 hello` is text."""
+    m = _VERB.match(line)
+    if not m or VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) != "type":
+        return None
+    rest = line[m.end() :].lstrip()
+    ref = REF.match(rest)
+    text = rest[ref.end() :].strip() if ref else ""
+    if ref is None or text[:1] not in ('"', "'"):
+        return None
+    return ref.group(1) or ref.group(2), ref.group(3), text
 
 
 @dataclass
@@ -406,6 +434,22 @@ def named_target(found: Found) -> dict:
     return found.element if found.element is not None else {"role": found.role, "title": found.label}
 
 
+def field_number(found: Found, table: ElementTable | None) -> int | None:
+    """The number of the text field that was found, in this list: the same
+    name and place, or the field under a point found on the picture."""
+    for n, el in table.elements.items() if table else ():
+        if el["role"] not in TEXT_INPUTS:
+            continue
+        if (c := found.element) is None:
+            if el["x"] <= found.x < el["x"] + el["w"] and el["y"] <= found.y < el["y"] + el["h"]:
+                return n
+        elif all(el[k] == c.get(k) for k in ("role", "x", "y", "w", "h")) and element_name(el) == element_name(
+            {k: _clean_text(c.get(k)) for k in NAME_KEYS}
+        ):
+            return n
+    return None
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -480,7 +524,9 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(live_prompt(getattr(self.s, "platform", None)), TOOLS)
+        platform = resolve_platform(getattr(self.s, "platform", None))
+        one_app = getattr(self.s, "mode", "") == "background" and platform in ("windows", "linux")
+        await self.backend.connect(live_prompt(platform) + (ONE_APP if one_app else ""), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -1092,6 +1138,33 @@ class LiveAgent:
         self.line_targets = [named_target(f) for f in found]
         return resolved, None
 
+    async def _resolve_type(self, desc: str | None, ref: str | None, text: str) -> tuple:
+        """A named field by its number in the client's list of controls, as
+        (line, error, list). So it takes text without a click and without the
+        keyboard, also in an app that ignores both in the background."""
+        if ref:
+            f, err = await self._refresh_ref(ref)
+            if err:
+                return None, err, None
+        else:
+            f = await self.resolver.find(desc, fields=True)
+        table = self.s.elements.latest
+        if f is None:
+            fields = [el for el in table.elements.values() if el["role"] in TEXT_INPUTS] if table else []
+            names = ", ".join(repr(element_name(el)[:40]) for el in fields[:8])
+            return None, f"no text field {desc!r}; the text fields here: {names or 'none in the list'}", None
+        try:
+            async with asyncio.timeout(2.5):  # the list comes right after a picture
+                while (n := field_number(f, table)) is None:
+                    table = await self.s.elements.next_table(table)
+        except TimeoutError:
+            return None, f"{desc or ref} is not in the app's list of text fields; click it, then type", None
+        line = f"type #{n} {text}"
+        p = parse_line(line, elements=table)
+        if not isinstance(p, Command):
+            return None, f"bad line: {getattr(p, 'reason', line)}", None
+        return line, None, table
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -1119,16 +1192,36 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 ran = RAN[asyncio.current_task()] = {"done": done}
-                for line in batch:
-                    resolved, err = await self._resolve_line(line.strip())
+                select: list[str] = []  # a select-all that waits for the field whose text the next line replaces
+                for line, after in zip(batch, (*batch[1:], "")):
+                    line, table = line.strip(), None
+                    if into := typed_into(line):
+                        resolved, err, table = await self._resolve_type(*into)
+                    else:
+                        resolved, err = await self._resolve_line(line)
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    if _SELECT_ALL.match(line) and typed_into(after.strip()):
+                        # In the background it counts only for a `type #N` in the same call.
+                        select = [resolved]
+                        continue
                     ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
-                    named = self.line_targets
-                    out = await (self.s.live_act([resolved], named) if named else self.s.live_act([resolved]))
+                    if table is not None:
+                        out = await self.s.live_act([*select, resolved], table=table)
+                        out = [o.replace(resolved, line, 1) for o in out]
+                        if select and len(out) == 1 and not act_failed(out[0]):
+                            out.append(f"{line} (denied: stopped before it ran)")
+                    elif named := self.line_targets:
+                        out = await self.s.live_act([resolved], named)
+                    else:
+                        out = await self.s.live_act([resolved])
                     del ran["line"]
-                    status = out[-1] if out else "no result"
-                    done.append(status)
+                    select = []
+                    # Live names its fields, it knows no numbers.
+                    done += [o.replace("type #N", INTO_FIELD) for o in (out if table is not None else out[-1:])]
+                    status = done[-1] if out else "no result"
+                    if not out:
+                        done.append(status)
                     self.last_act_t = self.s.clock.now()
                     if act_failed(status):
                         if act_denied(status):
