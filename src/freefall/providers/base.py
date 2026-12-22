@@ -327,6 +327,21 @@ def too_long(exc: BaseException) -> bool:
     return any(isinstance(e, ProviderError) and _status(e) == 400 and _NO_ROOM.search(str(e)) for e in _chain(exc))
 
 
+# How servers refuse a picture for a model that reads text only: OpenRouter,
+# OpenAI, DeepSeek, Ollama, llama.cpp, vLLM.
+_NO_PICTURES = re.compile(
+    r"(?:support|missing data required for) image input|image input is not supported|"
+    r"image_url\W{1,3}is (?:not|only) supported|unknown variant \W?image_url|"
+    r"at most 0 image|not a multimodal model",
+    re.I,
+)
+
+
+def reads_text_only(error: str) -> bool:
+    """The server refused the picture of the screen: this model cannot see it."""
+    return bool(_NO_PICTURES.search(error))
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     if too_long(exc):
@@ -338,6 +353,8 @@ def next_step(exc: BaseException) -> str | None:
         status = _status(e)
         if step := _blocked_on_the_way(e, status):
             return step
+        if isinstance(e, ProviderError) and reads_text_only(str(e)):
+            return "This model cannot see your screen: it reads text only. Pick a model that takes images."
         if why := refusal(e):
             from ..config import from_tray
 
