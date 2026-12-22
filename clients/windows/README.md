@@ -104,7 +104,8 @@ Freefall runs as administrator, because the app would get the same rights.
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
+first, the input monitor stopped (so Esc twice could no longer be heard) or the
+run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
 `--text`. The Linux client (`freefall-linux`) shares this runner.
 
 A connection check can succeed before the brain needs a model. If a task

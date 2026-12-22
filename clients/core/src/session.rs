@@ -357,6 +357,11 @@ impl<T: Transport> Client<T> {
         std::mem::take(&mut self.background_actions)
     }
 
+    /// Why everything stopped: Esc pressed twice, or the input monitor stopped.
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.arbiter.kill.reason()
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);

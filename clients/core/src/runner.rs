@@ -28,8 +28,8 @@ use crate::earlier::Earlier;
 use crate::fakes;
 use crate::guide_apps::GuideApps;
 use crate::owner;
-use crate::privacy::{CaptureScope, SCREEN_GONE, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::MONITOR_LOST;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 use crate::voice::{self, AudioSink, Control, OpenMic};
@@ -515,8 +515,8 @@ pub fn run_with_output(
     for s in &c.said {
         output(format!("say: {s}"));
     }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+    if let Some(line) = stopped_line(&c) {
+        output(line);
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -530,7 +530,22 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.and_then(|()| lost_monitor(&c))
+}
+
+/// The exit line for a run that Esc twice or a lost input monitor stopped.
+fn stopped_line<T: Transport>(c: &Client<T>) -> Option<String> {
+    c.stopped()
+        .then(|| format!("stopped: {}", c.stop_reason().unwrap_or("Esc pressed twice")))
+}
+
+/// A run that a lost input monitor stopped failed: exit 1, with the reason
+/// on stderr. The user's own Esc twice did not.
+fn lost_monitor<T: Transport>(c: &Client<T>) -> Result<(), String> {
+    match c.stop_reason() {
+        Some(reason) if c.stopped() && reason == MONITOR_LOST => Err(reason.into()),
+        _ => Ok(()),
+    }
 }
 
 /// One confirmation: the question on stdout, the answer from the launcher
@@ -1814,6 +1829,46 @@ mod tests {
             "done",
         ];
         assert_eq!(frame_times(Mode::Background, &[(0, lines)], 1100), [0, 1000]);
+    }
+
+    #[test]
+    fn the_stopped_line_names_why_the_run_stopped() {
+        use crate::safety::{MONITOR_LOST_TAG, UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+
+        let esc = |tag, t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag,
+            t,
+        };
+        // The exit line and the run's result.
+        let end = |events: &[UserEvent]| {
+            let (transport, _brain) = mem_pair();
+            let (backends, _) = fakes::backends(None);
+            let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+            assert_eq!((stopped_line(&c), lost_monitor(&c)), (None, Ok(())));
+            for e in events {
+                c.on_user_event(*e).unwrap();
+            }
+            (stopped_line(&c), lost_monitor(&c))
+        };
+        let lost = [esc(MONITOR_LOST_TAG, 5.0), esc(MONITOR_LOST_TAG, 5.01)];
+        assert_eq!(
+            end(&lost),
+            (Some(format!("stopped: {MONITOR_LOST}")), Err(MONITOR_LOST.to_string()))
+        );
+        assert_eq!(
+            MONITOR_LOST,
+            "the input monitor stopped, so Esc twice could no longer be heard"
+        );
+        // The user's own stop is not a failure.
+        let real = [esc(0, 1.0), esc(0, 1.2)];
+        assert_eq!(end(&real), (Some("stopped: Esc pressed twice".into()), Ok(())));
+        // A loss after a real Esc twice keeps the first reason.
+        assert_eq!(
+            end(&[real[0], real[1], lost[0], lost[1]]),
+            (Some("stopped: Esc pressed twice".into()), Ok(()))
+        );
     }
 
     #[test]
