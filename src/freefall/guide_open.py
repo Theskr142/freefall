@@ -20,6 +20,8 @@ ACK_TIMEOUT_S = 60
 MAX_NAME_CHARS = 64
 # Words that name no app on their own.
 COMMON = frozenset("a an the my app apps application program open start launch run microsoft windows".split())
+# Words most requests hold anyway: they name an app only in its whole name ("open To Do").
+SMALL = frozenset("do to get help how me this in on it quick link tool desktop screen".split())
 JOINED_WORDS = 4  # "power point" names PowerPoint: up to this many words read as one
 _WORD = re.compile(r"[^\W_]+")
 
@@ -31,7 +33,7 @@ NOT_ASKED = (
 )
 ONCE = "Guide mode opens one app per request. Go on by answering, pointing and drawing."
 FAILED = (
-    "the app did not open. Do not write open again: tell the user in your answer, say where to find the app, "
+    "the app did not open in time, or not at all. Do not write open again: tell the user in your answer, say where to find the app, "
     "and let them open it."
 )
 
@@ -67,13 +69,14 @@ def named(name: str, request: str) -> bool:
     if not asked:
         return False
     parts = [w for w in words(name) if w not in COMMON]
-    if any(w in asked for w in parts if len(w) > 1):
+    if any(w in asked for w in parts if len(w) > 1 and w not in SMALL):
         return True
-    whole = "".join(words(name))
-    if not parts or len(whole) < 2:
+    # "to do" names Microsoft To Do as well.
+    whole = {w for w in ("".join(words(name)), "".join(parts)) if len(w) > 1}
+    if not parts or not whole:
         return False
     joined = {"".join(asked[i : i + n]) for n in range(1, JOINED_WORDS + 1) for i in range(len(asked) - n + 1)}
-    if whole in joined:
+    if whole & joined:
         return True
     return any(len(w) > 1 and not w.isascii() and w in a for w in parts for a in asked)
 
