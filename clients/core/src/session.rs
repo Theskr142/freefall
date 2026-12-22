@@ -31,6 +31,9 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// The brain listens for the answer to a question too, and then closes the
+    /// question itself: the command that follows is its yes.
+    pub voice_answers: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -52,6 +55,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            voice_answers: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             live: false,
@@ -64,6 +68,9 @@ impl ClientConfig {
 pub type Confirmer = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 /// Opens an app, a folder or a URL by name (the OS shell); returns how.
 pub type Opener = Box<dyn FnMut(&str) -> Result<String, String>>;
+
+/// The brain's label while it waits for the answer to a question.
+const WAITING: &str = "Waiting for you";
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
@@ -632,6 +639,8 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                     self.close_question(Outcome::Gone)?;
                     self.asks.forget_yes();
+                } else if l.label != WAITING {
+                    self.asks.closed_by_brain(self.cfg.voice_answers, Instant::now());
                 }
                 self.labels.push(l.label.clone());
             }
@@ -929,6 +938,9 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         // A command the person was asked about runs once, on their yes.
+        if self.cfg.voice_answers && self.asks.is_open_for(&c.cmd_id) {
+            self.asks.closed_by_brain(true, Instant::now());
+        }
         let approved = match self.asks.take(&c.cmd_id) {
             None => None,
             Some(None) => return Err("bad_command: the person did not say yes to this".into()),

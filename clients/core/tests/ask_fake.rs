@@ -342,6 +342,54 @@ fn the_end_of_the_task_ends_the_question_and_an_unused_yes() {
 }
 
 #[test]
+fn a_question_the_brain_closed_is_a_yes_only_where_the_brain_listens() {
+    // The brain's label leaves "Waiting for you", or the command just comes.
+    for label in [true, false] {
+        for listens in [true, false] {
+            for changed in [false, true] {
+                let mut s = start(Mode::Background);
+                s.c.cfg.voice_answers = listens;
+                s.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+                s.ask("c1");
+                s.say(ev::LABEL_UPDATED, json!({"label": "Waiting for you"}));
+                assert!(s.c.question().is_some());
+                if label {
+                    s.say(ev::LABEL_UPDATED, json!({"label": "Working"}));
+                    assert_eq!(s.c.question(), None);
+                    assert!(!s.c.answer("kc1", true).unwrap());
+                }
+                if changed {
+                    s.h.tree.borrow_mut()[1].value = Some("I quit".into());
+                }
+                let want = match (listens, changed) {
+                    (false, _) => NOT_YES,
+                    (true, true) => "stale_target",
+                    (true, false) => "ok",
+                };
+                assert_eq!(s.replies(), [], "the brain knows");
+                assert_eq!(s.run("c1", "press #1"), want, "{label} {listens} {changed}");
+                assert_eq!(s.run("c1", "press #1"), NOT_YES);
+                assert_eq!(s.done(), usize::from(want == "ok"));
+                if listens || label {
+                    assert_eq!(s.lines()[1..], ["asked kc1 gone"]);
+                }
+            }
+        }
+    }
+    // The end of the task ends that yes too, and Esc twice still wins.
+    let mut s = start(Mode::Background);
+    s.c.cfg.voice_answers = true;
+    s.ask("c1");
+    s.say(ev::LABEL_UPDATED, json!({"label": "Working"}));
+    s.say(ev::LABEL_UPDATED, json!({"label": "Paused"}));
+    assert_eq!(s.run("c1", "press #1"), NOT_YES);
+    s.ask("c2");
+    s.esc_twice();
+    s.run("c2", "press #1");
+    assert_eq!(s.done(), 0);
+}
+
+#[test]
 fn an_app_that_changed_after_the_question_gets_nothing() {
     type Change = fn(&Chat);
     let changes: [(&str, Change, &[&str]); 6] = [

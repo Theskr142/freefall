@@ -65,7 +65,8 @@ pub struct Question {
 pub enum Outcome {
     Yes,
     No,
-    /// Closed without an answer: out of time, Stop, or the task ended.
+    /// Closed without an answer from here: out of time, Stop, the end of the
+    /// task, or the brain closed it itself.
     Gone,
 }
 
@@ -225,7 +226,7 @@ impl Asks {
     }
 
     pub(crate) fn knows(&self, cmd_id: &str) -> bool {
-        self.open.as_ref().is_some_and(|o| o.cmd_id == cmd_id) || self.answers.iter().any(|(c, _)| c == cmd_id)
+        self.is_open_for(cmd_id) || self.answers.iter().any(|(c, _)| c == cmd_id)
     }
 
     /// Open `question`; the one before must be closed.
@@ -251,10 +252,19 @@ impl Asks {
 
     /// Close the open question. Returns its ID and text for the reply.
     pub(crate) fn close(&mut self, how: Outcome, now: Instant) -> Option<Question> {
+        self.close_with(how, how == Outcome::Yes, now)
+    }
+
+    /// The brain closed the question itself. `heard`: it listens for the
+    /// answer, so a command that follows is its yes.
+    pub(crate) fn closed_by_brain(&mut self, heard: bool, now: Instant) {
+        self.close_with(Outcome::Gone, heard, now);
+    }
+
+    fn close_with(&mut self, how: Outcome, yes: bool, now: Instant) -> Option<Question> {
         let o = self.open.take()?;
         self.waited += now.saturating_duration_since(o.since);
-        self.answers
-            .push_back((o.cmd_id, (how == Outcome::Yes).then_some(o.look)));
+        self.answers.push_back((o.cmd_id, yes.then_some(o.look)));
         while self.answers.len() > KEEP_ANSWERS {
             self.answers.pop_front();
         }
@@ -262,10 +272,15 @@ impl Asks {
         Some(o.question)
     }
 
+    /// Is this the command the open question is about?
+    pub(crate) fn is_open_for(&self, cmd_id: &str) -> bool {
+        self.open.as_ref().is_some_and(|o| o.cmd_id == cmd_id)
+    }
+
     /// Use the answer for a command. None: it was never asked about. The yes
     /// is used up here, whatever happens to the command next.
     pub(crate) fn take(&mut self, cmd_id: &str) -> Option<Option<Look>> {
-        if self.open.as_ref().is_some_and(|o| o.cmd_id == cmd_id) {
+        if self.is_open_for(cmd_id) {
             return Some(None);
         }
         let (_, look) = self.answers.iter_mut().find(|(c, _)| c == cmd_id)?;
