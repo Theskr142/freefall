@@ -457,6 +457,7 @@ fn a_spoken_yes_that_has_to_be_asked_again_opens_the_second_question() {
 
 #[test]
 fn the_microphone_stays_with_a_send_that_went_ahead_until_the_brain_goes_on() {
+    type Next = fn(&mut Chat);
     let heard = |s: &Chat| s.c.heard_question().map(|q| q.id.clone());
     let went = |more: Value, yes: bool| {
         let mut s = start_with(Mode::Background, |cfg| {
@@ -471,7 +472,7 @@ fn the_microphone_stays_with_a_send_that_went_ahead_until_the_brain_goes_on() {
         s
     };
     let goes = json!({"about": "send", "goes_ahead_s": 3.0});
-    let next: [(&str, fn(&mut Chat)); 4] = [
+    let next: [(&str, Next); 4] = [
         ("Working", |s| s.say(ev::LABEL_UPDATED, json!({"label": "Working"}))),
         ("Paused", |s| s.say(ev::LABEL_UPDATED, json!({"label": "Paused"}))),
         ("the command", |s| assert_eq!(s.run("c1", "press #1"), "ok")),
