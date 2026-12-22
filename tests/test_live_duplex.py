@@ -433,6 +433,7 @@ def _duplex_agent(model="gemini-live-duplex-1"):
 
     async def live_act(lines):
         ran.append(lines)
+        s.sent_cmd_id = f"c_{len(ran)}"  # it is with the app
         started.set()
         await release.wait()  # a slow line: still running when the user talks
         return [f"{lines[-1]} (ok)"]
@@ -524,8 +525,92 @@ def test_duplex_talking_over_a_running_tool_call_stops_it():
             await _settle()
             # Stopped inside its first line: the second never ran, and the model is told why.
             assert ran == [['click @"Safari"']]
-            assert _results(sock)["c1"] == {"ok": False, "error": "stopped: the user started talking over you"}
+            assert _results(sock)["c1"] == {
+                "ok": False,
+                "error": "stopped: the user started talking over you",
+                "done": [],
+                "unsure": 'click @"Safari": may have run, look first',
+            }
             assert not agent.tasks
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("how", ["talks over it", "stops it"])
+def test_duplex_a_stopped_action_says_what_already_ran(how):
+    """Or the model does it all again, and the message goes out twice."""
+
+    async def run():
+        agent, s, sock, _, ran = _duplex_agent()
+        lines = ['click @"Message"', 'type "On my way"', "press enter", "wait 500"]
+        entered = asyncio.Event()
+
+        async def live_act(sent):
+            ran.append(sent[0])
+            s.sent_cmd_id = f"c_{len(ran)}"
+            if sent == ["press enter"]:
+                entered.set()
+                await asyncio.Event().wait()  # with the app; its answer is on the way
+            return [f"{sent[0]} (ok)"]
+
+        s.live_act = live_act
+        await agent.start()
+        try:
+            for call in ("c1", "c2"):  # the second waits for its turn: nothing of it ran
+                act = {"lines": lines}
+                _push(sock, {"event_type": "function_call", "call_id": call, "name": "act", "arguments": act})
+            await asyncio.wait_for(entered.wait(), 1)
+            await _settle()
+            if how == "talks over it":
+                _push(sock, USER_TALKS)
+            else:
+                agent.cancel_tools()
+            await _settle()
+            first, second = _results(sock)["c1"], _results(sock)["c2"]
+            assert ran == lines[:3]
+            assert first.pop("error").startswith("stopped") and second.pop("error").startswith("stopped")
+            assert first == {
+                "ok": False,
+                "done": ['click @"Message" (ok)', 'type "On my way" (ok)'],
+                "unsure": "press enter: may have run, look first",
+            }
+            assert second == {"ok": False}
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_duplex_an_action_stopped_between_two_lines_has_nothing_unsure():
+    async def run():
+        agent, s, sock, _, ran = _duplex_agent()
+        looking = asyncio.Event()
+
+        async def resolve(line):
+            if line.startswith("click"):
+                looking.set()
+                await asyncio.Event().wait()  # still looking for the control
+            return line, None
+
+        async def live_act(sent):
+            s.sent_cmd_id = "c_1"
+            return [f"{sent[0]} (ok)"]
+
+        agent._resolve_line, s.live_act = resolve, live_act
+        await agent.start()
+        try:
+            act = {"lines": ["press enter", 'click @"Send"']}
+            _push(sock, {"event_type": "function_call", "call_id": "c1", "name": "act", "arguments": act})
+            await asyncio.wait_for(looking.wait(), 1)
+            agent.cancel_tools()
+            await _settle()
+            assert _results(sock)["c1"] == {
+                "ok": False,
+                "error": "stopped by the user",
+                "done": ["press enter (ok)"],
+            }
         finally:
             await agent.close()
 

@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from PIL import Image, ImageChops
 
@@ -62,6 +63,9 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+# What a running act has done so far. The answer to a stop or an error says
+# it, or the model does it all again.
+RAN: WeakKeyDictionary[asyncio.Task, dict] = WeakKeyDictionary()
 
 TOOLS = [
     ToolSpec(
@@ -586,8 +590,8 @@ class LiveAgent:
                 raise
             barged = ev.call_id in self._barged
             self._barged.discard(ev.call_id)
-            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"}
-            await self._reply(ev, result)
+            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user", **self._what_ran()}
+            await self._reply_in_full(ev, result)
             raise
         except TypeError as exc:
             result = {"ok": False, "error": f"bad arguments: {exc}"[:200]}
@@ -595,12 +599,17 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        if "error" in result:
+            result = {**self._what_ran(), **result}
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
         )
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        await self._reply_in_full(ev, result)
+
+    async def _reply_in_full(self, ev: LiveEvent, result: dict) -> None:
         reply = asyncio.ensure_future(self._reply(ev, result))
         try:
             await asyncio.shield(reply)
@@ -620,6 +629,17 @@ class LiveAgent:
                 except asyncio.CancelledError:
                     pass  # look again: a withdrawal or a close stops the send
             raise
+
+    def _what_ran(self) -> dict:
+        """For the answer of an act that did not get to its end."""
+        ran = RAN.get(asyncio.current_task())
+        if ran is None:
+            return {}
+        line, before = ran.get("line", ("", None))
+        if line and getattr(self.s, "sent_cmd_id", None) != before:
+            # It went to the app, and the app has not answered yet.
+            return {"done": ran["done"], "unsure": f"{line}: may have run, look first"}
+        return {"done": ran["done"]}
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
         if ev.call_id:
@@ -722,11 +742,14 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                ran = RAN[asyncio.current_task()] = {"done": done}
                 for line in batch:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
                     out = await self.s.live_act([resolved])
+                    del ran["line"]
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
