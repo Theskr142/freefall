@@ -127,21 +127,22 @@ pub enum Saved {
 
 impl Saved {
     /// A settings file or a key. The tray writes UTF-8. Credential Manager's
-    /// own window, cmdkey and some editors write UTF-16. After a power cut a
+    /// own window, cmdkey and some editors write UTF-16; only ASCII counts there,
+    /// because other bytes can pass for foreign letters. After a power cut a
     /// file can come back as zeros. A zero in the brain's command line or
     /// environment would stop every start, so whatever is no plain text is
     /// unreadable.
     pub fn read(bytes: &[u8]) -> Self {
         let text = match std::str::from_utf8(bytes) {
             Ok(s) if !s.contains('\0') => s.to_string(),
-            _ if bytes.len().is_multiple_of(2) => {
+            _ if bytes.len() % 2 == 0 => {
                 let units: Vec<u16> = bytes
                     .chunks_exact(2)
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect();
                 match String::from_utf16(&units) {
-                    Ok(s) => s,
-                    Err(_) => return Saved::Unreadable,
+                    Ok(s) if s.trim_start_matches('\u{feff}').is_ascii() => s,
+                    _ => return Saved::Unreadable,
                 }
             }
             _ => return Saved::Unreadable,
@@ -760,6 +761,12 @@ mod tests {
         for bytes in [&[0u8; 24][..], &[0; 7], &[0xff, 0xfe, 0x41], b"a\nb", b"a\0b"] {
             assert_eq!(Saved::read(bytes), Saved::Unreadable, "{bytes:?}");
             assert_eq!(Saved::read(bytes).text(), "");
+        }
+        // UTF-16 the other way round, and an older one-byte character set.
+        let turned: Vec<u8> = "ollama".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [&turned[..], b"caf\xe9 au lait"] {
+            assert_eq!(bytes.len() % 2, 0);
+            assert_eq!(Saved::read(bytes), Saved::Unreadable, "{bytes:?}");
         }
         // Text, and no key.
         assert_eq!(Saved::read_key("schlüssel".as_bytes()), Saved::Unreadable);
