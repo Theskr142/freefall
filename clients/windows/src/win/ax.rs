@@ -890,7 +890,7 @@ impl Accessibility for WinAx {
         // SAFETY: a live element, and an edit box checked to be the target's.
         unsafe {
             if let UiaAct::SetValue(text) = &act {
-                let field = edit_box(&live, target).filter(|h| probe::pid_of(*h) == target.pid);
+                let field = edit_box(&live, target).filter(|h| probe::belongs_to(*h, target.pid));
                 if text.is_empty()
                     && let Some(old) = current.as_deref().filter(|t| !t.is_empty())
                     && !one_line(&live, old, field, e.control_type)

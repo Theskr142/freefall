@@ -1986,6 +1986,9 @@ fn a_file_dialog_from_a_helper_process_is_the_apps() {
             assert_eq!(typed, Err("off_target_window".into()));
             continue;
         };
+        // By number, as in a dialog of the app's own: typed, then emptied again.
+        b.ax.act(target, field, &AxAction::Insert("wrong".into())).unwrap();
+        b.ax.act(target, field, &AxAction::Replace(String::new())).unwrap();
         let at = |start: f64, middle: i64| start + middle as f64;
         let click = [
             PlannedEvent::MouseMove {
