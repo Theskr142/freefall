@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GA_ROOTOWNER,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_PARENT, GA_ROOT, GA_ROOTOWNER,
     GUITHREADINFO, GW_CHILD, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG,
     MsgWaitForMultipleObjects, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN,
@@ -239,6 +239,19 @@ fn ask_once(h: HWND, asked: &mut bool) -> Result<(), String> {
     } else {
         answered(h)
     }
+}
+
+/// The window a wheel message for `h` goes to. In Edge, Chrome and Electron
+/// apps the page is a window inside the browser's, and a message posted there
+/// scrolls twice as far as the real wheel. One posted to the window around it
+/// scrolls once.
+fn wheel_window(h: HWND, target: TargetBinding) -> HWND {
+    if probe::class_name(h) != "Chrome_RenderWidgetHostHWND" {
+        return h;
+    }
+    // SAFETY: a plain query; null without a parent.
+    let around = unsafe { GetAncestor(h, GA_PARENT) };
+    if owned_by(around, target) { around } else { h }
 }
 
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
@@ -512,7 +525,7 @@ fn background(
             Msg::Wheel { msg, x, y, delta } => {
                 let (h, screen) = target_window_at(target, x, y)?;
                 post(
-                    h,
+                    wheel_window(h, target),
                     msg,
                     ((delta as u16) as usize) << 16,
                     background::point_lparam(screen.x, screen.y),
@@ -822,9 +835,9 @@ mod tests {
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW,
-        IsWindowVisible, PM_REMOVE, RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_GETTEXT, WM_KEYFIRST, WM_KEYLAST, WNDCLASSW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+        GetMessageW, IsWindowVisible, PM_REMOVE, RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_GETTEXT, WM_KEYFIRST, WM_KEYLAST, WNDCLASSW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -1171,5 +1184,57 @@ mod tests {
             });
         assert_eq!(got, Err("interrupted".into()));
         assert_eq!(arrived(h, 2), "ab");
+    }
+
+    #[test]
+    fn a_scroll_over_a_web_page_goes_to_the_window_around_it() {
+        extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            // SAFETY: the default handling of this thread's own window.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        // Never shown, in this process, and gone at the end.
+        let window = |class: PCWSTR, inside: Option<HWND>| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let (none, style) = (WINDOW_EX_STYLE(0), if inside.is_some() { WS_CHILD } else { WS_POPUP });
+            // SAFETY: static class names, a procedure of this process.
+            unsafe {
+                assert_ne!(RegisterClassW(&class), 0);
+                CreateWindowExW(
+                    none,
+                    class.lpszClassName,
+                    w!(""),
+                    style,
+                    0,
+                    0,
+                    9,
+                    9,
+                    inside,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let pid = std::process::id();
+        let mine = TargetBinding {
+            pid,
+            start_time: probe::start_time(pid).unwrap(),
+        };
+        let browser = window(w!("Chrome_WidgetWin_1"), None);
+        let page = window(w!("Chrome_RenderWidgetHostHWND"), Some(browser));
+        let list = window(w!("FreefallList"), Some(browser));
+        assert_eq!(wheel_window(page, mine), browser);
+        assert_eq!(wheel_window(browser, mine), browser);
+        assert_eq!(wheel_window(list, mine), list);
+        // A page inside another program's window: that one is not the target's.
+        let other = TargetBinding { pid: 1, ..mine };
+        assert_eq!(wheel_window(page, other), page);
+        // SAFETY: this thread's own window, its children go with it.
+        unsafe { DestroyWindow(browser) }.unwrap();
     }
 }
