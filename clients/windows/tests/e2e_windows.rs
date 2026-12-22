@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -29,6 +30,7 @@ use freefall_windows::apps::{self, Refusal, StartApp};
 use freefall_windows::{CLIENT_NAME, win};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
 const SECRET: &str = "fixture-secret-7f3a";
@@ -706,7 +708,80 @@ fn background_keys_stay_in_the_window_the_task_works_in() {
     let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
     assert_eq!(got, "return in 1 of Freefall Fixture");
     assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
+
+    // A field typed in by number, then Return, as in a search.
+    let tree = b.ax.tree(target, [0.0, 0.0, 1100.0, 400.0], [1100, 400]).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [1100, 400]);
+    let field = table
+        .iter()
+        .find(|e| e.role == "field" && e.window == Some(task.0 as i64))
+        .unwrap_or_else(|| panic!("no field of the task's window in {table:?}"));
+    b.ax.act(target, field, &AxAction::Insert("d".into())).unwrap();
+    b.input.acted_in(task.0 as i64, task_at);
+    eprintln!(
+        "the other app is still in front: {}",
+        unsafe { GetForegroundWindow() } == front
+    );
+    post(&mut b, &enter).unwrap();
+    assert_eq!((text(task), text(mine)), ("cd".into(), "a".into()));
+    let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
+    assert_eq!(got, "return in 1 of Freefall Fixture");
     assert!(other.out.try_recv().is_err());
+}
+
+/// The program must get the text typed by number, not only its text box.
+fn text_typed_by_number_is_what_the_program_saves(kind: &str) {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("bound_text_box.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .arg(kind)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .expect("start Windows PowerShell");
+    let out = lines(&mut child);
+    let app = Proc(child);
+    let ready = out
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the window did not open");
+    assert_eq!(ready, format!("ready pid={}", app.0.id()));
+    // Another window opens and is in front.
+    let _front = fixture();
+    std::thread::sleep(Duration::from_millis(500));
+    let target = win::find_target("powershell").unwrap();
+    assert_eq!(target.pid, app.0.id());
+    let mut b = win::backends(Some(target), true).unwrap();
+    for (role, action) in [("field", AxAction::Insert(" new".into())), ("button", AxAction::Press)] {
+        let tree = b.ax.tree(target, [600.0, 100.0, 400.0, 240.0], [400, 240]).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [400, 240]);
+        let named = |e: &&AxElement| e.role == role && (role == "field" || e.title.as_deref() == Some("Save"));
+        let element = table
+            .iter()
+            .find(named)
+            .unwrap_or_else(|| panic!("no {role} in {table:?}"));
+        b.ax.act(target, element, &action).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let saved = out.recv_timeout(Duration::from_secs(10)).expect("Save printed nothing");
+    assert_eq!(saved, "saved old new");
+}
+
+#[test]
+fn text_typed_by_number_is_what_a_wpf_program_saves() {
+    text_typed_by_number_is_what_the_program_saves("wpf");
+}
+
+#[test]
+fn text_typed_by_number_is_what_a_windows_forms_program_saves() {
+    text_typed_by_number_is_what_the_program_saves("forms");
 }
 
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);
