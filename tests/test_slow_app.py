@@ -118,6 +118,63 @@ def test_typing_after_a_quiet_click_does_not_wait_and_its_return_runs(monkeypatc
     assert time.monotonic() - start < 2.0
 
 
+NOWHERE = "The text may have gone nowhere"
+
+
+def typed(script, shows, posted=10.0, captured=10.5):
+    """A brain whose app shows typed text on screen, or (another window has
+    the keyboard) does not. The client says ok both times, says when it typed
+    (None: no client) and when it took the next picture (None: none came)."""
+    brain, provider, pressed = app(script)
+    run, lines = brain.executor.execute, []
+
+    async def execute(cmd, frame):
+        res = await run(cmd, frame)
+        if cmd.verb == "type":
+            lines.append(cmd.raw)
+            res.posted_client_t = posted
+            if captured is not None:
+                f = Frame(b"\xff\xd8typed", 1280, 831, brain.clock.now(), display=DISPLAY, changed=shows)
+                f.meta["captured"] = captured
+                brain.ring.push(f)
+        return res
+
+    brain.executor.execute = execute
+    return asyncio.run(brain.run("write eggs on the page")), provider, lines, pressed
+
+
+def test_text_that_went_nowhere_is_not_called_done():
+    result, provider, lines, _ = typed(['type "eggs"\ndone "I wrote it"\n', 'done "it is there"\n'], shows=False)
+    assert NOWHERE in told(provider, 1)
+    # A field that hides what is typed: done alone is taken, nothing is typed twice.
+    assert result.status == "done" and len(provider.calls) == 2 and len(lines) == 1
+
+
+def test_a_press_after_quiet_typing_does_not_wait(monkeypatch):
+    monkeypatch.setattr(loop, "SLOW_APP_S", 60.0)
+    start = time.monotonic()
+    _, provider, _, pressed = typed(['type "eggs"\n', "press return\n", 'done "ok"\n'], shows=False)
+    assert NOWHERE in told(provider, 1) and pressed and time.monotonic() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        {"posted": None},  # no client: a few letters stay under the change gate of the capture
+        {"captured": None},  # a slow PC: the next picture is not here yet
+        {"captured": 9.5},  # it is here, but from before the typing
+    ],
+)
+def test_nothing_is_said_when_no_picture_can_tell(seen):
+    result, provider, lines, _ = typed(['type "eggs"\ndone "I wrote it"\n'], shows=False, **seen)
+    assert result.status == "done" and len(provider.calls) == 1 and len(lines) == 1
+
+
+def test_control_text_that_shows_is_done_at_once():
+    result, provider, lines, _ = typed(['type "eggs"\ndone "I wrote it"\n'], shows=True)
+    assert result.status == "done" and len(provider.calls) == 1 and len(lines) == 1
+
+
 @pytest.mark.parametrize("how", ["stop", "takeover"])
 def test_a_stop_ends_the_wait(monkeypatch, how):
     monkeypatch.setattr(loop, "SLOW_APP_S", 60.0)

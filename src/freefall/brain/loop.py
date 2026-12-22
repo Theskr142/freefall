@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
 from ..commands import (
@@ -2938,7 +2939,7 @@ class Brain:
 
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
-        True when a click or a Return since the last settle changed nothing on
+        True when a click, typing or a Return since the last settle changed nothing on
         screen (public #624): the model is told, and a done written after it
         is not taken as done.
 
@@ -2981,9 +2982,23 @@ class Brain:
                         "check the screenshot first. If nothing happened, verify the target position or try a "
                         "different control."
                     )
+                elif cmd.verb == "type" and self._picture_since_post():
+                    no_change = True
+                    self.feedback.append(
+                        "No visible screen change after your type line yet. The text may have gone nowhere: check that "
+                        "it is there. If not, use type #N with a listed field, or click the field first."
+                    )
             self._last_mutating_cmd = None
-            self._quiet_since = self._last_dispatch_t if no_change else None
+            # A press after typing need not wait for the text to show.
+            self._quiet_since = self._last_dispatch_t if no_change and cmd.verb != "type" else None
         return no_change
+
+    def _picture_since_post(self) -> bool:
+        """The client said when it posted the last line that ran, and a picture
+        taken after that is here. Without a client a few typed letters stay
+        under the capture's change gate, so nothing can be said about them."""
+        newest, posted = self.ring.newest(), self._last_posted_client_t
+        return posted is not None and newest is not None and shows_after(newest, self._last_dispatch_t, posted)
 
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
