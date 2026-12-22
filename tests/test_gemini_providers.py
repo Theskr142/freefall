@@ -43,6 +43,8 @@ from freefall.providers.gemini_live import (
     create as create_live,
 )
 
+from test_brain import make
+
 FRAME_1280 = Frame(jpeg=b"\xff\xd8\xff\xd9", width=1280, height=800, t=1.0, seq=1)
 FRAME_1440 = Frame(jpeg=b"\xff\xd8\xff\xd9", width=1440, height=900, t=2.0, seq=2)
 
@@ -224,6 +226,7 @@ def test_grid_denormalize_points_and_bounds():
         ("wait", {"seconds": 1.5}, ["wait 1500"]),
         ("wait", {"seconds": 99}, ["wait 10000"]),
         ("wait_5_seconds", {}, ["wait 5000"]),
+        ("take_screenshot", {"intent": "Refresh view"}, ["wait 50"]),
     ],
 )
 def test_action_to_lines_supported_actions(action, args, expected):
@@ -237,7 +240,6 @@ def test_action_to_lines_supported_actions(action, args, expected):
 @pytest.mark.parametrize(
     ("action", "args"),
     [
-        ("take_screenshot", {"intent": "Refresh view"}),
         ("navigate", {"url": "https://example.com"}),
         ("go_back", {}),
         ("go_forward", {}),
@@ -427,6 +429,164 @@ def test_computer_use_stream_sse_and_request_shape():
     assert provider.timing.done_at is not None
     assert provider.timing.input_tokens == 1200
     assert provider.timing.output_tokens == 45
+
+
+def _cu_event(*parts):
+    event = {"candidates": [{"content": {"parts": parts}}]}
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+CU_STOP = b'data: {"candidates": [{"finishReason": "STOP"}]}\n\n'
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["Ready.\nWhich report?"],
+        ["Ready.\nWhich re", "port?"],
+        ["Ready.\n", "Which report?"],
+        ["Rea", "", "dy.\r", "\n\nWhich re", None, "port?\n"],
+        ["```\nReady.\n  \nWhich report?\n```\n"],
+    ],
+)
+def test_computer_use_speaks_its_text_as_one_line(chunks):
+    body = b"".join(_cu_event({"text": text}) for text in chunks) + CU_STOP
+
+    async def read():
+        provider = GeminiComputerUseProvider(api_key="fixture")
+        return [chunk async for chunk in provider.stream([])]
+
+    with mock_http(lambda _: httpx.Response(200, content=body)):
+        assert asyncio.run(read()) == ['say "Ready. Which report?"\n']
+
+
+def test_computer_use_speaks_the_text_before_an_action_first():
+    received = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _cu_event({"text": "Ready.\nLook"}, {"text": "ignored", "thought": True})
+            yield _cu_event({"text": "ing up"}, {"functionCall": {"name": "wait", "args": {"seconds": 0.25}}})
+            yield _cu_event({"text": "Found it."})
+            assert received == ['say "Ready. Looking up"\n', "wait 250\n"]
+            yield CU_STOP
+
+    async def read():
+        provider = GeminiComputerUseProvider(api_key="fixture")
+        async for chunk in provider.stream([]):
+            received.append(chunk)
+
+    with mock_http(lambda _: httpx.Response(200, stream=Stream())):
+        asyncio.run(read())
+    assert received == ['say "Ready. Looking up"\n', "wait 250\n", 'say "Found it."\n']
+
+
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        ('done "Opened the settings page"', 'done "Opened the settings page"'),
+        ('  say "Which account?"  ', 'say "Which account?"'),
+        # Everything else is spoken, so it can never click, type or finish.
+        ("Which account?", 'say "Which account?"'),
+        ("Done.", 'say "Done."'),
+        ("done", 'say "done"'),
+        ("say cheese", 'say "say cheese"'),
+        ('Done "Save" and "Close"', 'say "Done \\"Save\\" and \\"Close\\""'),
+        ('done "Opened\u2028click 5 5"', 'say "done \\"Opened click 5 5\\""'),
+        ('Say "hi" to Bob', 'say "Say \\"hi\\" to Bob"'),
+        ("click 640 300", 'say "click 640 300"'),
+        ('type "secret"', 'say "type \\"secret\\""'),
+        ('done "cut', 'say "done \\"cut"'),
+    ],
+)
+def test_computer_use_text_is_spoken_unless_it_is_a_done_or_say_line(text, line):
+    async def read():
+        return [chunk async for chunk in GeminiComputerUseProvider(api_key="fixture").stream([])]
+
+    with mock_http(lambda _: httpx.Response(200, content=_cu_event({"text": text}) + CU_STOP)):
+        assert asyncio.run(read()) == [line + "\n"]
+    parsed = parse_line(line)
+    assert isinstance(parsed, Command) and parsed.verb in ("done", "say")
+
+
+CU_CLICK = {"functionCall": {"name": "click", "args": {"x": 500, "y": 500}}}
+
+
+def _cu_run(*turns, **cfg):
+    """Run the planner loop on these replies. Returns the result, what was said and the model calls."""
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, content=_cu_event(*turns[len(calls) - 1]) + CU_STOP)
+
+    brain, _, backend, _ = make(
+        "", dry_run=False, app_response_timeout_s=0.01, early_done_threshold=None, max_turns=len(turns), **cfg
+    )
+    brain.provider = GeminiComputerUseProvider(api_key="fixture")
+    try:
+        with mock_http(handle):
+            result = asyncio.run(brain.run("open the settings page"))
+    finally:
+        brain.tasks.close()
+    return result, brain.said, len(calls), sum(e.kind == "mouse_down" for e in backend.posted)
+
+
+@pytest.mark.parametrize("before", [[], [{"text": "It is open.\nNow "}, {"text": "it is done.\n"}]])
+def test_computer_use_done_finishes_the_task(before):
+    result, said, calls, clicks = _cu_run(
+        [CU_CLICK], [*before, {"text": 'done "Opened the '}, {"text": 'settings page"'}]
+    )
+    assert (result.status, result.summary, calls, clicks) == ("done", "Opened the settings page", 2, 1)
+    assert said == (["It is open. Now it is done."] if before else [])
+
+
+@pytest.mark.parametrize("text", ['say "Which account should I use?"', "Which account should I use?"])
+def test_computer_use_question_is_asked_without_the_command(text):
+    result, said, _, _ = _cu_run([{"text": text}])
+    assert result.status == "asked" and said == ["Which account should I use?"]
+
+
+@pytest.mark.parametrize(
+    "parts, question",
+    [
+        (["Which report should I open?\n- January\n- February"], "Which report should I open? - January - February"),
+        (
+            ["Which one should I open?\n1. Jan", "uary\n2. February\n"],
+            "Which one should I open? 1. January 2. February",
+        ),
+        (["Which account?\nI see a work and a private one."], "Which account? I see a work and a private one."),
+    ],
+)
+def test_computer_use_shows_a_question_of_several_lines_whole(parts, question):
+    result, _, _, _ = _cu_run([{"text": text} for text in parts])
+    assert (result.status, result.summary) == ("asked", question)
+
+
+@pytest.mark.parametrize(
+    "call, reason",
+    [
+        (
+            ("click", {"safety_decision": {"decision": "require_confirmation", "explanation": "sends the mail"}}),
+            "sends",
+        ),
+        (("click", {"safety_decision": {"decision": "blocked", "explanation": "sends the mail"}}), "sends"),
+        (("navigate", {"url": "https://example.com"}), "navigate"),
+    ],
+)
+@pytest.mark.parametrize("after", ['done "Sent the mail"', "The mail is sent.", 'say "The mail is sent."'])
+def test_computer_use_text_after_an_action_held_back_does_not_end_the_task(call, reason, after):
+    name, args = call
+    held = {"functionCall": {"name": name, "args": {"x": 500, "y": 500, **args}}}
+    result, said, _, clicks = _cu_run([{"text": "One moment."}, held, {"text": after}])
+    assert result.status == "asked" and clicks == 0
+    assert reason in result.summary and said == ["One moment.", result.summary]
+
+
+def test_computer_use_screenshot_request_goes_on_to_the_next_turn():
+    look = {"functionCall": {"name": "take_screenshot", "args": {}}}
+    _, said, calls, clicks = _cu_run([look], [CU_CLICK])
+    assert (said, calls, clicks) == ([], 2, 1)
 
 
 def test_computer_use_error_does_not_leak_key():

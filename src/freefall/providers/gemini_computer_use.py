@@ -6,17 +6,19 @@ normalized 0-999 grid coordinates into screenshot pixel space, and streams
 Freefall line commands as each action arrives.
 
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
-become `say "..."` lines and are never silently dropped.
+become `say "..."` lines and are never silently dropped. The model's text is
+spoken, except a `done "..."` or `say "..."` line it wrote itself.
 """
 
 from __future__ import annotations
 
 import math
+import re
 import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
-from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from ._http import sse_json
 from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
@@ -27,6 +29,10 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ENVIRONMENT = "ENVIRONMENT_DESKTOP"
 GRID_SIZE = 1000
 DEFAULT_SCROLL_MAGNITUDE = 300
+# The planner prompt asks for these two lines. No other text may be a command,
+# nor a bare `done`: a reply cut off there would look finished.
+_OWN_LINE = re.compile(r"(?:done|say)\s+[\"“].*[\"”]")
+_FENCE = re.compile(r"```\w*")
 
 # Extra key aliases emitted by Gemini Computer Use (X11 / Playwright / W3C names)
 # mapped into canonical `freefall.act.keys` names.
@@ -82,6 +88,27 @@ def quote_arg(text: str) -> str:
 def format_say(text: str) -> str:
     cleaned = " ".join(text.strip().split())
     return f"say {quote_arg(cleaned or 'action noted')}"
+
+
+def text_lines(text: str) -> list[str]:
+    """The lines for the model's text: its own `done "..."` and `say "..."` as
+    written, and everything between them spoken as one line. The run shows only
+    the last `say` as the question, so a list of choices has to stay with it."""
+    out: list[str] = []
+    spoken: list[str] = []
+    for line in map(str.strip, text.splitlines()):
+        if _FENCE.fullmatch(line):
+            continue
+        if _OWN_LINE.fullmatch(line) and isinstance(p := parse_line(line), Command) and p.verb in ("done", "say"):
+            if spoken:
+                out.append(format_say(" ".join(spoken)))
+                spoken.clear()
+            out.append(line)
+        elif line:
+            spoken.append(line)
+    if spoken:
+        out.append(format_say(" ".join(spoken)))
+    return out
 
 
 def denormalize_coord(value: int | float, size: int) -> int:
@@ -318,6 +345,11 @@ def action_to_lines(
         ms = max(0, min(MAX_WAIT_MS, int(round(float(raw_sec) * 1000.0))))
         return [f"wait {ms}"]
 
+    if action == "take_screenshot":
+        # The next request carries a new screenshot anyway. A `say` alone
+        # would end the run as a question to the user.
+        return ["wait 50"]
+
     if action in {"mouse_down", "mouse_up"}:
         # Map onto `hold mouse` / `release mouse`, moving first when Gemini gives a point
         # (a move while the button is held becomes a drag in the executor).
@@ -464,7 +496,7 @@ class GeminiComputerUseProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
-        self.timing = StreamTiming()
+        self.timing = StreamTiming(finished=False)
         payload = build_payload(
             messages,
             images,
@@ -479,16 +511,13 @@ class GeminiComputerUseProvider:
         while True:
             text_buffer: list[str] = []
             yielded = False
+            held_back = False  # an action of this reply became a `say` line
 
             # This attempt's buffer, bound here: each retry gets a new one.
             def flush_text_buffer(buf: list[str] = text_buffer) -> str | None:
-                if not buf:
-                    return None
-                combined = "".join(buf).strip()
+                lines = text_lines("".join(buf))
                 buf.clear()
-                if not combined:
-                    return None
-                return format_say(combined) + "\n"
+                return "\n".join(lines) + "\n" if lines else None
 
             try:
                 async for event in sse_json(
@@ -529,29 +558,35 @@ class GeminiComputerUseProvider:
                                     height=height,
                                     require_confirmation_blocks=self.require_confirmation_blocks,
                                 )
+                                held_back = held_back or lines[0].startswith("say ")
                                 for line in lines:
                                     self.timing.mark_token()
                                     yielded = True
                                     yield line + "\n"
                                 continue
                             text = part.get("text")
-                            if isinstance(text, str) and text:
+                            # Text after an action that was held back was written as if
+                            # it had run: a `done` would end the task as a success, and
+                            # a `say` would replace the reason the user has to see.
+                            if isinstance(text, str) and not held_back:
                                 text_buffer.append(text)
-                                if "\n" in text:
-                                    pending = flush_text_buffer()
-                                    if pending is not None:
-                                        self.timing.mark_token()
-                                        yielded = True
-                                        yield pending
+                        self.timing.mark_stop(cand.get("finishReason"))
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            self.timing.truncated = True
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True
-                    self.timing = StreamTiming()
+                    self.timing = StreamTiming(finished=False)
                     continue
                 raise
 
             pending = flush_text_buffer()
             if pending is not None:
+                if not self.timing.finished:
+                    # The text may be cut anywhere. Leave its line open, as a
+                    # cut reply from the other adapters is, so half a sentence
+                    # is not taken for a finished question to the user.
+                    pending = pending.removesuffix('"\n')
                 self.timing.mark_token()
                 yielded = True
                 yield pending
