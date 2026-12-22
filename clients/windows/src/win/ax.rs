@@ -812,7 +812,7 @@ fn has_menu_bar(h: HWND) -> bool {
 /// An app says so for what it cannot do now, such as opening the menu bar of a
 /// window that is not in front (UIA_E_INVALIDOPERATION).
 fn cannot_now(e: String) -> String {
-    match e.ends_with("0x80131509") {
+    match e.contains("0x80131509") {
         true => surface::refused("the control there cannot be used now"),
         false => e,
     }
