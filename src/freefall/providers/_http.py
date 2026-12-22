@@ -13,7 +13,17 @@ import httpx
 
 from ..config import _is_loopback, from_tray
 from ..redact import redact_provider_text
-from .base import DAILY, IN_FLIGHT, NOT_IN_PLAN, SPENT, WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
+from .base import (
+    DAILY,
+    IN_FLIGHT,
+    NOT_IN_PLAN,
+    SPENT,
+    WEB_PAGE,
+    ProviderError,
+    StreamTiming,
+    parse_retry_after,
+    stream_status,
+)
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -128,9 +138,10 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return text[:limit]
 
 
-# An OpenAI account without credit; Gemini's day limit and a model outside the
-# plan, both with a retryDelay of seconds.
-_USED_UP = re.compile(rb"insufficient_quota|PerDay|, limit: 0,")
+# An OpenAI account without credit; Anthropic's spend limit of the month;
+# Gemini's day limit and a model outside the plan, both with a retryDelay of
+# seconds.
+_USED_UP = re.compile(rb"insufficient_quota|enforced_spend_limit_reached|PerDay|, limit: 0,")
 _AGAIN_IN = re.compile(rb"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)(m?)s)?")  # "7m12s", "20ms"
 
 
@@ -148,6 +159,21 @@ def stated_wait(resp: httpx.Response, body: bytes) -> float | None:
     reset = parse_retry_after(resp.headers.get("x-ratelimit-reset"))
     if reset is not None and reset > 1e12:
         return max(0.0, reset / 1000 - time.time())
+    return _wait_in_text(body)
+
+
+def stream_wait(error: object) -> float | None:
+    """The same for the error of an event inside a stream: only its text can
+    say so. Give this the error, never the whole event: that can carry the
+    model's own words."""
+    if not isinstance(error, dict) or stream_status(error.get("code") or error.get("type")) != 429:
+        return None
+    return _wait_in_text(json.dumps(error).encode())
+
+
+def _wait_in_text(body: bytes) -> float | None:
+    if _USED_UP.search(body):
+        return math.inf
     delay = re.search(rb'"retryDelay"\s*:\s*"([\d.]+)s"', body)
     if delay:
         return parse_retry_after(delay[1].decode())

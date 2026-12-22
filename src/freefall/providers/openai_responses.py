@@ -7,7 +7,7 @@ from dataclasses import asdict
 import httpx
 
 from ..config import env_key
-from ._http import _safe_error_text, client, read_to_end, stated_wait
+from ._http import _safe_error_text, client, read_to_end, stated_wait, stream_wait
 from .base import Frame, Message, ProviderError, StreamTiming
 
 
@@ -101,20 +101,32 @@ class OpenAIResponses:
                     "response.incomplete",
                     "response.refusal.done",
                 ):
-                    raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                    # An `error` event has its code and message on the event itself.
+                    err = _event_error(event) or {k: event.get(k) for k in ("code", "message")}
+                    raise ProviderError(
+                        f"OpenAI Responses: {kind}" + _event_reason(event),
+                        code=err.get("code"),
+                        retry_after=stream_wait(err),
+                        in_stream=True,
+                    )
             if not saw_event:
                 kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
                 raise ProviderError(f"{host} sent no stream events (reply type {kind})")
             raise ProviderError("Responses stream ended prematurely")
 
 
-def _event_reason(event: dict) -> str:
-    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+def _event_error(event: dict) -> dict:
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
         err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
-    if not isinstance(err, dict):
+    return err if isinstance(err, dict) else {}
+
+
+def _event_reason(event: dict) -> str:
+    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    err = _event_error(event)
+    if not err:
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
     return f": {text}" if text else ""
