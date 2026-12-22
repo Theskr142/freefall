@@ -161,6 +161,31 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     return min(s, 1.0)
 
 
+def _full_name_matches(target: str, roles: set[str] | None, candidates: list[dict]) -> list[dict]:
+    """Shortlist controls whose visible name already earns the maximum score."""
+    text = target.strip().lower()
+    names = {text}
+    parts = text.rsplit(maxsplit=1)
+    if parts and parts[-1] in ROLE_WORDS:
+        if len(parts) == 1 or parts[0] == "the":
+            return []  # A role alone, e.g. "the button".
+        names.add(parts[0])
+    if text.startswith("the "):
+        names |= {name.removeprefix("the ").lstrip() for name in names}
+
+    matches = []
+    for c in candidates:
+        role = c.get("role")
+        if role not in (roles or INTERACTIVE) or role == "AXStaticText":
+            continue
+        label = c.get("title") or c.get("label") or c.get("placeholder")
+        if not isinstance(label, str) or label.strip().lower() not in names:
+            continue
+        if c.get("w", 1) > 0 and c.get("h", 1) > 0:
+            matches.append(c)
+    return matches
+
+
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
     """Best AX candidate for a description, with ordinals ("second result")."""
     toks = words(target)
@@ -169,6 +194,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     for t in toks:
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
+    if ordinal is None and len(candidates) > 1:
+        # "Save As" can score just as highly as "Save". Prefer the full label before breaking ties by height.
+        candidates = _full_name_matches(target, roles, candidates) or candidates
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
     scored = [(score_candidate(content, roles, c), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
