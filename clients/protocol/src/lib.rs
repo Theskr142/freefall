@@ -455,6 +455,16 @@ pub struct LiveTranscript {
     pub is_final: Option<bool>,
 }
 
+/// Who talks in a Live session. `interrupted`: the user talked over the agent,
+/// so what it was still saying is void.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+}
+
 /// `live.start`: the Live model to use (None: the brain's choice) and
 /// whether to play its voice (opt-in).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -478,6 +488,7 @@ pub enum BrainEvent {
     TaskUpdated(TaskUpdated),
     LiveState(LiveState),
     LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -508,6 +519,7 @@ impl BrainEvent {
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -584,6 +596,10 @@ mod tests {
             BrainEvent::LiveTranscript(t) => assert!(t.role == "agent" && t.is_final == Some(true)),
             other => panic!("{other:?}"),
         }
+        let cut = r#"{"type":"live.activity","data":{"who":"agent","active":false,"interrupted":true}}"#;
+        assert!(matches!(BrainEvent::parse(cut).unwrap(), BrainEvent::LiveActivity(a) if a.interrupted == Some(true)));
+        let user = r#"{"type":"live.activity","data":{"who":"user","active":true}}"#;
+        assert!(matches!(BrainEvent::parse(user).unwrap(), BrainEvent::LiveActivity(a) if a.interrupted.is_none()));
         assert_eq!(
             serde_json::to_value(LiveStart {
                 provider: None,

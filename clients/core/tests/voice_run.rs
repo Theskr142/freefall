@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::media::{self, MediaKind};
 use freefall_client_core::protocol::{encode, ev};
-use freefall_client_core::runner::{RunHooks, parse_args, run_with_output};
+use freefall_client_core::runner::{LIVE_LISTENING, RunHooks, TALK_LISTENING, parse_args, run_with_output};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::{fakes, voice};
 use serde_json::json;
@@ -47,7 +47,7 @@ enum Seen {
 }
 
 /// A loopback brain. It finishes a spoken task 300 ms after the audio ends
-/// if `finishes`, and turns Live on 1.2 s after it is asked.
+/// if `finishes`. It turns Live on 1.2 s after it is asked, and says hello.
 fn brain(finishes: bool) -> (String, Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
@@ -89,6 +89,7 @@ fn brain(finishes: bool) -> (String, Receiver<Seen>) {
                 Message::Text(t) if t.contains(ev::LIVE_START) => {
                     std::thread::sleep(Duration::from_millis(1200));
                     say(&mut ws, ev::LIVE_STATE, json!({"on": true}));
+                    say(&mut ws, ev::SAY, json!({"text": "hello"}));
                 }
                 Message::Text(t) if t.contains(ev::LIVE_STOP) => {
                     say(&mut ws, ev::LIVE_STATE, json!({"on": false}));
@@ -120,11 +121,16 @@ fn run(extra: &[&str], finishes: bool, hooks: RunHooks) -> Run {
     let result = run_with_output("fixture", &args, backends, hooks, |l| lines.push(l));
     let took = start.elapsed();
     let grabs = *handles.grabs.borrow();
+    let mut seen: Vec<Seen> = log.try_iter().collect();
+    if seen.contains(&Seen::Connected) {
+        // The connection is closed: the brain reads what is left and ends.
+        seen.extend(log.iter());
+    }
     Run {
         result,
         lines,
         grabs,
-        seen: log.try_iter().collect(),
+        seen,
         took,
     }
 }
@@ -188,6 +194,82 @@ fn escape_twice_cancels_while_talking() {
     );
     assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
     assert!(run.took < Duration::from_secs(5), "{:?}", run.took);
+}
+
+/// A microphone that gives 20 ms of sound `reads` times and then fails.
+fn failing_mic(reads: u32) -> RunHooks {
+    let mut left = reads;
+    let source: voice::AudioSource = Box::new(move || {
+        if left == 0 {
+            return Err("microphone: unplugged.".into());
+        }
+        left -= 1;
+        let samples = vec![1000; 480];
+        Ok(voice::Chunk { samples, done: false })
+    });
+    let (_, nothing_typed) = channel();
+    RunHooks {
+        mic: Some(Box::new(move || Ok(source))),
+        control: Some(voice::Control::from(nothing_typed)),
+        ..RunHooks::fake()
+    }
+}
+
+#[test]
+fn a_microphone_that_fails_while_talking_starts_nothing_and_says_why() {
+    let run = run(&["--voice", "--seconds", "2"], true, failing_mic(5));
+    let error = run.result.unwrap_err();
+    assert!(error.starts_with("microphone: unplugged."), "{error}");
+    assert!(error.contains("nothing was started"), "{error}");
+    assert!(run.seen.iter().any(|s| matches!(s, Seen::Audio(_))), "{:?}", run.seen);
+    assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+}
+
+#[test]
+fn listening_is_said_only_once_the_microphone_is_on() {
+    for (mode, listening) in [("--voice", TALK_LISTENING), ("--live", LIVE_LISTENING)] {
+        let on = run(&[mode, "--seconds", "2"], true, failing_mic(5));
+        assert!(
+            on.lines.iter().any(|l| l.starts_with(listening)),
+            "{mode}: {:?}",
+            on.lines
+        );
+        let mut hooks = failing_mic(5);
+        hooks.mic = Some(Box::new(|| Err("microphone: no device.".into())));
+        let off = run(&[mode, "--seconds", "2"], true, hooks);
+        assert_eq!(off.result, Err("microphone: no device.".into()));
+        assert!(
+            !off.lines.iter().any(|l| l.contains("listening")),
+            "{mode}: {:?}",
+            off.lines
+        );
+    }
+}
+
+#[test]
+fn a_talk_without_a_microphone_takes_no_screen() {
+    let mut hooks = failing_mic(5);
+    hooks.mic = Some(Box::new(|| Err("microphone: no device.".into())));
+    let run = run(&["--voice", "--seconds", "2"], true, hooks);
+    assert_eq!(run.grabs, 0);
+    assert!(!run.seen.contains(&Seen::Frame), "{:?}", run.seen);
+}
+
+#[test]
+fn a_microphone_that_fails_ends_live_and_says_why() {
+    let run = run(&["--live", "--seconds", "20"], true, failing_mic(5));
+    assert_eq!(run.result, Err("microphone: unplugged.".into()), "{:?}", run.lines);
+    assert!(run.took < LIMIT, "{:?}", run.took);
+}
+
+#[test]
+fn a_live_message_is_shown_once() {
+    let wav = silent_wav("say", 8000);
+    let args = ["--live", "--voice-file", wav.to_str().unwrap(), "--seconds", "1"];
+    let run = run(&args, true, RunHooks::fake());
+    let _ = std::fs::remove_file(wav);
+    let said = run.lines.iter().filter(|l| *l == "say: hello").count();
+    assert_eq!(said, 1, "{:?}", run.lines);
 }
 
 #[test]

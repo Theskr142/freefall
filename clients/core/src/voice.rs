@@ -17,8 +17,9 @@ pub const RATE: u32 = 24_000;
 /// A push to talk longer than this is cut here (the brain's MAX_TALK_S is 120).
 pub const MAX_TALK: Duration = Duration::from_secs(110);
 
-/// Samples captured since the last read, and whether the source has ended
-/// (a file played out, a microphone that failed).
+/// Samples captured since the last read, and whether the source has ended (a
+/// file played out). A microphone that fails is an error, never an end: what
+/// was said is cut off.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Chunk {
     pub samples: Vec<i16>,
@@ -27,8 +28,17 @@ pub struct Chunk {
 
 /// A microphone or a file: each call returns what is new, never blocks.
 pub type AudioSource = Box<dyn FnMut() -> Result<Chunk, String>>;
-/// Plays the Live model's voice: PCM16 24 kHz mono little-endian bytes.
-pub type AudioSink = Box<dyn FnMut(&[u8])>;
+/// What the speaker is asked to do with the Live model's voice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sound<'a> {
+    /// Play these PCM16 24 kHz mono little-endian bytes after what is queued.
+    Play(&'a [u8]),
+    /// Drop what is still queued: the user talked over it.
+    Hush,
+}
+
+/// Plays the Live model's voice. Dropping it stops the sound.
+pub type AudioSink = Box<dyn FnMut(Sound<'_>)>;
 /// Opens the microphone (after consent, never before).
 pub type OpenMic = Box<dyn FnOnce() -> Result<AudioSource, String>>;
 

@@ -177,6 +177,8 @@ mod app {
         request: u64,
         /// What the running client does (Talk and Live toggle their buttons).
         active: Option<t::Kind>,
+        /// Its client said the microphone is on.
+        listening: bool,
         /// On a brain this tray did not start, which its saved Settings miss.
         reused: bool,
     }
@@ -1174,6 +1176,9 @@ mod app {
     fn start_request(app: &mut App, kind: t::Kind) {
         let running = app.runs.tell(|_| ()).is_some();
         if running && kind != t::Kind::Text && app.active == Some(kind) {
+            if kind == t::Kind::Talk && !app.listening {
+                return append_log(app.task, "The microphone is not on yet: speak when it says Listening.");
+            }
             tell_client(app, "");
             if kind == t::Kind::Talk {
                 append_log(app.task, "Sent; transcribing.");
@@ -1303,7 +1308,13 @@ mod app {
                 show(app.task);
             }
             // Only shown: confirmations are denied in this build.
-            Event::Line(l) => append_log(app.task, &l),
+            Event::Line(l) => {
+                append_log(app.task, &l);
+                if let Some(status) = app.active.and_then(|kind| t::listening_status(kind, &l)) {
+                    app.listening = true;
+                    set_status(app, status);
+                }
+            }
             Event::Done(number, s) => {
                 append_log(app.task, &s);
                 // The next request may already have its own buttons and status.
@@ -1343,15 +1354,9 @@ mod app {
                 brain_lost(app);
                 return append_log(app.task, "Not started: nothing was shared.");
             }
-            set_status(
-                app,
-                match c.kind {
-                    t::Kind::Talk => "Listening: speak, then press Send (or Ctrl+Alt+Space).",
-                    t::Kind::Live => "Live: talk to it; Stop Live or Esc twice ends it.",
-                    t::Kind::Text => "Running. Esc twice stops everything.",
-                },
-            );
+            set_status(app, t::started_status(c.kind));
             app.active = Some(c.kind);
+            app.listening = false;
             set_buttons(app);
             run_task(app.tray.0 as isize, app.send.clone(), app.runs.clone(), c);
         });
@@ -1586,6 +1591,7 @@ mod app {
                     runs: Runs::new(),
                     request: 0,
                     active: None,
+                    listening: false,
                     reused: false,
                 })
             });
