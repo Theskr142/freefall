@@ -1,6 +1,7 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
-//! against the target's pid and start time; the pointer never moves.
+//! against the target's pid and start time; the pointer never moves. Where
+//! the app ignores mouse messages, the control at the point (`ax::AtPoint`).
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
@@ -23,10 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{ax, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
-use crate::winlist;
+use crate::{surface, winlist};
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
 /// skips it and `release_all` lets go of it.
@@ -35,6 +36,8 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Made at the first click or scroll in background mode.
+    at_point: Option<ax::AtPoint>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -83,21 +86,27 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+/// The target's window under a point.
+fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT), String> {
+    let screen = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: a plain query; the result is checked before use.
+    let h = unsafe { WindowFromPoint(screen) };
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
+    }
+    Ok((h, screen))
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: plain queries; the result is checked before use.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 let mut client = screen;
                 // SAFETY: valid window and out pointer.
                 unsafe {
@@ -106,15 +115,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
             }
             Msg::Wheel { msg, x, y, delta } => {
-                let screen = POINT {
-                    x: x.floor() as i32,
-                    y: y.floor() as i32,
-                };
-                // SAFETY: as above.
-                let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) {
-                    return Err("off_target_window".into());
-                }
+                let (h, screen) = window_at(x, y, target)?;
                 post(
                     h,
                     msg,
@@ -210,6 +211,22 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 }
 
 impl WinInput {
+    fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        if let Some(gesture) = surface::gesture(events) {
+            let (x, y) = gesture.point();
+            window_at(x, y, target)?;
+            if self.at_point.is_none() {
+                self.at_point = ax::AtPoint::new().ok();
+            }
+            if let Some(at_point) = &self.at_point
+                && let Some(via) = at_point.act(gesture, target)?
+            {
+                return Ok(via);
+            }
+        }
+        background(events, target)
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
@@ -287,7 +304,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
