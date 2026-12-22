@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>Rows</title><style>body{font:18px sans-serif;margin:40px}.e{display:flex;width:520px;height:44px;align-items:center;justify-content:space-between}button{font-size:16px;width:110px;height:30px}</style><h1 id="h"></h1><div id="d"></div><script>
+const name=location.hash.slice(1)||'list', flat=name=='flat', u=document.createElement(flat?'div':'ul'), log=s=>fetch('/log',{method:'POST',body:s,keepalive:true});
+d.append(u); if(name!='list'&&!flat){ document.title=h.textContent='Page '+name; setInterval(()=>log('ALIVE '+name),500); }
+else { h.textContent='Shopping list'; let list=['Milk','Bread','Cheese','Butter','Rice'];
+ const show=()=>{ u.replaceChildren(...list.map(n=>{ const l=document.createElement(flat?'div':'li'), s=document.createElement('span'), b=document.createElement('button'); l.className='e'; s.textContent=n; b.textContent='Remove'; b.onclick=()=>{ log('REMOVED '+n); list=list.filter(x=>x!=n); show() }; l.append(s,b); return l })) };
+ show(); log('ready'); setInterval(async()=>{ if(await (await fetch('/arrive')).text()=='1'){ list.unshift('Eggs'); log('ADDED Eggs on top'); show() } },200); }
+</script>
