@@ -31,7 +31,7 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import STOP, Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -39,9 +39,10 @@ Act with tools as soon as the request is clear, even mid-sentence; harmless step
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 400
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  The two numbers of scroll are how far, in pixels to the right and down: 0 400 is about half a page down, 0 -400 up. scroll @"page" 0 400 scrolls in the middle of the window.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -126,6 +127,10 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+# What a scroll may name instead of a control: "the page", "this window".
+AREA_WORDS = STOP | {"app", "area", "center", "centre", "content", "contents", "document", "main", "middle", "view"}
+# A menu or a caption called View or Page is not what a scroll means by it.
+NO_AREA = {"AXStaticText", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "text", "menuitem"}
 
 
 @dataclass
@@ -621,11 +626,52 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
+    async def _scroll_area(self, line: str) -> tuple[str | None, str | None] | None:
+        """`scroll @"the page" 0 400` as (line, error) like _resolve_line. It
+        goes to a control that is called just that, else to the middle of the
+        front window when the client says where its windows are, else of the
+        picture, as a typed "scroll down" does. The place is good for this one
+        line, a later click by numbers there is refused as before. None when
+        the line names something else."""
+        ref, frame = REF.search(line), self.s.ring.newest()
+        name = " ".join((ref.group(1) or ref.group(2) or "").casefold().split()) if ref else ""
+        said = set(re.findall(r"\w+", name))
+        if frame is None or not said or not said <= AREA_WORDS:
+            return None
+        x, y = frame.width // 2, frame.height // 2
+
+        def big(w: float, h: float) -> bool:  # no small panel, and no box with the page number
+            return w * 6 >= frame.width and h * 6 >= frame.height
+
+        store = getattr(self.s, "elements", None)
+        if store is not None and store.latest is not None:
+            controls = list(store.latest.elements.values())
+        else:
+            query = getattr(self.resolver, "ax_query", None)
+            controls = await query() if query is not None else None
+        if controls is not None and getattr(self.s, "ax_frame", None) == [frame.width, frame.height]:
+            for wx, wy, w, h in self.s.ax_windows:  # the front one first
+                if big(w, h):
+                    x, y = wx + w // 2, wy + h // 2
+                    break
+        for c in controls or ():
+            called = " ".join(str(c.get("title") or c.get("label") or "").casefold().split())
+            if called in (name, name.removeprefix("the ")) and c.get("role") not in NO_AREA and big(c["w"], c["h"]):
+                x, y = int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)
+                break
+        placed = f"{line[: ref.start()]}{x} {y}{line[ref.end() :]}"
+        p = parse_line(placed, width=frame.width, height=frame.height)
+        if isinstance(p, Command):
+            return placed, None
+        return None, f"bad line {line!r}: {getattr(p, 'reason', 'not a scroll')}"
+
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        if verb == "scroll" and (area := await self._scroll_area(line)) is not None:
+            return area
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -638,7 +684,8 @@ class LiveAgent:
                 if desc:
                     f = await self.resolver.find(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
+                        hint = '; scroll @"page" scrolls in the middle of the window' if verb == "scroll" else ""
+                        return None, f"could not find {desc!r} on screen{hint}"
                     self._ref(f)
                 else:
                     f = self.refs.get(m.group(3))
