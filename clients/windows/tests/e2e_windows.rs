@@ -653,7 +653,7 @@ fn the_microphone_delivers_24_khz_mono_in_real_time() {
     if !enabled() {
         return;
     }
-    let mut mic = match win::audio::open_mic() {
+    let mut mic = match win::audio::open_mic(false) {
         Ok(m) => m,
         // A runner without a microphone: say so, nothing to measure.
         Err(e) if e.contains("No device") => return eprintln!("skipped: {e}"),

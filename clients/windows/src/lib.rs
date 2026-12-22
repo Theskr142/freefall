@@ -313,6 +313,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let live = a.live;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -322,7 +323,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         // Opened by the runner after consent, and only for --voice and --live.
-        mic: Some(Box::new(win::audio::open_mic)),
+        mic: Some(Box::new(move || win::audio::open_mic(live))),
         // The Live model's voice, only with --live --speak.
         speaker: if a.live && a.speak {
             Some(win::audio::open_speaker()?)

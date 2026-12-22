@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::voice::{AudioSink, AudioSource, Chunk, RATE, Sound};
 use windows::Win32::Media::Audio::*;
@@ -28,8 +28,10 @@ const BUFFER_HNS: i64 = 2_000_000; // 200 ms
 const TICK: Duration = Duration::from_millis(10);
 /// How long a stream may take to start.
 const START_WAIT: Duration = Duration::from_secs(5);
-/// How long after the speaker failed it is opened again.
+/// How long after a device failed the next one is opened.
 const REOPEN_WAIT: Duration = Duration::from_millis(500);
+/// How long Live waits for a microphone after its own is gone.
+const MIC_BACK: Duration = Duration::from_secs(5);
 
 const LOCKED: &str = "the PC was locked, so Freefall turned the microphone off. Unlock it, then start again.";
 
@@ -114,7 +116,11 @@ fn wait_started(
 /// The default microphone as an [`AudioSource`]: each call returns the
 /// samples captured since the last one. A device that fails while open gives
 /// what it still captured, then its error on every call.
-pub fn open_mic() -> Result<AudioSource, String> {
+///
+/// With `back` (Live) the next default microphone takes over first: a headset
+/// that is unplugged or runs out of battery does not end the conversation. A
+/// talk is one request, and one with words missing must not be sent.
+pub fn open_mic(back: bool) -> Result<AudioSource, String> {
     if probe::locked() {
         return Err(LOCKED.into());
     }
@@ -126,13 +132,14 @@ pub fn open_mic() -> Result<AudioSource, String> {
         let (captured, failed, stop) = (captured.clone(), failed.clone(), stop.clone());
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let run = || -> Result<(), String> {
+            let run = |on: &Cell<bool>| -> Result<(), String> {
                 let client = client(eCapture, "microphone")?;
                 let capture: IAudioCaptureClient = client.GetService().map_err(|e| explain("microphone", e))?;
                 if stop.load(Ordering::SeqCst) {
                     return Ok(()); // the opener gave up waiting: never start the microphone
                 }
                 client.Start().map_err(|e| explain("microphone", e))?;
+                on.set(true);
                 let _ = ready.send(Ok(()));
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(TICK);
@@ -158,7 +165,8 @@ pub fn open_mic() -> Result<AudioSource, String> {
                 let _ = client.Stop();
                 Ok(())
             };
-            if let Err(e) = run() {
+            let limit = if back { MIC_BACK } else { Duration::ZERO };
+            if let Err(e) = keep_on(run, &stop, REOPEN_WAIT, limit) {
                 // Before start: the opener reports it. After: the source does.
                 *failed.lock().unwrap() = Some(e.clone());
                 let _ = ready.send(Err(e));
@@ -196,17 +204,24 @@ fn read(captured: &Mutex<Vec<i16>>, failed: &Mutex<Option<String>>, locked: bool
 
 /// Runs `stream` until it ends. Once it was on (it sets the flag), a failure
 /// opens it again after `pause`: headphones that are unplugged or lose their
-/// connection leave the voice on the next default device. One that never
-/// started returns its error.
+/// connection leave the sound on the next default device. When none is on
+/// `limit` after the last one failed, that error is returned, as it is for a
+/// stream that never started.
 fn keep_on(
     stream: impl Fn(&Cell<bool>) -> Result<(), String>,
     stop: &AtomicBool,
     pause: Duration,
+    limit: Duration,
 ) -> Result<(), String> {
     let on = Cell::new(false);
+    let mut lost = None;
     loop {
         let ended = stream(&on);
-        if ended.is_ok() || !on.get() || stop.load(Ordering::SeqCst) {
+        if on.replace(false) {
+            lost = Some(Instant::now());
+        }
+        let gone = lost.is_none_or(|t| t.elapsed() >= limit);
+        if ended.is_ok() || gone || stop.load(Ordering::SeqCst) {
             return ended;
         }
         std::thread::sleep(pause);
@@ -258,7 +273,7 @@ pub fn open_speaker() -> Result<AudioSink, String> {
                 let _ = client.Stop();
                 Ok(())
             };
-            if let Err(e) = keep_on(run, &stop, REOPEN_WAIT) {
+            if let Err(e) = keep_on(run, &stop, REOPEN_WAIT, Duration::MAX) {
                 let _ = ready.send(Err(e));
             }
             CoUninitialize();
@@ -371,12 +386,33 @@ mod tests {
                 _ => Ok(()),
             }
         };
-        assert_eq!(keep_on(run, &stop, Duration::ZERO), Ok(()));
+        let forever = Duration::MAX;
+        assert_eq!(keep_on(run, &stop, Duration::ZERO, forever), Ok(()));
         assert_eq!(opened.get(), 3);
         // The run is over: it is not opened again.
         opened.set(0);
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(keep_on(run, &stop, Duration::ZERO), Err("unplugged".to_string()));
+        let ended = keep_on(run, &stop, Duration::ZERO, forever);
+        assert_eq!(ended, Err("unplugged".to_string()));
+        assert_eq!(opened.get(), 1);
+    }
+
+    #[test]
+    fn a_microphone_that_does_not_come_back_says_so() {
+        let opened = Cell::new(0);
+        let run = |on: &Cell<bool>| {
+            opened.set(opened.get() + 1);
+            on.set(opened.get() == 1);
+            Err(if on.get() { "unplugged" } else { "no device" }.to_string())
+        };
+        let (go, pause) = (AtomicBool::new(false), Duration::from_millis(5));
+        // Live: it is looked for until the limit, then the last error is the answer.
+        let ended = keep_on(run, &go, pause, Duration::from_millis(100));
+        assert_eq!(ended, Err("no device".to_string()));
+        assert!(opened.get() > 2);
+        // A talk: one with words missing is not sent, so nothing is opened again.
+        opened.set(0);
+        assert_eq!(keep_on(run, &go, pause, Duration::ZERO), Err("unplugged".to_string()));
         assert_eq!(opened.get(), 1);
     }
 
@@ -387,7 +423,7 @@ mod tests {
             opened.set(opened.get() + 1);
             Err("no device".to_string())
         };
-        let ended = keep_on(run, &AtomicBool::new(false), Duration::ZERO);
+        let ended = keep_on(run, &AtomicBool::new(false), Duration::ZERO, Duration::MAX);
         assert_eq!(ended, Err("no device".to_string()));
         assert_eq!(opened.get(), 1);
     }
