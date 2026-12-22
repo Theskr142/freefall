@@ -16,6 +16,7 @@ from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
 from ..platforms import resolve_platform
+from ..providers import unknown_vendor
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
@@ -230,11 +231,16 @@ class MissingKey(ValueError):
     """The chosen model needs an API key that is not set (code `missing_key`).
 
     The message leads with "No key for <provider>." so it survives the Mac
-    overlay's 40 characters."""
+    overlay's 40 characters. A provider that does not exist ("olama") has no key
+    to ask for: it gets the same code, on which the apps end the request at
+    once, with words that say so."""
 
     def __init__(self, vendor: str, env: str, platform: str | None = None):
         """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
+        if (why := unknown_vendor(vendor)) is not None:
+            super().__init__(why)
+            return
         name = VENDOR_NAMES.get(vendor, vendor)
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
             # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
