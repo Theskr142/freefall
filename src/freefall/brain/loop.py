@@ -60,6 +60,7 @@ from ..safety.gate import (
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
+from ..safety.plain_editor import UNKNOWN, EditingArea
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
@@ -525,6 +526,10 @@ class Brain:
         # Bundle id of the app in front when the turn began, until a planned
         # line may bring another forward (`_plan`); None = unknown.
         self._plan_app: str | None = None
+        # The writing area of Notepad, Word or Excel on Windows that keys go to
+        # once the planned lines have run (safety/plain_editor.py).
+        self._area = EditingArea()
+        self._windows: object = None  # how many windows the app shows in this turn's frame
         self._hold_points: dict[int, tuple[int, int] | None] = {}  # id(hold mouse line) -> where it presses
         self._lands: dict[int, tuple[int, int]] = {}  # id(line) -> the point its mouse button fires at
         self._names_from: Frame | None = None  # a list read for this frame or later may name what a line lands on
@@ -793,6 +798,7 @@ class Brain:
         planned at stream time as if it would: drop the focus it planned."""
         if moves_focus(cmd):
             self._focus = None
+            self._area.refused()
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
@@ -1063,7 +1069,9 @@ class Brain:
         this one may have sent keys elsewhere (`keeps_app`); then None for the
         rest of the turn.
         selection: only on a Delete line (`gate.deletes_selection`) when no
-        text field is known to have focus, so it may delete files or messages."""
+        text field is known to have focus, so it may delete files or messages.
+        editing: the plain editor on Windows this line writes in, if it is one
+        (safety/plain_editor.py)."""
         v, a = cmd.verb, cmd.args
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
@@ -1087,6 +1095,11 @@ class Brain:
             self._lands[id(cmd)] = at
             out += self._names_at(*at)
         targets = [e for e in out if e]
+        area = self._area.el
+        hit = a.get("element") if v.startswith("el_") else (targets[0] if targets else None)
+        editing = self._area.after(cmd, self.plain_app(), hit, bool(held), self._windows)
+        if editing.kind and area is not None and not targets and v in ("type", "press"):
+            targets = [area]  # a document is no text field for `_focus`, but this run is writing in it
         focused = self._focused()
         in_field = bool(focused) and all(e.get("role") in TEXT_ROLES for e in focused)
         # A fresh report from the client says where focus is now.
@@ -1141,7 +1154,7 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
-        return plan
+        return {**plan, "editing": editing} if editing != UNKNOWN else plan
 
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an
@@ -1970,6 +1983,10 @@ class Brain:
         self._lands.clear()
         self._names_from = frame
         self._names_due = (frame.seq, asyncio.get_running_loop().time() + NAMES_WAIT_S)
+        self._windows = frame.meta.get("windows")
+        self._area.check(
+            self.table.elements if self.table else None, self._windows, bool(self.table and self.table.truncated)
+        )
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -2611,6 +2628,11 @@ class Brain:
         except Exception:
             return None
         return bundles.pop() if len(bundles) == 1 and None not in bundles else None
+
+    def plain_app(self) -> str | None:
+        """Notepad, Word or Excel when input goes only to that app
+        (safety/plain_editor.py); None here and for every other app."""
+        return None
 
     def notes_app(self) -> str | None:
         """The app whose notes this turn may see (None: no notes)."""
