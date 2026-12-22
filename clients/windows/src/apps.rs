@@ -217,7 +217,6 @@ pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Re
     if hits.is_empty() {
         hits = other_names(&name).flat_map(named).collect();
     }
-    let first = *hits.first().ok_or(Refusal::NotFound)?;
     if hits.iter().any(|app| !starts_an_app(app)) {
         return Err(Refusal::NeverOpened);
     }
@@ -225,9 +224,15 @@ pub fn find<'a>(asked: &str, start_menu: &'a [StartApp], added: &[String]) -> Re
     // Windows Server 2022 the entry of Settings has arguments.
     let passes_on =
         |app: &StartApp| !app.target.is_empty() && !SHORTCUT_ARGUMENTS.contains(&fold(&app.arguments).as_str());
+    // TortoiseSVN has a "Settings" of its own, a shortcut with arguments. It
+    // does not get in the way of the packaged app of that name.
+    if hits.iter().any(|app| app.target.is_empty()) {
+        hits.retain(|app| !passes_on(app));
+    }
     if hits.iter().any(|app| passes_on(app)) {
         return Err(Refusal::WithArguments);
     }
+    let first = *hits.first().ok_or(Refusal::NotFound)?;
     // The same app can be listed twice: for the user and for everyone.
     if hits
         .iter()
@@ -699,7 +704,19 @@ mod tests {
             arguments: "page=Home".into(),
             ..Default::default()
         }];
-        assert_eq!(find("Settings", &settings, &["Settings".into()]), Ok(&settings[0]));
+        let added = ["Settings".to_string()];
+        assert_eq!(find("Settings", &settings, &added), Ok(&settings[0]));
+        // Beside another program's shortcut of that name, as TortoiseSVN has.
+        let svn = |arguments: &str| StartApp {
+            arguments: arguments.into(),
+            ..program("Settings", r"C:\Program Files\TortoiseSVN\bin\TortoiseProc.exe")
+        };
+        let menu = [svn("/command:settings"), settings[0].clone()];
+        assert_eq!(find("Settings", &menu, &added), Ok(&menu[1]));
+        assert_eq!(find("Settings", &menu[..1], &added), Err(Refusal::WithArguments));
+        // Two that could both open are still two.
+        let menu = [svn(""), settings[0].clone()];
+        assert_eq!(find("Settings", &menu, &added), Err(Refusal::Ambiguous));
     }
 
     #[test]
