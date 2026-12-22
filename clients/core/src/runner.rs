@@ -763,6 +763,10 @@ fn wait_for_task<T: Transport>(
         };
         let timeout = remaining.min(due(response).saturating_sub(now));
         let event = c.pump(timeout.min(Duration::from_millis(100)))?;
+        // An answer shows when it comes, not once the task is over.
+        for text in c.said.drain(..) {
+            output(format!("say: {text}"));
+        }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -1309,6 +1313,41 @@ mod tests {
             let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
+    }
+
+    #[test]
+    fn an_answer_shows_while_the_task_goes_on() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let mut send = |event: &str, n: u64, data: serde_json::Value| {
+            brain.send_text(encode(event, Some("s_1"), 0.0, n, &data)).unwrap()
+        };
+        send(ev::SESSION_CREATED, 1, json!({"session": "s_1", "brain": "test"}));
+        send(
+            ev::TASK_UPDATED,
+            2,
+            json!({"task_id": 1, "state": "active", "title": "add"}),
+        );
+        send(ev::SAY, 3, json!({"text": "Press 2, plus, 2."}));
+        c.start(Duration::from_secs(1)).unwrap();
+        // The task never ends; what is out by then was not kept for its end.
+        let budget = Duration::from_secs(30);
+        let mut clock = [0, 0, 0, 0, 0, 0].into_iter().map(Duration::from_secs);
+        let mut lines = Vec::new();
+        let outcome = wait_for_task(
+            &mut c,
+            budget,
+            || clock.next().unwrap_or(budget),
+            &mut |line| lines.push(line),
+            false,
+        );
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        assert_eq!(lines, ["task: add", "say: Press 2, plus, 2."]);
+        assert!(c.said.is_empty(), "once");
     }
 
     #[test]
