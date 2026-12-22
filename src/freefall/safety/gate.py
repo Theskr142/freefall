@@ -1447,6 +1447,11 @@ TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", 
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
+# Pressed by number, one with a name opens, selects or ticks what it names.
+PLAIN_ROLES = {"AXRow", "AXCell", "AXCheckBox", "row", "cell", "checkbox"}
+# A word in typed text: two letters or more, with no digit in it. One in
+# capitals may be a code ("KQXDHZ"), so it does not count.
+A_WORD = re.compile(r"\b[^\W\d_]{2,}\b")
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
 # fields): Safari's and Firefox's identifiers, the Chromium browsers' name,
@@ -2054,6 +2059,28 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
+    def names_itself(cmd: Command, targets: Sequence[dict]) -> bool:
+        """A numbered line on a text input, or on a row, a cell or a check box
+        with a name: that and the typed text say what the line does. A button
+        "OK" does what the task says, and so does a code, where the last digit
+        can send the form. The Mac app types into a row with real keys, which
+        can be shortcuts. By position the task always counts: a whole web page
+        is a document too, an icon can sit inside a row or a field, and a file
+        name in File Explorer is a field."""
+        els = SafetyGate._elements(cmd, targets) if cmd.verb.startswith("el_") else []
+        types = cmd.verb == "el_type"
+        if types and all(word.isupper() for word in A_WORD.findall(cmd.args["text"])):
+            return False
+
+        def plain(el: dict) -> bool:
+            role = str(el.get("role") or "")
+            if role in TEXT_INPUT_ROLES:
+                return True
+            return role in PLAIN_ROLES and bool(element_name(el)) and not (types and role.startswith("AX"))
+
+        return bool(els) and not is_focus_key(cmd) and all(map(plain, els))
+
+    @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
@@ -2118,7 +2145,10 @@ class SafetyGate:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
                 async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
+                    # The offline check reads only words, so as below a request
+                    # to "add buy milk" must not make every step ask.
+                    alone = isinstance(self.decider, LocalDecider) and self.names_itself(cmd, targets)
+                    answers = await self.decider.decide([question], text=action if alone else text, images=images)
                 backend = getattr(self.decider, "name", "decider")
             except MalformedDecision:
                 # It answered, with nothing usable (decide/nemotron.py): like
