@@ -1,0 +1,64 @@
+# Throwaway test, only on the windows-rc-try-random-live branch; never merged.
+# A random user, planner, client and Live model against the brain's session, all
+# made up and in memory: no window, no screen, no keyboard, no network model.
+# Read-only token, no secrets.
+name: Random Live sessions
+
+on:
+  push:
+    branches: ["windows-rc-try-random-live"]
+
+permissions:
+  contents: read
+
+jobs:
+  walk:
+    name: ${{ matrix.name }}
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-rc, ref: "" }
+          - { name: main, ref: main }
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+          path: tree
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        working-directory: tree
+        run: |
+          git log -1 --format='%H %s'
+          cp ../tests/test_random_live.py tests/
+          python -m pip install -q --disable-pip-version-check -e ".[dev]"
+      - name: As it is, 2,000 sessions
+        working-directory: tree
+        run: |
+          t() { python -m pytest -p no:cacheprovider tests/test_random_live.py -s -q; }
+          SEEDS=0-700 WALK_MODE=background t > a.log 2>&1 &
+          SEEDS=700-1400 WALK_MODE=drive t > b.log 2>&1 &
+          SEEDS=1400-1700 WALK_MODE=dry-run t > c.log 2>&1 &
+          SEEDS=1700-2000 WALK_MODE=background t > d.log 2>&1 &
+          wait
+          grep -hE "^WALK|^    +[0-9]|passed|failed|Error" ./[abcd].log | cut -c1-300 || true
+          ! grep -hqE "^WALK ([0-9]+|crashed|C|D)" ./[abcd].log
+      - name: Control 1, a stop that stops nothing (has to find A)
+        if: always()
+        working-directory: tree
+        run: SEEDS=0-120 CONTROL=stop python -m pytest -p no:cacheprovider tests/test_random_live.py -s -q 2>&1 | grep -E "^WALK|passed|failed" | cut -c1-200 | tail -30
+      - name: Control 2, Live stays on after Esc twice (has to find E)
+        if: always()
+        working-directory: tree
+        run: SEEDS=0-60 CONTROL=live python -m pytest -p no:cacheprovider tests/test_random_live.py -s -q 2>&1 | grep -E "^WALK|passed|failed" | cut -c1-200 | tail -30
