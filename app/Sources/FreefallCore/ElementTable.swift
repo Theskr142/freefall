@@ -93,15 +93,17 @@ public enum ElementOrdering {
     }
 }
 
-/// The client's last few tables, so a command written against a table the
-/// brain showed a moment ago still resolves (and is then re-checked).
+/// The client's last tables, so a command written against a table the brain
+/// showed a while ago still resolves (and is then re-checked). A call timer or
+/// a song makes a new table every second, and an answer can take a minute: a
+/// slow model, or a person who thinks about a question.
 public struct ElementTableStore<Ref> {
     public var capacity: Int
     public private(set) var order: [String] = []
     var tables: [String: [Int: ElementEntry<Ref>]] = [:]
     var counter = 0
 
-    public init(capacity: Int = 8) { self.capacity = capacity }
+    public init(capacity: Int = 128) { self.capacity = capacity }
 
     /// Store a numbered table; returns its id.
     public mutating func add(_ entries: [ElementEntry<Ref>]) -> String {

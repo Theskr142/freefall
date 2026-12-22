@@ -104,7 +104,9 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// One frame goes out a second, and a line names the frame it was planned on:
 /// two minutes, for a slow model.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
+/// A song or a call timer makes a new list every second, and a line names the
+/// one it was planned on. The app is read again before the line runs.
+const KEEP_TABLES: usize = 128;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
