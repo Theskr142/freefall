@@ -1,10 +1,14 @@
-//! `freefall-windows --open NAME`: open one everyday app from the Start menu
-//! after one question. No brain, no model and no screen take part.
+//! One everyday app from the Start menu, after one question: for
+//! `freefall-windows --open NAME`, where no brain, model or screen takes
+//! part, and for Guide mode.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use freefall_client_core::consent;
+use freefall_client_core::guide_apps::{GuideApps, NotOpened};
 
 use crate::apps::{self, Refusal};
 
@@ -18,7 +22,8 @@ pub const ADDED_FILE: &str = "open-apps.txt";
 pub trait StartMenu {
     /// The name on the Start menu of the app that `name` means.
     fn look_up(&self, name: &str, added: &[String]) -> Result<String, String>;
-    fn open(&self, name: &str, added: &[String]) -> Result<(), String>;
+    /// Nothing opens once `go` is called off.
+    fn open(&self, name: &str, added: &[String], go: &Arc<Start>) -> Result<(), String>;
 }
 
 /// Whether an app may still start. Reading the Start menu takes a moment, and
@@ -41,6 +46,10 @@ impl Start {
     pub fn call_off(&self) -> bool {
         self.0.compare_exchange(Self::OPEN, Self::OFF, SeqCst, SeqCst) != Err(Self::BEGUN)
     }
+
+    pub fn is_off(&self) -> bool {
+        self.0.load(SeqCst) == Self::OFF
+    }
 }
 
 /// Look `name` up, ask with the name the Start menu shows, and open the app
@@ -52,11 +61,7 @@ pub fn run(
     ask: impl FnOnce(&str) -> Option<bool>,
 ) -> Result<String, String> {
     if apps::allowed_name(name, added) == Err(Refusal::NotListed) {
-        return Err(format!(
-            "Freefall opens everyday apps, and this one is not on its list. To add it, write its Start menu name \
-             on a line of its own in {}",
-            added_path().map_or(ADDED_FILE.into(), |p| p.display().to_string())
-        ));
+        return Err(not_listed());
     }
     let shown = start_menu.look_up(name, added)?;
     match ask(&format!("Open {shown} from the Start menu?")) {
@@ -68,8 +73,102 @@ pub fn run(
             );
         }
     }
-    start_menu.open(&shown, added)?;
+    start_menu.open(&shown, added, &Arc::default())?;
     Ok(format!("Opened {shown}."))
+}
+
+fn not_listed() -> String {
+    format!(
+        "Freefall opens everyday apps, and this one is not on its list. To add it, write its Start menu name \
+         on a line of its own in {}",
+        added_path().map_or(ADDED_FILE.into(), |p| p.display().to_string())
+    )
+}
+
+/// Asks for Guide: true only for a yes. `go` is called off when the user
+/// stops the run or time is up; the question goes away then.
+pub type Ask = Arc<dyn Fn(&str, &Start) -> bool + Send + Sync>;
+
+/// Opens an app for Guide mode. The Start menu, the question and the start
+/// run on a thread of their own, so the session goes on.
+pub struct GuideOpener {
+    added: Vec<String>,
+    start_menu: Arc<dyn StartMenu + Send + Sync>,
+    ask: Ask,
+    go: Arc<Start>,
+    end: Option<Receiver<Result<(), (NotOpened, String)>>>,
+}
+
+impl GuideOpener {
+    /// `added` is read once, before the run: nothing saved during a run adds
+    /// an app to it.
+    pub fn new(added: Vec<String>, start_menu: Arc<dyn StartMenu + Send + Sync>, ask: Ask) -> Self {
+        GuideOpener {
+            added,
+            start_menu,
+            ask,
+            go: Arc::default(),
+            end: None,
+        }
+    }
+}
+
+impl GuideApps for GuideOpener {
+    fn begin(&mut self, name: &str) {
+        self.go = Arc::default();
+        let (tx, rx) = channel();
+        self.end = Some(rx);
+        let (name, added) = (name.to_string(), self.added.clone());
+        let (start_menu, ask, go) = (self.start_menu.clone(), self.ask.clone(), self.go.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(for_guide(&name, &added, &*start_menu, &*ask, &go));
+        });
+    }
+
+    fn poll(&mut self) -> Option<Result<(), (NotOpened, String)>> {
+        let end = match self.end.as_ref()?.try_recv() {
+            Ok(end) => end,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err((NotOpened::Failed, "the opener ended early".into())),
+        };
+        self.end = None;
+        Some(end)
+    }
+
+    fn call_off(&mut self) -> bool {
+        self.go.call_off()
+    }
+}
+
+fn for_guide(
+    name: &str,
+    added: &[String],
+    start_menu: &dyn StartMenu,
+    ask: &dyn Fn(&str, &Start) -> bool,
+    go: &Arc<Start>,
+) -> Result<(), (NotOpened, String)> {
+    let failed = |note: String| {
+        let why = if note == Refusal::NotFound.to_string() {
+            NotOpened::NotFound
+        } else if note.starts_with("open_failed") {
+            NotOpened::Failed
+        } else {
+            NotOpened::Refused
+        };
+        (why, note)
+    };
+    apps::allowed_name(name, added).map_err(|why| {
+        let listed = why != Refusal::NotListed;
+        (NotOpened::Refused, if listed { why.to_string() } else { not_listed() })
+    })?;
+    let shown = start_menu.look_up(name, added).map_err(failed)?;
+    let question = format!(
+        "Open {shown} from the Start menu?\n\nGuide can open an app you agree to. It never clicks or types: you do that."
+    );
+    if go.is_off() || !ask(&question, go) {
+        return Err((NotOpened::Declined, "you did not say yes".into()));
+    }
+    start_menu.open(&shown, added, go).map_err(failed)
 }
 
 /// Only a written yes: Enter alone is a no.
@@ -115,11 +214,12 @@ fn text_of(file: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct Fake {
-        opened: RefCell<Vec<String>>,
+        opened: Mutex<Vec<String>>,
     }
 
     impl StartMenu for Fake {
@@ -130,8 +230,9 @@ mod tests {
                 _ => Err(Refusal::NotFound.to_string()),
             }
         }
-        fn open(&self, name: &str, _: &[String]) -> Result<(), String> {
-            self.opened.borrow_mut().push(name.into());
+        fn open(&self, name: &str, _: &[String], go: &Arc<Start>) -> Result<(), String> {
+            assert!(go.begin());
+            self.opened.lock().unwrap().push(name.into());
             Ok(())
         }
     }
@@ -145,11 +246,11 @@ mod tests {
         let menu = Fake::default();
         let said = run("edge", &[], &menu, |question| {
             assert_eq!(question, "Open Microsoft Edge from the Start menu?");
-            assert!(menu.opened.borrow().is_empty(), "opened before the answer");
+            assert!(menu.opened.lock().unwrap().is_empty(), "opened before the answer");
             Some(true)
         });
         assert_eq!(said.as_deref(), Ok("Opened Microsoft Edge."));
-        assert_eq!(*menu.opened.borrow(), ["Microsoft Edge"]);
+        assert_eq!(*menu.opened.lock().unwrap(), ["Microsoft Edge"]);
     }
 
     #[test]
@@ -158,7 +259,7 @@ mod tests {
         assert!(run("edge", &[], &menu, |_| Some(false)).is_err());
         let nobody = run("edge", &[], &menu, |_| None).unwrap_err();
         assert!(nobody.contains("no terminal"), "{nobody}");
-        assert!(menu.opened.borrow().is_empty());
+        assert!(menu.opened.lock().unwrap().is_empty());
         for yes in ["y", "Y\r\n", " yes \n"] {
             assert!(is_yes(yes), "{yes:?}");
         }
@@ -175,7 +276,7 @@ mod tests {
         for name in ["Spotify", "cmd", r"C:\Windows\System32\calc.exe", ""] {
             assert!(run(name, &[], &menu, unasked).is_err(), "{name:?}");
         }
-        assert!(menu.opened.borrow().is_empty());
+        assert!(menu.opened.lock().unwrap().is_empty());
         let added = added_names("Paint.NET");
         assert_eq!(
             run("Paint.NET", &added, &menu, |_| Some(true)).as_deref(),
@@ -203,5 +304,98 @@ mod tests {
         assert!(start.begin());
         assert!(!start.call_off(), "it has begun");
         assert!(!start.begin(), "once");
+    }
+
+    /// Guide's opener on a thread, until it ends.
+    fn guide(name: &str, added: &[&str], menu: &Arc<Fake>, ask: Ask) -> Result<(), NotOpened> {
+        let added = added.iter().map(|s| s.to_string()).collect();
+        let mut opener = GuideOpener::new(added, menu.clone(), ask);
+        opener.begin(name);
+        ended(&mut opener).map_err(|(why, _)| why)
+    }
+
+    fn ended(opener: &mut GuideOpener) -> Result<(), (NotOpened, String)> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(end) = opener.poll() {
+                assert!(opener.poll().is_none(), "told once");
+                return end;
+            }
+            assert!(Instant::now() < deadline, "no end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn guide_asks_with_the_start_menu_name_and_opens_after_a_yes() {
+        let menu = Arc::new(Fake::default());
+        let yes: Ask = Arc::new(|question, _| {
+            assert!(
+                question.starts_with("Open Microsoft Edge from the Start menu?"),
+                "{question}"
+            );
+            assert!(question.contains("never clicks or types"));
+            true
+        });
+        assert_eq!(guide("edge", &[], &menu, yes), Ok(()));
+        assert_eq!(*menu.opened.lock().unwrap(), ["Microsoft Edge"]);
+        let menu = Arc::new(Fake::default());
+        assert_eq!(
+            guide("edge", &[], &menu, Arc::new(|_, _| false)),
+            Err(NotOpened::Declined)
+        );
+        assert!(menu.opened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guide_asks_about_nothing_but_a_listed_app() {
+        let menu = Arc::new(Fake::default());
+        let unasked: Ask = Arc::new(|question, _| panic!("asked {question:?}"));
+        for (name, why) in [
+            ("Paint.NET", NotOpened::Refused),
+            ("cmd", NotOpened::Refused),
+            (r"C:\Windows\System32\calc.exe", NotOpened::Refused),
+            ("Calculator /x", NotOpened::Refused),
+            ("https://calculator.example", NotOpened::Refused),
+            ("Spotify", NotOpened::NotFound),
+        ] {
+            assert_eq!(guide(name, &[], &menu, unasked.clone()), Err(why), "{name}");
+        }
+        assert_eq!(guide("cmd", &["cmd"], &menu, unasked), Err(NotOpened::Refused));
+        assert_eq!(guide("Paint.NET", &["Paint.NET"], &menu, Arc::new(|_, _| true)), Ok(()));
+        assert_eq!(*menu.opened.lock().unwrap(), ["Paint.NET"]);
+    }
+
+    /// The yes comes after the stop: the opening is refused where it begins.
+    #[test]
+    fn a_stop_while_guide_asks_opens_nothing() {
+        struct Menu(Fake);
+        impl StartMenu for Menu {
+            fn look_up(&self, name: &str, added: &[String]) -> Result<String, String> {
+                self.0.look_up(name, added)
+            }
+            fn open(&self, name: &str, added: &[String], go: &Arc<Start>) -> Result<(), String> {
+                if go.is_off() {
+                    return Err("open_failed: called off".into());
+                }
+                self.0.open(name, added, go)
+            }
+        }
+        let menu = Arc::new(Menu(Fake::default()));
+        let (asked, question) = channel();
+        let late: Ask = Arc::new(move |_, go| {
+            asked.send(()).unwrap();
+            while !go.is_off() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        });
+        let mut opener = GuideOpener::new(Vec::new(), menu.clone(), late);
+        opener.begin("edge");
+        question.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(opener.poll().is_none());
+        assert!(opener.call_off());
+        assert_eq!(ended(&mut opener).unwrap_err().0, NotOpened::Failed);
+        assert!(menu.0.opened.lock().unwrap().is_empty());
     }
 }

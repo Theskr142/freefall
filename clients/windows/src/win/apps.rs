@@ -26,8 +26,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult};
 
+use freefall_client_core::guide_apps::GuideApps;
+
 use crate::apps::{self, StartApp};
-use crate::open_app::{Start, StartMenu};
+use crate::open_app::{self, GuideOpener, Start, StartMenu};
 
 /// Windows can wait for a shell extension or a disk; the session must not.
 const SHELL_WAIT: Duration = Duration::from_secs(10);
@@ -238,16 +240,25 @@ fn start(app: &StartApp, item: &IShellItem2) -> WinResult<Option<u32>> {
     }
 }
 
-/// The real Start menu for `--open`.
+/// The real Start menu.
 pub struct Real;
 
 impl StartMenu for Real {
     fn look_up(&self, name: &str, added: &[String]) -> Result<String, String> {
         look_up(name, added, elevated())
     }
-    fn open(&self, name: &str, added: &[String]) -> Result<(), String> {
-        open(name, added, elevated(), &Arc::default()).map(|_| ())
+    fn open(&self, name: &str, added: &[String], go: &Arc<Start>) -> Result<(), String> {
+        open(name, added, elevated(), go).map(|_| ())
     }
+}
+
+/// What Guide mode opens an app with; None when Freefall runs as
+/// administrator, because the app would get the same rights.
+pub fn for_guide() -> Option<Box<dyn GuideApps>> {
+    (!elevated()).then(|| -> Box<dyn GuideApps> {
+        let ask = |question: &str, go: &Start| super::question::ask(question, go);
+        Box::new(GuideOpener::new(open_app::added(), Arc::new(Real), Arc::new(ask)))
+    })
 }
 
 #[cfg(test)]

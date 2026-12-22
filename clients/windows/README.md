@@ -27,8 +27,13 @@ freefall-windows --list-apps     # local executable names for --private
   `--speak`) and acts through the same commands as a task, until Enter, Esc
   twice or `--seconds`. Talk over it, or say "stop", and it goes quiet.
 - **Drive** (real clicks and keys with `SendInput`) is refused in this
-  community build, with or without `--drive-consent`, and `open` lines never
-  launch anything.
+  community build, with or without `--drive-consent`.
+- **Guide** (`--mode guide`) shows you what to do, and can open an app you
+  agree to. It never clicks or types. Name the app in your request ("open
+  Calculator and show me how to add"). Freefall asks in a small box, opens the
+  app only when you choose OK, and does that once per run. The apps are the
+  same as for `--open` below. It opens nothing with `--private`, or while
+  Freefall runs as administrator.
 - **Confirmations** are all denied in this community build, and
   `--confirm ask` is refused.
 

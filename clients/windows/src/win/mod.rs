@@ -10,6 +10,7 @@ pub mod jpeg;
 pub mod monitor;
 pub mod paint;
 pub mod probe;
+pub mod question;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

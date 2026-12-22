@@ -805,6 +805,10 @@ fn an_app_opens_from_the_start_menu() {
 
     assert!(win::find_target("notepad").is_err(), "Notepad already runs");
     // The runner's account is an administrator: with `win::apps::elevated()` nothing would open.
+    let stopped = std::sync::Arc::new(freefall_windows::open_app::Start::default());
+    assert!(stopped.call_off());
+    let refused = win::apps::open("notepad", &[], false, &stopped).unwrap_err();
+    assert_eq!(refused, "open_failed: called off");
     let pid = win::apps::open("notepad", &[], false, &Default::default()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let target = loop {
@@ -828,7 +832,9 @@ fn a_packaged_app_opens_from_the_start_menu() {
     }
     win::init().unwrap();
     let added = ["Settings".to_string()];
-    let pid = win::apps::open("Settings", &added, false, &Default::default()).unwrap().expect("a process id");
+    let pid = win::apps::open("Settings", &added, false, &Default::default())
+        .unwrap()
+        .expect("a process id");
     let listed = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
@@ -836,4 +842,48 @@ fn a_packaged_app_opens_from_the_start_menu() {
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
     let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
     assert!(listed.contains("SystemSettings.exe"), "{listed}");
+}
+
+/// Guide's question on a real desktop: it opens on Cancel, a stop takes it
+/// away, and only OK is a yes.
+#[test]
+fn the_guide_question_opens_on_cancel_and_goes_away_with_a_stop() {
+    use freefall_windows::open_app::Start;
+    use freefall_windows::win::question;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DM_GETDEFID, FindWindowW, IDCANCEL, IDOK, PostMessageW, SendMessageW, WM_COMMAND,
+    };
+    use windows::core::w;
+
+    if !enabled() {
+        return;
+    }
+    let find = || unsafe { FindWindowW(w!("#32770"), w!("Freefall")) }.ok();
+    let shown = |yes: bool| -> Option<HWND> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while find().is_some() != yes {
+            assert!(Instant::now() < deadline, "box shown: {}", !yes);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        find()
+    };
+    for (press, yes) in [(Some(IDOK), true), (Some(IDCANCEL), false), (None, false)] {
+        let go = Start::default();
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| question::ask("Open Calculator from the Start menu?", &go));
+            let hwnd = shown(true).unwrap();
+            // SAFETY: messages to a box of this process.
+            unsafe {
+                let default = SendMessageW(hwnd, DM_GETDEFID, None, None).0 & 0xffff;
+                assert_eq!(default, IDCANCEL.0 as isize);
+                match press {
+                    Some(id) => PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id.0 as usize), LPARAM(0)).unwrap(),
+                    None => assert!(go.call_off()),
+                }
+            }
+            assert_eq!(answer.join().unwrap(), yes);
+            shown(false);
+        });
+    }
 }

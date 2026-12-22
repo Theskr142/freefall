@@ -331,8 +331,12 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         },
         control: None,
         // No launcher: Drive is refused in this build, and an `open` line
-        // opens nothing.
+        // opens nothing there.
         opener: None,
+        // Guide opens one app from the Start menu after a yes.
+        guide_apps: (a.mode == freefall_client_core::protocol::Mode::Guide)
+            .then(win::apps::for_guide)
+            .flatten(),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }

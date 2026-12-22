@@ -26,6 +26,7 @@ use crate::consent;
 use crate::disclosure;
 use crate::earlier::Earlier;
 use crate::fakes;
+use crate::guide_apps::GuideApps;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -281,6 +282,8 @@ pub struct RunHooks {
     pub control: Option<Control>,
     /// Launches apps, folders and URLs for `open` lines in Drive mode.
     pub opener: Option<crate::session::Opener>,
+    /// Finds and opens an app in Guide mode after asking the user.
+    pub guide_apps: Option<Box<dyn GuideApps>>,
 }
 
 impl RunHooks {
@@ -296,6 +299,7 @@ impl RunHooks {
             speaker: None,
             control: None,
             opener: None,
+            guide_apps: None,
         }
     }
 }
@@ -375,6 +379,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(apps) = hooks.guide_apps.take() {
+        c.set_guide_apps(apps);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {

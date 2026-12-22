@@ -17,7 +17,7 @@ use freefall_client_core::runner::{LIVE_LISTENING, TALK_LISTENING};
 pub const MODES: [(&str, &str); 3] = [
     ("Dry-run: plan and show, touch nothing", "dry-run"),
     ("Background: act in the Private app only", "background"),
-    ("Guide: point, you click", "guide"),
+    ("Guide: you click; it asks to open an app", "guide"),
 ];
 
 /// How a task is given.

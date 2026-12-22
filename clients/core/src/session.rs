@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -206,6 +207,8 @@ pub struct Client<T: Transport> {
     audio_seq: u32,
     /// The OS launcher for `open` lines (Drive only).
     opener: Option<Opener>,
+    /// Opens one app in Guide mode after a yes.
+    guide_apps: Option<OneApp>,
 }
 
 impl<T: Transport> Client<T> {
@@ -240,6 +243,7 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            guide_apps: None,
             confirmer: None,
             speaker: None,
             audio_seq: 0,
@@ -300,6 +304,19 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    /// Let Guide mode open one app that the user agrees to. Call it before
+    /// [`Client::start`]: the brain sends no `open` line unless the client
+    /// says there that it can.
+    pub fn set_guide_apps(&mut self, apps: Box<dyn GuideApps>) {
+        self.guide_apps = Some(OneApp::new(apps));
+    }
+
+    /// Guide, full screen and an OS that can. In Private mode only one app
+    /// is shared, so no other one opens.
+    fn opens_in_guide(&self) -> bool {
+        self.cfg.mode == Mode::Guide && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+    }
+
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -348,6 +365,9 @@ impl<T: Transport> Client<T> {
             if self.cfg.voice_out {
                 capabilities.push(CAP_VOICE_OUT.to_string());
             }
+        }
+        if self.guide_apps.is_some() && self.opens_in_guide() {
+            capabilities.push(CAP_APP_OPEN.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -668,6 +688,7 @@ impl<T: Transport> Client<T> {
     fn end_queue(&mut self) {
         self.queue.clear();
         self.wake = None;
+        self.no_app_opens();
         self.release_input();
     }
 
@@ -772,7 +793,17 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
-            let result = self.execute(&c);
+            let result = match self.open_in_guide(&c) {
+                Some(None) => {
+                    self.wake = Some(Instant::now() + guide_apps::POLL);
+                    break;
+                }
+                Some(Some(outcome)) => {
+                    self.wake = None;
+                    self.result(&c, outcome)
+                }
+                None => self.execute(&c),
+            };
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -790,6 +821,10 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.result(c, outcome)
+    }
+
+    fn result(&self, c: &WireCommand, outcome: Result<Value, String>) -> CommandResult {
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -988,6 +1023,31 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
+    /// An `open` line in Guide mode, when this client can: None for any other
+    /// line, which `execute` handles; Some(None) while the user is asked.
+    fn open_in_guide(&mut self, c: &WireCommand) -> Option<Option<Result<Value, String>>> {
+        if self.stopped || !self.opens_in_guide() || !matches!(c.mode, None | Some(Mode::Guide)) {
+            return None;
+        }
+        let Ok(Line::Open { target }) = lines::parse(&c.line) else {
+            return None;
+        };
+        let done = self.guide_apps.as_mut()?.step(&target);
+        Some(done.map(|opened| match opened {
+            Ok(()) => Ok(json!({ "open": "app" })),
+            Err((why, note)) => {
+                self.log.push(format!("no app opened: {note}"));
+                Err(why.wire().into())
+            }
+        }))
+    }
+
+    fn no_app_opens(&mut self) {
+        if let Some(apps) = self.guide_apps.as_mut() {
+            apps.stop();
+        }
+    }
+
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
@@ -1125,6 +1185,7 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
+        self.no_app_opens();
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {

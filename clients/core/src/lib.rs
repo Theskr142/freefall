@@ -11,6 +11,7 @@ pub mod consent;
 pub mod disclosure;
 pub mod earlier;
 pub mod fakes;
+pub mod guide_apps;
 pub mod lines;
 pub mod media;
 pub mod owner;
