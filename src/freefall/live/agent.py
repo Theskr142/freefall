@@ -1016,6 +1016,10 @@ class LiveAgent:
         if frame is None or not said or not said <= AREA_WORDS:
             return None
         x, y = frame.width // 2, frame.height // 2
+
+        def big(w: float, h: float) -> bool:  # no small panel, and no box with the page number
+            return w * 6 >= frame.width and h * 6 >= frame.height
+
         store = getattr(self.s, "elements", None)
         if store is not None and store.latest is not None:
             controls = list(store.latest.elements.values())
@@ -1024,12 +1028,12 @@ class LiveAgent:
             controls = await query() if query is not None else None
         if controls is not None and getattr(self.s, "ax_frame", None) == [frame.width, frame.height]:
             for wx, wy, w, h in self.s.ax_windows:  # the front one first
-                if w * 6 >= frame.width and h * 6 >= frame.height:  # not a small panel
+                if big(w, h):
                     x, y = wx + w // 2, wy + h // 2
                     break
         for c in controls or ():
             called = " ".join(str(c.get("title") or c.get("label") or "").casefold().split())
-            if called in (name, name.removeprefix("the ")) and c.get("role") not in NO_AREA:
+            if called in (name, name.removeprefix("the ")) and c.get("role") not in NO_AREA and big(c["w"], c["h"]):
                 x, y = int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2)
                 break
         placed = f"{line[: ref.start()]}{x} {y}{line[ref.end() :]}"

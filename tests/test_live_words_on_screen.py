@@ -101,6 +101,12 @@ def test_a_service_that_says_only_that_the_turn_ended():
     assert by("agent", printed(user("what is it"), answer("41 euros."), both)) == ["41 euros."]
 
 
+def test_the_late_end_of_an_answer_does_not_cut_what_the_user_says_next():
+    end = server(outputTranscription={"finished": True})
+    said = printed(answer("41 euros."), WHOLE, user("and with "), end, user("tax"), answer("49."), WHOLE)
+    assert by("user", said) == ["and with tax"]
+
+
 def test_a_long_answer_is_printed_whole_but_not_on_the_mac():
     assert by("agent", printed(answer(MAIL), WHOLE)) == [MAIL]
     assert by("agent", printed(answer(MAIL), WHOLE, platform="macos")) == []
