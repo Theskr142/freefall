@@ -17,6 +17,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 
+from ..safety.order import is_message_app
 from .utterance import _norm, clean_transcript, is_stop
 from .vad import EnergyVAD
 
@@ -48,7 +49,7 @@ _SAYS = {
     "send key": r"send(?: (?:it|that|this))?",
 }
 _SAYS = {kind: re.compile(rf"^yes (?:please )?{what}(?: please)?$") for kind, what in _SAYS.items()}
-# "Send" in one of these moves money.
+# "Send" in one of these moves money, so not even the longer yes is enough.
 _MONEY_APP = re.compile(r"\b(?:\w*bank\w*|wallet|cash\w*|paypal|venmo|zelle|crypto\w*)\b")
 # The one thing a bare yes is enough for: a numbered button with this name.
 _SEND = re.compile(r'^(?:press|click) #\d+ \(button "(?:send|send message|send email|send reply|reply|post)"\)$', re.I)
@@ -68,7 +69,8 @@ HINTS = {
 def question_kind(summary: str, reason: str = "", *, box: str | None = None, app: str = "") -> str:
     """ "send" for a plain send, a serious kind that needs its word, else "other":
     another language, no name, an unknown word or two kinds at once ("Delete
-    card and pay") is never taken for a send, nor is a send in a money `app`.
+    card and pay") is never taken for a send. A bare yes sends only in a known
+    chat or mail `app`; elsewhere Send may post, order or submit something.
     `box`: for a line that is not a press or a click, the name of what it goes
     to; the line's own words, such as the text it types, say nothing here."""
     text = _norm(f"{summary if box is None else box} {reason}")
@@ -78,7 +80,9 @@ def question_kind(summary: str, reason: str = "", *, box: str | None = None, app
     if kinds:
         return kinds[0] if len(kinds) == 1 else "other"
     if _SEND.match(summary):
-        return "other" if _MONEY_APP.search(_norm(app)) else "send"
+        if is_message_app(app):
+            return "send"
+        return "other" if _MONEY_APP.search(_norm(app)) else "send key"
     # The gate knows this key sends in the app (Enter in a chat).
     return "send key" if reason.startswith("sends: ") else "other"
 

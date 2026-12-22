@@ -84,7 +84,7 @@ def test_only_a_clear_sentence_is_an_answer(said, answer):
     ],
 )  # fmt: skip
 def test_a_bare_yes_is_only_for_a_plain_send(question, reason, kind):
-    assert question_kind(question, reason) == kind
+    assert question_kind(question, reason, app="Outlook") == kind
     assert (spoken_answer("Yes.", kind) == "yes") is (kind == "send")
     assert spoken_answer("No.", kind) == "no" and spoken_answer("Stop.", kind) == "stop"
 
@@ -100,7 +100,14 @@ def test_what_a_line_types_decides_nothing():
 @pytest.mark.parametrize("app", ["Bank of Example", "MyBanking", "PayPal", "Cash App", "Crypto.com"])
 def test_send_in_a_money_app_needs_a_typed_yes(app):
     assert question_kind(SEND, "", app=app) == "other"
-    assert question_kind(SEND, "", app="Outlook") == "send"
+
+
+@pytest.mark.parametrize("app", ["", "Google Chrome", "Coinbase", "Revolut", "MetaMask", "Some new app"])
+def test_send_in_an_app_we_do_not_know_needs_the_longer_yes(app):
+    kind = question_kind(SEND, "", app=app)
+    assert spoken_answer("Yes.", kind) == "" and spoken_answer("Yes, send it.", kind) == "yes"
+    for known in ("Outlook", "WhatsApp", "ms-teams"):
+        assert question_kind(SEND, "", app=known) == "send"
 
 
 def test_a_serious_yes_says_what_it_does():
