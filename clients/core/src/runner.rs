@@ -867,6 +867,8 @@ fn wait_for_task<T: Transport>(
                         return Ok(());
                     }
                     "stopped" if c.app_closed() => return end_without_app(c, APP_CLOSED),
+                    // The user put it away, and the task waited for it in vain.
+                    "stopped" if c.app_hidden() && c.frames_held().is_some() => return Err(APP_HIDDEN.into()),
                     "stopped" if c.app_hidden() => return end_without_app(c, APP_HIDDEN),
                     "stopped" => return Err("task stopped".into()),
                     _ => {}
