@@ -140,9 +140,10 @@ minutes. It does the same when its brain is there and does not answer two
 connection checks in a row. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
-characters. Talk (or Ctrl+Alt+Space) records from the moment the status says
+characters. Talk (or Ctrl+Shift+Space) records from the moment the status says
 Listening until it is pressed again, which sends it. Nothing else sends it:
-after 110 s it is dropped. Live runs until it is pressed again; Drive is not
+after 110 s it is dropped. When another program has that key, a notice says
+so; Talk is in the icon's menu too. Live runs until it is pressed again; Drive is not
 offered; each confirmation the brain asks for is denied, as in the headless
 client. Settings also hold the Live model and its key, and the speech-to-text
 for Talk. For a follow-up ("April" after "March or April?") the tray sends

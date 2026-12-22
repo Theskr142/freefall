@@ -60,7 +60,7 @@ How it fits the brain (which already supported everything; the client was missin
 
 | Piece | Protocol | Client (`clients/core`) | Windows | Tray |
 |---|---|---|---|---|
-| Push to talk | `audio_in` PCM16 24 kHz + `input.audio.end` | `--voice` (mic until Enter), `--voice-file WAV`; prints `task:` with the transcript | shared-mode WASAPI with Windows format conversion (`win/audio.rs`) | Talk button / Ctrl+Alt+Space; another press sends |
+| Push to talk | `audio_in` PCM16 24 kHz + `input.audio.end` | `--voice` (mic until Enter), `--voice-file WAV`; prints `task:` with the transcript | shared-mode WASAPI with Windows format conversion (`win/audio.rs`) | Talk button / Ctrl+Shift+Space; another press sends |
 | Live | `live.start`/`live.stop`, `live.state`, `live.transcript`, `voice_out` | `--live [--live-provider] [--speak]`: mic + frames at the brain's fps, transcripts, voice through the speaker | WASAPI mic and speaker | Live / Stop Live button, Speak checkbox, model and key in Settings |
 | Drive | `mode: drive`, `drive_consent` | `--mode drive --drive-consent`; `open` opens apps, folders and URLs (`ShellExecuteExW`, no arguments) | tagged `SendInput` (already existed) | its own notice dialog before each Drive task |
 | Confirmations | `confirm.request` / `confirm.reply` | `--confirm ask`: a `confirm-request:` line and `yes` on stdin; silence = no | — | each one is a Yes/No dialog (No by default) |

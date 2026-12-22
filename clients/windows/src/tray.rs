@@ -20,6 +20,14 @@ pub const MODES: [(&str, &str); 3] = [
     ("Guide: you click; it asks to open an app", "guide"),
 ];
 
+/// The key that starts and sends a talk from anywhere. Not with Ctrl+Alt: that
+/// is AltGr on most European keyboards.
+pub const TALK_KEY: &str = "Ctrl+Shift+Space";
+
+/// Another program has the key already.
+pub const TALK_KEY_TAKEN: &str =
+    "Another program uses Ctrl+Shift+Space, so that key does not start Talk. Talk is in the menu of this icon.";
+
 /// How a task is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -322,7 +330,7 @@ pub fn started_status(kind: Kind) -> &'static str {
 pub fn listening_status(kind: Kind, line: &str) -> Option<&'static str> {
     match kind {
         Kind::Talk if line.starts_with(TALK_LISTENING) => {
-            Some("Listening: speak, then press Send (or Ctrl+Alt+Space).")
+            Some("Listening: speak, then press Send (or Ctrl+Shift+Space).")
         }
         Kind::Live if line.starts_with(LIVE_LISTENING) => {
             Some("Live is on: talk to it; Stop Live or Esc twice ends it.")
