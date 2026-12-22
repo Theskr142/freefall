@@ -163,3 +163,9 @@ def test_everybody_gets_the_message_once(monkeypatch, who):
     recent = [context.split("Recent: ")[1] for context in contexts]
     assert any("press #" in lines for lines in recent)
     assert not any("Send" in lines or 'row "' in lines for lines in recent)
+
+
+def test_seven_people_in_one_task(monkeypatch):
+    who = ["Anna", "Ben", "Carla", "Dana", "Eli", "Finn", "Gus"]
+    app, _, _, _, state = asyncio.run(tell(monkeypatch, who, who))
+    assert (app.sent, state) == (who, "done")
