@@ -80,9 +80,30 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// The element that gets the keys.
+    pub focused: Rc<RefCell<Option<String>>>,
+    /// Text the tree has no room for, after the boxes' values.
+    pub more_text: Rc<RefCell<String>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn typed(&mut self) -> Option<Vec<String>> {
+        fn walk(nodes: &[AxNode], out: &mut Vec<String>) {
+            for n in nodes.iter().filter(|n| !n.secure) {
+                if matches!(n.role.as_str(), "field" | "combobox" | "document") {
+                    out.push(n.value.clone().unwrap_or_default());
+                }
+                walk(&n.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.tree.borrow(), &mut out);
+        out.push(self.more_text.borrow().clone());
+        Some(out)
+    }
+    fn focused(&mut self, _target: TargetBinding, _control: i64) -> Option<String> {
+        self.focused.borrow().clone()
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         Ok(self.tree.borrow().clone())
@@ -190,6 +211,8 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub focus: Rc<RefCell<Option<i64>>>,
+    pub focused: Rc<RefCell<Option<String>>>,
+    pub more_text: Rc<RefCell<String>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -219,6 +242,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         focus: input.focus.clone(),
+        focused: ax.focused.clone(),
+        more_text: ax.more_text.clone(),
         alive: probe.alive.clone(),
     };
     (

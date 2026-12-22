@@ -175,7 +175,8 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     /// Each with the first frame it was sent for: it holds until the next one.
-    tables: VecDeque<(String, u32, Vec<AxElement>)>,
+    /// Last, what the brain's list had no room for, when an approved click needs it.
+    tables: VecDeque<(String, u32, Vec<AxElement>, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
@@ -500,9 +501,18 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let mut elements = privacy::every_element(&tree, target, size);
+        let truncated = elements.len() > privacy::MAX_ELEMENTS;
+        // The check before an approved click needs the rest of its row too.
+        let rest = elements.split_off(elements.len().min(privacy::MAX_ELEMENTS));
+        let rest = if self.cfg.confirm == ConfirmPolicy::Ask {
+            rest
+        } else {
+            Vec::new()
+        };
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, ..)) = self.tables.back()
+            && let Some((table, .., before)) = self.tables.back()
+            && *before == rest
         {
             let table = table.clone();
             return self.send(
@@ -519,7 +529,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), seq, elements.clone()));
+        self.tables.push_back((table.clone(), seq, elements.clone(), rest));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
@@ -751,6 +761,9 @@ impl<T: Transport> Client<T> {
                 Ok(())
             }
             Err(why) => {
+                if let Some(cmd_id) = r.cmd_id.as_deref().filter(|c| !c.is_empty()) {
+                    self.asks.refuse(cmd_id);
+                }
                 self.log
                     .push(format!("confirm no ({why}): {}", ask::one_line(&r.summary)));
                 self.reply(&r.confirm_id, false)
@@ -829,9 +842,12 @@ impl<T: Transport> Client<T> {
         let plan = privacy::plan_capture(&self.cfg.scope, bounds.ok_or("unknown display")?, &windows)
             .map_err(|_| "the app has no window")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (elements, _) = privacy::element_table(&tree, target, m.frame);
-        let focus = self.b.input.focus(target);
-        Ok(Look::new(plan.keep.unwrap_or_default(), focus, &elements))
+        let typed = self.b.ax.typed().ok_or("the app's text cannot be read")?;
+        let control = self.b.input.focus(target);
+        let focus = control.and_then(|c| Some((c, self.b.ax.focused(target, c)?)));
+        let elements = privacy::every_element(&tree, target, m.frame);
+        Look::new(plan.keep.unwrap_or_default(), focus, typed, &tree, &elements)
+            .ok_or_else(|| "the app shows too much to compare".into())
     }
 
     /// The person said yes to what they saw. Look again: other words in the
@@ -858,10 +874,11 @@ impl<T: Transport> Client<T> {
             points.push([x2, y2]);
         }
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
-        let then = self.tables.iter().rev().find(|(_, first, _)| *first <= seq);
-        let (.., then) = then.ok_or(STALE)?;
-        let rows: Vec<Option<bool>> = points.iter().map(|p| ask::same_row(then, &now, *p)).collect();
+        let now = privacy::every_element(&tree, target, m.frame);
+        let then = self.tables.iter().rev().find(|(_, first, ..)| *first <= seq);
+        let (.., then, rest) = then.ok_or(STALE)?;
+        let then = [then.as_slice(), rest].concat();
+        let rows: Vec<Option<bool>> = points.iter().map(|p| ask::same_row(&then, &now, *p)).collect();
         if rows.contains(&Some(false)) {
             return Err(STALE.into());
         }
@@ -1146,12 +1163,12 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (.., table) = self.tables.iter().find(|(t, ..)| *t == r.table).ok_or("stale_target")?;
+        let (.., table, rest) = self.tables.iter().find(|(t, ..)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (fresh, _) = privacy::element_table(&tree, target, m.frame);
+        let fresh = privacy::every_element(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -1170,13 +1187,14 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = fresh.iter().find(|e| same(e)).cloned().ok_or("stale_target")?;
+        let listed = &fresh[..fresh.len().min(privacy::MAX_ELEMENTS)];
+        let current = listed.iter().find(|e| same(e)).cloned().ok_or("stale_target")?;
         if let Some([then, now]) = approved {
             // A look-alike in another window, or the same button under other words.
             let at = m.to_global(current.x + current.w / 2, current.y + current.h / 2)?;
             let at = [at.0, at.1];
             let row = [current.x + current.w / 2, current.y + current.h / 2];
-            if ask::same_row(table, &fresh, row) == Some(false)
+            if ask::same_row(&[table.as_slice(), rest].concat(), &fresh, row) == Some(false)
                 || current.dialog != el.dialog
                 || privacy::window_at(&then.windows, at) != privacy::window_at(&now.windows, at)
             {

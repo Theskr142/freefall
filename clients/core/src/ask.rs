@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::privacy::AxNode;
 use crate::protocol::{AxElement, ConfirmRequest};
 
 /// The brain stops waiting after its countdown. The question closes this much
@@ -138,21 +139,45 @@ fn question_text(summary: &str) -> Option<String> {
     (!text.is_empty() && text.chars().count() <= MAX_TEXT).then(|| text.to_string())
 }
 
+/// The backends stop reading an app at 3,000 nodes. This close to it, a box
+/// can be missing from what they read.
+const MAX_NODES: usize = 2900;
+
 /// The target app when the question opened, read again just before the
-/// approved command: what is typed in its boxes, what its dialogs say, where
-/// its windows are and which control gets its keys.
+/// approved command: what is typed in its boxes, what its dialogs and titles
+/// say, where its windows are and what gets its keys.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Look {
     /// The app's windows, topmost first, in global points.
     pub(crate) windows: Vec<[f64; 4]>,
-    /// The control the app's keys go to; None when it cannot be told.
-    pub(crate) focus: Option<i64>,
+    /// The control and the element in it the app's keys go to; None when it
+    /// cannot be told.
+    pub(crate) focus: Option<(i64, String)>,
     boxes: Vec<[Option<String>; 5]>,
+    /// The whole text of each box.
+    typed: Vec<String>,
     dialogs: Vec<String>,
+    /// The letters of the window titles: a count of new messages may change.
+    titles: Vec<String>,
+    texts: Vec<[Option<String>; 3]>,
 }
 
 impl Look {
-    pub(crate) fn new(windows: Vec<[f64; 4]>, focus: Option<i64>, elements: &[AxElement]) -> Self {
+    /// `elements`: all of them, not only the table the brain gets. None when
+    /// the app shows more than the backends read.
+    pub(crate) fn new(
+        windows: Vec<[f64; 4]>,
+        focus: Option<(i64, String)>,
+        typed: Vec<String>,
+        roots: &[AxNode],
+        elements: &[AxElement],
+    ) -> Option<Self> {
+        fn count(nodes: &[AxNode]) -> usize {
+            nodes.iter().map(|n| 1 + count(&n.children)).sum()
+        }
+        if count(roots) > MAX_NODES {
+            return None;
+        }
         let mut dialogs: Vec<String> = Vec::new();
         for d in elements.iter().filter_map(|e| e.dialog.as_ref()) {
             if !dialogs.contains(d) {
@@ -160,21 +185,43 @@ impl Look {
             }
         }
         dialogs.sort();
-        Look {
+        let title = |n: &AxNode| -> String {
+            let title = n.title.as_deref().unwrap_or_default();
+            title.chars().filter(|c| c.is_alphabetic()).collect()
+        };
+        Some(Look {
             windows,
             focus,
+            typed,
+            titles: roots
+                .iter()
+                .filter(|n| matches!(n.role.as_str(), "window" | "group"))
+                .map(title)
+                .filter(|t| !t.is_empty())
+                .collect(),
+            texts: elements
+                .iter()
+                .filter(|e| e.role == "text")
+                .map(|e| [&e.title, &e.label, &e.value].map(Clone::clone))
+                .collect(),
             boxes: elements
                 .iter()
                 .filter(|e| matches!(e.role.as_str(), "field" | "combobox" | "document" | "terminal"))
                 .map(|e| [&e.title, &e.label, &e.placeholder, &e.id, &e.value].map(Clone::clone))
                 .collect(),
             dialogs,
-        }
+        })
     }
 
-    /// The same words in every box and dialog.
+    /// The same words in every box, dialog and title. Where no box holds a
+    /// word, every text the app shows must be the same.
     pub(crate) fn same_words(&self, now: &Look) -> bool {
-        self.boxes == now.boxes && self.dialogs == now.dialogs
+        let boxes_tell = self.typed.iter().any(|t| !t.trim().is_empty());
+        self.boxes == now.boxes
+            && self.typed == now.typed
+            && self.dialogs == now.dialogs
+            && self.titles == now.titles
+            && (boxes_tell || self.texts == now.texts)
     }
 }
 
@@ -273,6 +320,21 @@ impl Asks {
         });
     }
 
+    /// The person was not asked about this command, so the answer is no.
+    pub(crate) fn refuse(&mut self, cmd_id: &str) {
+        match self.answers.iter_mut().find(|(c, _)| c == cmd_id) {
+            Some((_, look)) => *look = None,
+            None => self.remember(cmd_id.to_string(), None),
+        }
+    }
+
+    fn remember(&mut self, cmd_id: String, look: Option<Look>) {
+        self.answers.push_back((cmd_id, look));
+        while self.answers.len() > KEEP_ANSWERS {
+            self.answers.pop_front();
+        }
+    }
+
     pub(crate) fn current(&self) -> Option<&Question> {
         self.open.as_ref().map(|o| &o.question)
     }
@@ -295,10 +357,7 @@ impl Asks {
     fn close_with(&mut self, how: Outcome, yes: bool, now: Instant) -> Option<Question> {
         let o = self.open.take()?;
         self.waited += now.saturating_duration_since(o.since);
-        self.answers.push_back((o.cmd_id, yes.then_some(o.look)));
-        while self.answers.len() > KEEP_ANSWERS {
-            self.answers.pop_front();
-        }
+        self.remember(o.cmd_id, yes.then_some(o.look));
         self.events.push(AskEvent::Closed(o.question.id.clone(), how));
         Some(o.question)
     }

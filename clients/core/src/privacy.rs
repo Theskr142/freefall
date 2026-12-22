@@ -277,6 +277,14 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
+    let mut table = every_element(roots, binding, frame);
+    let truncated = table.len() > MAX_ELEMENTS;
+    table.truncate(MAX_ELEMENTS);
+    (table, truncated)
+}
+
+/// The same list before the cut.
+pub(crate) fn every_element(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> Vec<AxElement> {
     type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
@@ -307,10 +315,8 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         walk(r, binding, frame, None, &mut found);
     }
     found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
-    let truncated = found.len() > MAX_ELEMENTS;
-    let table = found
+    found
         .into_iter()
-        .take(MAX_ELEMENTS)
         .enumerate()
         .map(|(i, (_, n, dialog))| AxElement {
             n: Some(i as u32 + 1),
@@ -327,8 +333,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             w: n.rect[2],
             h: n.rect[3],
         })
-        .collect();
-    (table, truncated)
+        .collect()
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else

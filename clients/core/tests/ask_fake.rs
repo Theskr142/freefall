@@ -93,6 +93,7 @@ fn start(mode: Mode) -> Chat {
     backends.capture = Box::new(Windows(capture, windows.clone(), picture.clone()));
     *h.tree.borrow_mut() = chat();
     *h.focus.borrow_mut() = Some(7);
+    *h.focused.borrow_mut() = Some("the message box".into());
     let mut cfg = ClientConfig::new("freefall-windows/0.1");
     cfg.mode = mode;
     cfg.confirm = ConfirmPolicy::Ask;
@@ -397,10 +398,15 @@ fn a_question_the_brain_closed_is_a_yes_only_where_the_brain_listens() {
 #[test]
 fn an_app_that_changed_after_the_question_gets_nothing() {
     type Change = fn(&Chat);
-    let changes: [(&str, Change, &[&str]); 6] = [
+    let changes: [(&str, Change, &[&str]); 10] = [
         (
             "other words in the box",
             |s| s.h.tree.borrow_mut()[1].value = Some("I quit".into()),
+            &["press #1", "click 640 400", "press enter"],
+        ),
+        (
+            "other words past what the list shows",
+            |s| s.h.more_text.borrow_mut().push_str(" and I quit"),
             &["press #1", "click 640 400", "press enter"],
         ),
         (
@@ -434,6 +440,27 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
             &["press enter"],
         ),
         (
+            "another button in the same control",
+            |s| *s.h.focused.borrow_mut() = Some("Delete".into()),
+            &["press enter"],
+        ),
+        (
+            "nobody knows which element in it",
+            |s| *s.h.focused.borrow_mut() = None,
+            &["press enter"],
+        ),
+        (
+            "a window with another title",
+            |s| {
+                let chat = s.h.tree.borrow_mut().split_off(0);
+                s.h.tree.borrow_mut().push(AxNode {
+                    children: chat,
+                    ..node("window", "Dana - Chat", [100, 100, 800, 500])
+                });
+            },
+            &["press #1", "click 640 400", "press enter"],
+        ),
+        (
             "another window of the app over it",
             |s| s.windows.borrow_mut().insert(0, [300.0, 200.0, 500.0, 300.0]),
             &["press #1", "click 640 400"],
@@ -457,6 +484,85 @@ fn an_app_that_changed_after_the_question_gets_nothing() {
     s.windows.borrow_mut().clear();
     assert_eq!(s.run("c1", "press #1"), "stale_target");
     assert_eq!(s.done(), 0);
+}
+
+#[test]
+fn a_busy_window_hides_no_box_and_no_row_from_the_second_look() {
+    // More buttons than the brain's list holds, then the box and a row.
+    let busy = |typed: &str, to: &str, name: &str| {
+        let mut tree: Vec<AxNode> = (0..200).map(|i| node("button", "Send", [5 * i, 100, 4, 20])).collect();
+        tree.push(AxNode {
+            value: Some(typed.into()),
+            ..node("field", to, [100, 700, 400, 30])
+        });
+        tree.push(node("text", name, [100, 105, 300, 10]));
+        tree
+    };
+    for (typed, to, name, want) in [
+        ("I am late", "Sarah", "Report 1", "ok"),
+        ("I quit", "Sarah", "Report 1", "stale_target"),
+        ("I am late", "Dana", "Report 1", "stale_target"),
+        ("I am late", "Sarah", "Report 2", "stale_target"),
+    ] {
+        for line in ["press #1", "click 2 110"] {
+            let mut s = start(Mode::Background);
+            *s.h.tree.borrow_mut() = busy("I am late", "Sarah", "Report 1");
+            assert!(s.c.capture_once().unwrap());
+            s.ask("c1");
+            s.c.answer("kc1", true).unwrap();
+            *s.h.tree.borrow_mut() = busy(typed, to, name);
+            s.sent();
+            s.say(
+                ev::COMMANDS,
+                json!({"cmds": [{"cmd_id": "c1", "line": line, "frame_seq": 2, "mode": "background",
+                                 "element": {"table": "t2", "n": 1}}]}),
+            );
+            let sent = s.sent();
+            assert_eq!(
+                sent[0].1["results"][0]["error"].as_str().unwrap_or("ok"),
+                want,
+                "{typed} {to} {name} {line}"
+            );
+            assert_eq!(s.done() > 0, want == "ok");
+        }
+    }
+    // More than can be read: nobody can say what is missing.
+    let mut s = start(Mode::Background);
+    let many = (0..3000).map(|_| node("group", "", [0, 0, 1, 1])).collect();
+    *s.h.tree.borrow_mut() = many;
+    s.ask("c1");
+    assert_eq!(s.c.question(), None);
+    assert_eq!(s.replies(), [("kc1".to_string(), false)]);
+}
+
+#[test]
+fn whom_it_goes_to_is_read_from_the_title_and_without_words_in_a_box_from_all_texts() {
+    let app = |title: &str, heading: &str, typed: Option<&str>| {
+        let mut children = chat();
+        children[1].value = typed.map(str::to_string);
+        children.push(node("text", heading, [100, 120, 300, 20]));
+        vec![AxNode {
+            children,
+            ..node("window", title, [100, 100, 800, 500])
+        }]
+    };
+    let late = Some("I am late");
+    for (typed, title, heading, want) in [
+        (late, "(3) Sarah - Chat", "Sarah", "ok"),
+        (late, "(2) Dana - Chat", "Sarah", "stale_target"),
+        // The words in the box already tell which chat it is.
+        (late, "(2) Sarah - Chat", "typing", "ok"),
+        (None, "(2) Sarah - Chat", "Sarah", "ok"),
+        (None, "(2) Sarah - Chat", "Dana", "stale_target"),
+        (Some(" "), "(2) Sarah - Chat", "Dana", "stale_target"),
+    ] {
+        let mut s = start(Mode::Background);
+        *s.h.tree.borrow_mut() = app("(2) Sarah - Chat", "Sarah", typed);
+        s.ask("c1");
+        s.c.answer("kc1", true).unwrap();
+        *s.h.tree.borrow_mut() = app(title, heading, typed);
+        assert_eq!(s.run("c1", "press #1"), want, "{typed:?} {title} {heading}");
+    }
 }
 
 #[test]
@@ -590,8 +696,17 @@ fn only_background_in_one_app_asks() {
         ev::CONFIRM_REQUEST,
         json!({"confirm_id": "k1", "summary": "send", "countdown_s": 60}),
     );
-    s.windows.borrow_mut().clear();
+    let windows = s.windows.replace(Vec::new());
     s.ask("c1");
     assert_eq!(s.c.question(), None);
     assert_eq!(s.replies(), [("k1".to_string(), false), ("kc1".to_string(), false)]);
+    // That was a no, so the command does not run when the window is back.
+    *s.windows.borrow_mut() = windows;
+    assert_eq!(s.run("c1", "press #1"), NOT_YES);
+    // Asked about again before its yes was used: the last answer is no.
+    s.ask("c2");
+    s.c.answer("kc2", true).unwrap();
+    s.ask("c2");
+    assert_eq!(s.run("c2", "press #1"), NOT_YES);
+    assert_eq!(s.done(), 0);
 }
