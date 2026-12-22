@@ -657,12 +657,14 @@ impl<T: Transport> Client<T> {
         }
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
-        // Re-read: the element must still be there with the same role, name and frame.
+        // Re-read: the element must still be there with the same role, name
+        // and frame, in the same window. Two windows of one app can look alike.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
+                && e.window == el.window
                 && (
                     e.title.as_ref(),
                     e.label.as_ref(),
@@ -789,6 +791,8 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fakes::{self, FakeHandles};
+    use crate::transport::{MemTransport, mem_pair};
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {
@@ -806,5 +810,94 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
+
+    /// The Save button of one of the app's windows. All of them look alike.
+    fn save(window: Option<i64>) -> privacy::AxNode {
+        privacy::AxNode {
+            role: "button".into(),
+            title: Some("Save".into()),
+            enabled: true,
+            owner: Some(APP),
+            rect: [600, 300, 80, 30],
+            window,
+            ..Default::default()
+        }
+    }
+
+    fn press(table: &str) -> WireCommand {
+        serde_json::from_value(json!({
+            "cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+            "element": {"table": table, "n": 1}
+        }))
+        .unwrap()
+    }
+
+    fn background() -> (Client<MemTransport>, MemTransport, FakeHandles) {
+        let (end, brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(APP));
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        (Client::new(cfg, end, backends), brain, h)
+    }
+
+    #[test]
+    fn a_numbered_press_stays_in_the_window_it_was_planned_for() {
+        const A: Option<i64> = Some(0xA0);
+        const B: Option<i64> = Some(0xB0);
+        for (planned, now, pressed) in [
+            (A, vec![A], true),
+            // The window closed or was minimized; another one is behind it.
+            (A, vec![B], false),
+            (A, vec![], false),
+            // Both are open, whichever is in front.
+            (A, vec![A, B], true),
+            (A, vec![B, A], true),
+            // A backend that does not know the window works as before.
+            (None, vec![None], true),
+        ] {
+            let (mut c, _brain, h) = background();
+            h.tree.borrow_mut().push(save(planned));
+            assert!(c.capture_once().unwrap());
+            *h.tree.borrow_mut() = now.iter().copied().map(save).collect();
+            let r = c.run(&press("t1")).map(|v| v["via"].clone());
+            let want = if pressed {
+                Ok(json!("ax-press"))
+            } else {
+                Err("stale_target".to_string())
+            };
+            assert_eq!(r, want, "{planned:?} -> {now:?}");
+            assert_eq!(h.acted.borrow().len(), usize::from(pressed));
+        }
+    }
+
+    #[test]
+    fn a_lookalike_window_gets_its_own_table_and_its_handle_stays_local() {
+        let (mut c, mut brain, h) = background();
+        let mut tables = Vec::new();
+        for window in [0xA0, 0xA0, 0xB0] {
+            *h.tree.borrow_mut() = vec![save(Some(window))];
+            assert!(c.capture_once().unwrap());
+            while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+                let Incoming::Text(text) = message else { continue };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] == ev::AX_ELEMENTS {
+                    tables.push(event["data"].clone());
+                }
+            }
+        }
+        // Reusing the first table would refuse every press in the window now shown.
+        assert_eq!([0, 1, 2].map(|i| tables[i]["table"].clone()), ["t1", "t1", "t2"]);
+        assert_eq!(tables[1]["unchanged"], true);
+        assert!(c.run(&press("t2")).is_ok());
+        assert_eq!(tables[0]["elements"], tables[2]["elements"]);
+        assert_eq!(tables[0]["elements"][0].get("window"), None, "never sent");
     }
 }

@@ -141,6 +141,8 @@ pub struct UiaElement {
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
     pub process_id: u32,
+    /// The top-level window it was read from (HWND), 0 when unknown.
+    pub top_window: isize,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// UIA_ClassNamePropertyId.
@@ -175,6 +177,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -199,7 +202,8 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, same top-level window, rect within a pixel. None when it
+/// is gone.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
@@ -224,6 +228,7 @@ pub fn locate<'a>(
         );
         let close = |a: i64, b: i64| (a - b).abs() <= 1;
         if n.role == el.role
+            && n.window == el.window
             && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
                 == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
             && close(n.rect[0], el.x)
@@ -502,6 +507,32 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
+    }
+
+    #[test]
+    fn locate_stays_in_the_window_the_element_was_read_from() {
+        let (window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        // The same window layout twice, under two window handles.
+        fn read_from(e: &UiaElement, top_window: isize, handles: usize) -> UiaElement {
+            UiaElement {
+                handle: e.handle + handles,
+                top_window,
+                children: e.children.iter().map(|c| read_from(c, top_window, handles)).collect(),
+                ..e.clone()
+            }
+        }
+        let (a, b) = (read_from(&window, 0xA0, 0), read_from(&window, 0xB0, 100));
+        let (table, _) = element_table(&[to_ax(&a, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        assert_eq!(button.window, Some(0xA0));
+        let found = |roots: &[UiaElement]| locate(roots, button, &start, me).map(|e| e.handle);
+        let own = found(std::slice::from_ref(&a));
+        assert!(own.is_some());
+        assert_eq!(found(&[a.clone(), b.clone()]), own);
+        assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
+        assert_eq!(found(&[b]), None, "only the other window is left");
+        assert_eq!(found(&[window]), None, "a read without a window handle");
     }
 
     #[test]
