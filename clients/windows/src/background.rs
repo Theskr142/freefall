@@ -32,13 +32,11 @@ pub const MK_MBUTTON: usize = 0x0010;
 /// One message to post. Mouse messages carry the global point; the backend
 /// finds the window under it, checks its owner and converts to client
 /// coordinates (wheel messages keep screen coordinates, as Windows does).
-/// `TypedKey` is a Return or Tab inside typed text, see `typed_key`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Mouse { msg: u32, x: f64, y: f64, wparam: usize },
     Wheel { msg: u32, x: f64, y: f64, delta: i16 },
     Key { msg: u32, vk: u16 },
-    TypedKey { vk: u16 },
     Char { unit: u16 },
     Sleep { ms: u64 },
 }
@@ -141,18 +139,8 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 out.push(Msg::Key { msg, vk });
             }
             PlannedEvent::Unicode { text } => {
-                let typed = keys::typed(text);
-                let is_char = |p: &keys::Typed| matches!(p, keys::Typed::Unit(_));
-                let first_char = typed.iter().position(is_char);
-                let last_char = typed.iter().rposition(is_char);
-                for (i, piece) in typed.into_iter().enumerate() {
-                    if i > 0 && Some(i) == first_char {
-                        out.push(Msg::Sleep { ms: LEADING_KEYS_MS });
-                    }
+                for piece in keys::typed(text) {
                     match piece {
-                        keys::Typed::Key(vk) if first_char < Some(i) && Some(i) < last_char => {
-                            out.push(Msg::TypedKey { vk });
-                        }
                         keys::Typed::Key(vk) => {
                             out.push(Msg::Key { msg: WM_KEYDOWN, vk });
                             out.push(Msg::Key { msg: WM_KEYUP, vk });
@@ -165,26 +153,6 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
         }
     }
     Ok(out)
-}
-
-/// How long an app gets to take the Returns and Tabs a text starts with, before
-/// the first character is posted behind them. They stay ordinary keys: a key
-/// from the line before can still be waiting, and its character has to come first.
-const LEADING_KEYS_MS: u64 = 50;
-
-/// The messages (msg, wParam, lParam) of a Return or Tab inside a text.
-/// An app makes the character of a posted key only when it takes the key, and
-/// that character goes behind everything already posted: "a\nb" arrived as
-/// "ab\n". So the character is posted here, in its place, and the key carries
-/// the "released" bit, which keeps the app from making a second one.
-pub fn typed_key(vk: u16, scan: u32) -> [(u32, usize, isize); 3] {
-    let down = key_lparam(WM_KEYDOWN, scan, false);
-    [
-        (WM_KEYDOWN, vk as usize, down | i32::MIN as isize),
-        // Return and Tab have the code of their character.
-        (WM_CHAR, vk as usize, down),
-        (WM_KEYUP, vk as usize, key_lparam(WM_KEYUP, scan, false)),
-    ]
 }
 
 /// Firefox and Thunderbird act on a Return by themselves when its character is
@@ -235,34 +203,6 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn firefox_gets_no_character_it_could_act_on_a_second_time() {
-        assert!(acts_on_the_key("MozillaWindowClass"));
-        assert!(!acts_on_the_key("Chrome_RenderWidgetHostHWND"));
-        // Bit 31, "released": TranslateMessage makes no character.
-        let key = (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize);
-        assert_eq!(key_down_once(keys::VK_RETURN, 0x1C), Some(vec![key]));
-        for key in ["tab", "delete", "esc"] {
-            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
-                panic!("{key}")
-            };
-            assert_eq!(key_down_once(vk, 1).unwrap().len(), 1, "{key}");
-        }
-        for (key, unit) in [("a", 'a'), ("7", '7'), ("space", ' ')] {
-            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
-                panic!("{key}")
-            };
-            let got = key_down_once(vk, 1).unwrap();
-            assert_eq!(got[1..], [(WM_CHAR, unit as usize, 0x0001_0001)], "{key}");
-        }
-        for key in ["down", "f5", "home", "forwarddelete"] {
-            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
-                panic!("{key}")
-            };
-            assert_eq!(key_down_once(vk, 1), None, "{key}");
-        }
-    }
 
     #[test]
     fn a_click_is_down_and_up_at_the_planned_point() {
@@ -406,39 +346,50 @@ mod tests {
     }
 
     #[test]
+    fn firefox_gets_no_character_it_could_act_on_a_second_time() {
+        assert!(acts_on_the_key("MozillaWindowClass"));
+        assert!(!acts_on_the_key("Chrome_RenderWidgetHostHWND"));
+        // Bit 31, "released": TranslateMessage makes no character.
+        let key = (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize);
+        assert_eq!(key_down_once(keys::VK_RETURN, 0x1C), Some(vec![key]));
+        for key in ["tab", "delete", "esc"] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_down_once(vk, 1).unwrap().len(), 1, "{key}");
+        }
+        for (key, unit) in [("a", 'a'), ("7", '7'), ("space", ' ')] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            let got = key_down_once(vk, 1).unwrap();
+            assert_eq!(got[1..], [(WM_CHAR, unit as usize, 0x0001_0001)], "{key}");
+        }
+        for key in ["down", "f5", "home", "forwarddelete"] {
+            let Ok(Vk::Code(vk)) = keys::virtual_key(key) else {
+                panic!("{key}")
+            };
+            assert_eq!(key_down_once(vk, 1), None, "{key}");
+        }
+    }
+
+    #[test]
     fn unicode_newlines_and_tabs_emit_key_messages() {
         let got = messages(&[PlannedEvent::Unicode {
-            text: "\ta\r\n\tb\n".into(),
+            text: "a\r\nb\tc".into(),
         }])
         .unwrap();
         let key = |msg, vk| Msg::Key { msg, vk };
         assert_eq!(
             got,
             vec![
-                // The app may still have the line before: an ordinary key, and time to take it.
-                key(WM_KEYDOWN, keys::VK_TAB),
-                key(WM_KEYUP, keys::VK_TAB),
-                Msg::Sleep { ms: LEADING_KEYS_MS },
                 Msg::Char { unit: b'a' as u16 },
-                Msg::TypedKey { vk: keys::VK_RETURN },
-                Msg::TypedKey { vk: keys::VK_TAB },
-                Msg::Char { unit: b'b' as u16 },
-                // Nothing is typed behind this one: an ordinary key.
                 key(WM_KEYDOWN, keys::VK_RETURN),
                 key(WM_KEYUP, keys::VK_RETURN),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_typed_key_brings_its_character_and_makes_no_second_one() {
-        assert_eq!(
-            typed_key(keys::VK_RETURN, 0x1C),
-            [
-                // Bit 31, "released": TranslateMessage makes no character.
-                (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize),
-                (WM_CHAR, '\r' as usize, 0x001C_0001),
-                (WM_KEYUP, 0x0D, 0xC01C_0001_u32 as i32 as isize),
+                Msg::Char { unit: b'b' as u16 },
+                key(WM_KEYDOWN, keys::VK_TAB),
+                key(WM_KEYUP, keys::VK_TAB),
+                Msg::Char { unit: b'c' as u16 },
             ]
         );
     }
