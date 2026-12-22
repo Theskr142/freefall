@@ -282,9 +282,12 @@ pub fn find_target(
 /// The executable that hosts console programs on Windows 11 (public #919).
 const TERMINAL: &str = "WindowsTerminal";
 
-/// Names Private mode never binds, whatever is on screen: each one draws
-/// windows that belong to other programs.
+/// Names Private mode never binds, whatever is on screen: Freefall's own, and
+/// those that draw windows that belong to other programs.
 fn refusal(name: &str) -> Option<String> {
+    if exe_matches(name, "freefall-tray") {
+        return Some("Freefall does not work in its own windows. Name another app".to_string());
+    }
     // Windows Terminal holds many tabs, each running its own program, so
     // binding it could show or type into the wrong tab (public #919).
     if exe_matches(name, TERMINAL) {
@@ -730,6 +733,10 @@ mod tests {
         )];
         let image = |_| Some(r"C:\Windows\System32\notepad.exe".to_string());
         assert_eq!(find_target(&list, "  notepad  ", &image).unwrap(), binding);
+        for own in ["freefall-tray", " Freefall-Tray.exe "] {
+            let refused = find_target(&list, own, &|_| Some("C:/F/freefall-tray.exe".into())).unwrap_err();
+            assert!(refused.contains("its own windows"), "{refused}");
+        }
         let refused = find_target(&list, "  WindowsTerminal  ", &image).unwrap_err();
         assert!(refused.contains("cannot share Windows Terminal"), "{refused}");
     }
