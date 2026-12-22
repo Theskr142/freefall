@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__, app_status
-from .config import Config, ConfigError, load_config, split_spec
+from .config import Config, ConfigError, from_tray, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -1851,14 +1851,19 @@ def serve_notes(cfg: Config) -> list[str]:
         # #1250), and push to talk says to pick a speech model instead.
         notes.append(
             f"speech-to-text {cfg.stt} has no key, so push to talk is off until you pick a speech model "
-            "on this computer or give it its key"
+            "on this computer" + (" in Settings, such as whisper:small" if from_tray() else " or give it its key")
         )
         cfg.stt = "off"
     from_app = os.environ.get(APP_KEYS_ENV)
     key_vendor = _key_vendor(cfg.provider)
     if not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
-        if from_app is not None:
+        if from_tray():
+            notes.append(
+                f"model {cfg.provider} has no key yet. Tasks will fail until you open Settings from the "
+                "Freefall tray icon, enter the planner model and its API key, and press Save."
+            )
+        elif from_app is not None:
             notes.append(
                 f"model {cfg.provider} needs {env}, which is not saved in Freefall.app: tasks will fail "
                 "until you paste it in Settings > Models or pick another model"

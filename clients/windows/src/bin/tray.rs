@@ -538,6 +538,8 @@ mod app {
         // (a hosted one needs its key; whisper:small and friends run here once
         // downloaded).
         cmd.args(t::brain_settings_args(&provider, &stt));
+        // Its messages then name this app's Settings, not a terminal (config.py).
+        cmd.env("FREEFALL_TRAY", "1");
         for env in t::KEY_ENVS {
             if let Some(key) = read_key(env) {
                 cmd.env(env, key);

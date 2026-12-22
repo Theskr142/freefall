@@ -26,7 +26,7 @@ from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import from_tray, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -46,6 +46,11 @@ from . import routines
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
+# The Windows tray app prints the whole line in its log.
+TRAY_NO_SPEECH = (
+    "Talk has no speech model it can use. In Settings (Freefall tray icon), set speech-to-text to "
+    "whisper:small, which runs on this computer, or to a model whose key you saved. You can still type."
+)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
@@ -689,7 +694,9 @@ class Session:
         except SpeechOff:
             # public #1220: a local planner sends no voice to a hosted service.
             await self.audio_error(
-                _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
+                TRAY_NO_SPEECH
+                if from_tray()
+                else _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
                 "Your model runs on this computer, so push to talk does not send your voice to a hosted "
                 "speech service. Pick a speech model on this computer in Settings > Voice, or set stt to "
                 "choose one. Nothing was sent. You can still type.",
@@ -703,7 +710,8 @@ class Session:
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
+            short = exc.detail if from_tray() else _fit(str(exc), "Speech model not ready. See Settings.")
+            await self.audio_error(short, exc.detail, fallback=True)
         except MissingModel as exc:
             self.last_error = exc.hint
             await self.emit("error", code="missing_model", message=exc.hint)
