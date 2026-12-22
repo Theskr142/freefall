@@ -955,16 +955,22 @@ fn reached_the_app(r: &CommandResult) -> bool {
     }
 }
 
+/// Something the user should read, behind what the model said before. Without
+/// a reply writer (a spoken request) both wait for the report at the end.
+fn tell<T: Transport>(c: &mut Client<T>, words: &str) {
+    if c.reply_tx.is_some() {
+        c.queue_line(format!("say: {words}"));
+    } else {
+        c.said.push(words.into());
+    }
+}
+
 /// How a run ends once nothing of the shared app is left to see. "Close
 /// Notepad" did what was asked, so after a line that reached the app this is
 /// no error; the lines above it say what was done.
-fn end_without_app<T: Transport>(
-    c: &mut Client<T>,
-    why: &str,
-    say: &mut impl FnMut(&mut Client<T>, String),
-) -> Result<(), String> {
+fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
     if c.results.iter().any(reached_the_app) {
-        say(c, format!("say: {why}"));
+        tell(c, why);
         return Ok(());
     }
     Err(why.into())
@@ -1049,13 +1055,13 @@ fn wait_for_task<T: Transport>(
             match (&outcome, end.words.take()) {
                 // An answer may be only in `done "..."`. Right after a `say`
                 // the answer is out, and `done` only sums up.
-                (Ok(()), Some(words)) if !c.spoke_last => progress(c, format!("say: {words}")),
+                (Ok(()), Some(words)) if !c.spoke_last => tell(c, &words),
                 (Err(_), _) if end.state.as_deref() == Some("stopped") => {
                     if c.app_closed() {
-                        return end_without_app(c, APP_CLOSED, &mut progress);
+                        return end_without_app(c, APP_CLOSED);
                     }
                     if c.app_hidden() {
-                        return end_without_app(c, APP_HIDDEN, &mut progress);
+                        return end_without_app(c, APP_HIDDEN);
                     }
                 }
                 _ => {}
@@ -1085,7 +1091,7 @@ fn wait_for_task<T: Transport>(
             }
             let captured = c.capture_once();
             if c.app_closed() {
-                return end_without_app(c, APP_CLOSED, &mut progress);
+                return end_without_app(c, APP_CLOSED);
             }
             captured?;
             // A regular capture may have preceded the last action's repaint.
@@ -1691,22 +1697,16 @@ mod tests {
         }
         let budget = Duration::from_secs(9);
         let mut clock = (0..90).map(|n| Duration::from_millis(n * 100));
-        let mut lines = Vec::new();
         let outcome = wait_for_task(
             &mut c,
             "test",
             budget,
             || clock.next().unwrap_or(budget),
-            &mut |line| lines.push(line),
+            &mut |_| {},
             false,
         );
-        // What `run_with_output` prints as "say: ".
-        let mut said: Vec<String> = lines
-            .iter()
-            .filter_map(|l| l.strip_prefix("say: ").map(String::from))
-            .collect();
-        said.append(&mut c.said);
-        (outcome, said)
+        // What `report` prints as "say: ".
+        (outcome, c.said.clone())
     }
 
     #[test]
