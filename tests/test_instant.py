@@ -88,6 +88,10 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open Upwork", "open", dict(text="Upwork")),
         ("open Up Next", "open", dict(text="Up Next")),
         ("open up-next", "open", dict(text="up-next")),
+        ("open it up.txt", "open", dict(text="it up.txt")),
+        ("open it Up.app", "open", dict(text="it Up.app")),
+        ("open it up/Example", "open", dict(text="it up/Example")),
+        ("open it up-next, please", "open", dict(text="it up-next")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -119,6 +123,7 @@ def test_grammar_matches(text, kind, extra):
         "open up.",
         "open it up",
         "Open it up, please.",
+        "open it up!",
         "open this up",
         "open up a new tab",
         "open up Settings and turn on dark mode",
@@ -150,6 +155,7 @@ def test_padded_requests_match_or_fall_through_promptly():
         assert instant.match(f"open Notes{gap}and type hello") is None
         assert instant.match(f"open up{gap}Notes") == instant.Intent("open", text="Notes")
         assert instant.match(f"open{gap}it up") is None
+        assert instant.match(f"open it up{gap}.") is None
         assert instant.match(f"scroll down,{gap}please continue") is None
         elapsed.append(time.perf_counter() - start)
     assert min(elapsed) < 0.05, elapsed
