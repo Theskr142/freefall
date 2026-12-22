@@ -212,8 +212,8 @@ pub fn window_for_keys(windows: &[(isize, isize)], used: &[isize], open: &dyn Fn
 
 /// The main windows of `windows` that opened after Freefall last looked. They
 /// answer what it did, such as a message box or a new mail. `titled`: the
-/// app's windows on screen with a title bar, as in `window_for_keys`; menus
-/// and tooltips have none. `seen`: all its windows then. A new dialog of a
+/// app's active windows with a title bar, as in `window_for_keys`; menus and
+/// tooltips have none. `seen`: all its windows then. A new dialog of a
 /// window that was there says nothing: the person may have opened it.
 pub fn opened(titled: &[(isize, isize)], seen: &[isize]) -> Vec<isize> {
     let new = titled
