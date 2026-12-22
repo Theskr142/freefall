@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, NOT_RESPONDING};
 use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -177,6 +177,8 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// The picture (JPEG) the last table was read for.
+    listed_for: Vec<u8>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// The last table named only a part of the app's controls.
@@ -240,6 +242,7 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            listed_for: Vec::new(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
             list_cut: false,
@@ -545,7 +548,7 @@ impl<T: Transport> Client<T> {
             self.frame_bounds.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, plan.region, size, frame.jpeg)?;
         }
         Ok(true)
     }
@@ -597,8 +600,45 @@ impl<T: Transport> Client<T> {
         self.hidden && !self.app_closed()
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+    fn send_unchanged(&mut self, table: String, frame_seq: u32, frame: [u32; 2]) -> Result<(), String> {
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table,
+                frame_seq,
+                frame,
+                elements: None,
+                truncated: None,
+                unchanged: Some(true),
+            },
+        )
+    }
+
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+        picture: Vec<u8>,
+    ) -> Result<(), String> {
+        let tree = match self.b.ax.tree(target, region, size) {
+            // The last list still fits the same picture; a line for one of its
+            // controls is refused until the app answers. Another picture gets
+            // no list: old names could lie on new places.
+            Err(why) if why == NOT_RESPONDING => {
+                self.log.push(why);
+                return match self.tables.back() {
+                    Some((table, _)) if self.listed_for == picture => {
+                        let table = table.clone();
+                        self.send_unchanged(table, seq, size)
+                    }
+                    _ => Ok(()),
+                };
+            }
+            tree => tree?,
+        };
+        self.listed_for = picture;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         // A read that stopped early lists a part too: the planner and a saved
         // routine must not take it for all there is. Say so when that changes.
@@ -610,17 +650,7 @@ impl<T: Transport> Client<T> {
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
-            return self.send(
-                ev::AX_ELEMENTS,
-                &AxElements {
-                    table,
-                    frame_seq: seq,
-                    frame: size,
-                    elements: None,
-                    truncated: None,
-                    unchanged: Some(true),
-                },
-            );
+            return self.send_unchanged(table, seq, size);
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);

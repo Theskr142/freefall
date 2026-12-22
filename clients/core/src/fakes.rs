@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, NOT_RESPONDING};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -23,6 +23,8 @@ pub struct FakeCapture {
     /// Every window is out of sight.
     pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
+    /// What the next frames show.
+    pub jpeg: Rc<RefCell<Vec<u8>>>,
 }
 
 impl FakeCapture {
@@ -39,6 +41,7 @@ impl FakeCapture {
             owner: None,
             hide: Rc::default(),
             grabs: Rc::new(RefCell::new(0)),
+            jpeg: Rc::new(RefCell::new(FIXTURE_JPEG.to_vec())),
         }
     }
 }
@@ -73,7 +76,7 @@ impl Capture for FakeCapture {
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
         Ok(Frame {
-            jpeg: FIXTURE_JPEG.to_vec(),
+            jpeg: self.jpeg.borrow().clone(),
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
@@ -88,11 +91,16 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// The app is frozen.
+    pub frozen: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
+        if *self.frozen.borrow() {
+            return Err(NOT_RESPONDING.into());
+        }
         Ok(self.tree.borrow().clone())
     }
     fn cut_short(&self) -> bool {
@@ -193,12 +201,14 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub jpeg: Rc<RefCell<Vec<u8>>>,
     pub hide: Rc<Cell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub cut_short: Rc<Cell<bool>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub frozen: Rc<RefCell<bool>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -224,12 +234,14 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        jpeg: capture.jpeg.clone(),
         hide: capture.hide.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         cut_short: ax.cut_short.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        frozen: ax.frozen.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
