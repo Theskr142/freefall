@@ -242,15 +242,40 @@ def test_the_typed_text_is_not_read_for_the_question(monkeypatch, text):
     asyncio.run(run())
 
 
-def test_live_keeps_its_microphone(monkeypatch):
+def test_sound_after_live_ends_is_not_push_to_talk(monkeypatch):
+    """Live has the microphone. When it ends, what the question's microphone
+    still sends starts no request and answers nothing."""
     as_brain_host(monkeypatch, "macos")
+
+    class Live:
+        audio_overrun = False
+        heard = b""
+
+        def feed_audio(self, payload):
+            self.heard += payload
 
     async def run():
         async with client("background", capabilities=["voice.answer"]) as (ws, s):
-            s.live = object()
-            await s.hear_answer("any")
-            assert not s.ear_open
+            s.cfg.stt = "fake:yes delete it"
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            q = await until(ws, "confirm.request")
+            s.live = live = Live()
+            await send(ws, "confirm.listen", confirm_id=q["confirm_id"])
+            await speak(ws)
+            while not live.heard:
+                await asyncio.sleep(0.01)
+            assert s.ear is None
+            await send(ws, "client.state", held=[])
+            await asyncio.sleep(0.05)
             s.live = None
+            await speak(ws)
+            await send(ws, "input.audio.end")
+            await send(ws, "client.state", held=[])
+            await asyncio.sleep(0.1)
+            assert not s.audio and not s.ear_open and s.transcription is None
+            assert s.question == (q["confirm_id"], "delete") and not work.done()
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            assert "denied" in (await asyncio.wait_for(work, 5))[-1]
 
     asyncio.run(run())
 
