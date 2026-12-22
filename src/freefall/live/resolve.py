@@ -141,10 +141,12 @@ def describe(c: dict) -> str:
 
 
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
+    if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
+        return 0.0
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
+        cw = set(words(candidate_text(c)))
         hit = 0
         for w in target_words:
             if w in cw:
@@ -162,8 +164,6 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
         s *= 0.8
     elif role not in INTERACTIVE:
         s *= 0.6
-    if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
-        s = 0.0
     return min(s, 1.0)
 
 
@@ -204,8 +204,33 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         # "Save As" can score just as highly as "Save". Prefer the full label before breaking ties by height.
         candidates = _full_name_matches(target, roles, candidates) or candidates
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
-    scored = [(s, c) for s, c in scored if s > 0]
+    if not content and not roles:
+        return None  # No candidate can score above zero. Other tiers may still understand the target.
+
+    if ordinal is None:
+        # Scores cannot exceed one, so once a perfect match is in, a later
+        # candidate can only tie it. If even a perfect score would lose that
+        # tie in the ranking below, its label cannot change the result and
+        # does not need to be read. Only a numeric height takes this
+        # shortcut. Any other value is scored and ranked exactly as before.
+        scored = []
+        perfect = None
+        for c in candidates:
+            y = c.get("y", 0)
+            numeric = isinstance(y, (int, float))
+            if numeric and perfect is not None and (bool(c.get("layer")), -y) <= perfect:
+                continue
+            s = score_candidate(content, roles, c)
+            if s <= 0:
+                continue
+            scored.append((s, c))
+            if numeric and s == 1.0:
+                key = (bool(c.get("layer")), -y)
+                if perfect is None or key > perfect:
+                    perfect = key
+    else:
+        scored = [(score_candidate(content, roles, c), c) for c in candidates]
+        scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
         return None
     best = max(s for s, _ in scored)
@@ -394,6 +419,11 @@ class Resolver:
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
         then the grounder."""
+        # Only a genuinely blank description can skip all tiers. A symbol
+        # or a name outside the tokenizer's vocabulary can still be visible.
+        if not target.strip():
+            self.stats["miss"] += 1
+            return None
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
