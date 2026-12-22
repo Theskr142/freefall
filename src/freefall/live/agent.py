@@ -70,6 +70,7 @@ OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # the client starts playing a little after the audio arrives here.
 PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
+STALLED_S = 2.0  # a send of sound that takes longer: the line stood still
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 
@@ -516,7 +517,12 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
+            began = time.monotonic()
             await self.backend.send_audio(pcm, 24000)
+            if time.monotonic() - began > STALLED_S:
+                # The line stood still. What was said before that is too old to act on.
+                while not self.audio_q.empty():
+                    self.audio_q.get_nowait()
             # Warn again only after the sender has cleared the backlog.
             if self.audio_overrun and self.audio_q.empty():
                 self.audio_overrun = False
@@ -641,11 +647,11 @@ class LiveAgent:
                 self.repeated_calls += 1
                 self.trace.append({"t": round(s.clock.now(), 3), "repeated_call": ev.name})
                 if ev.call_id in self._answered:
-                    await self._reply(ev, self._answered[ev.call_id])
+                    self._answer(ev, self._answered[ev.call_id])
                 return
             if self.heard_stop:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
-                await self._reply(ev, {"ok": False, "error": HEARD_STOP})
+                self._answer(ev, {"ok": False, "error": HEARD_STOP})
                 return
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
@@ -798,6 +804,15 @@ class LiveAgent:
                 except asyncio.CancelledError:
                     pass  # look again: a withdrawal or a close stops the send
             raise
+
+    def _answer(self, ev: LiveEvent, result: dict) -> None:
+        """A reply that runs nothing. In a task of its own: it may have to
+        wait for a new connection, and only the reading loop opens one."""
+        if ev.call_id:
+            self._answered[ev.call_id] = result
+        t = asyncio.create_task(self._reply(ev, result))
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
         if ev.call_id:

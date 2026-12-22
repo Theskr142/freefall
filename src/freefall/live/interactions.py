@@ -43,9 +43,11 @@ from typing import Any, AsyncIterator, Callable, Sequence
 import certifi
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 from ..config import ws_proxy
 from ..providers.base import ProviderError
+from ..providers.gemini_live import LostConnections
 from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
@@ -146,12 +148,15 @@ class GeminiInteractionsBackend:
         self._ws = None
         self._lock = asyncio.Lock()
         self._keepalive: asyncio.Task | None = None
+        self._attached = True  # False from a lost socket until the new one is accepted
         self._last_audio = -1e9
         self._closed = False
         self._system = ""
         self._tools: tuple[ToolSpec, ...] = ()
         self.interaction_id: str | None = None
         self.reconnects = 0
+        self._lost = LostConnections(clock)
+        self._announced = False  # the server asked to attach again
         self.frames_sent = 0
         self.dropped_text = 0
         self.last_send_at: float | None = None
@@ -216,6 +221,7 @@ class GeminiInteractionsBackend:
         """Server drained the stream leg: attach again to the same interaction."""
         if not self.interaction_id or self._closed:
             return False
+        self._attached = False
         old, self._cm, self._ws = self._cm, None, None
         if old is not None:
             try:
@@ -224,10 +230,13 @@ class GeminiInteractionsBackend:
                 pass
         try:
             await self._open()
-            await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
+            await self._write({"event_type": "interaction.connect", "id": self.interaction_id})
             await self._await_created()
         except Exception:
             return False
+        self._attached = True
+        self._announced = False
+        self._lost.replaced()
         self.reconnects += 1
         return True
 
@@ -250,19 +259,52 @@ class GeminiInteractionsBackend:
         events = data.get("events") if isinstance(data, dict) and isinstance(data.get("events"), list) else [data]
         return [e for e in events if isinstance(e, dict)]
 
-    async def _send(self, payload: dict) -> None:
+    async def _send(self, payload: dict) -> bool:
+        """False: a bit of sound or a picture was lost while the stream was
+        attached again. events() says when it cannot, so the stream of its
+        sender goes on. Everything else raises when it cannot be sent."""
+        try:
+            await self._deliver(payload)
+        except (ConnectionClosed, ProviderError):
+            lossy = payload.get("event_type") in ("input.audio.append", "input.video.append")
+            if self._closed or not lossy:
+                raise
+            return False
+        return True
+
+    async def _deliver(self, payload: dict) -> None:
+        ws = None  # a socket to wait past
+        while True:
+            if self._ws is None or not self._attached or self._ws is ws:
+                await self._reconnected(ws)
+            async with self._lock:
+                # It may have been replaced while a picture was being written.
+                if self._ws is None or not self._attached:
+                    continue
+                ws = self._ws
+                closing = getattr(ws, "state", None) in (State.CLOSING, State.CLOSED)
+                try:
+                    return await self._write(payload)
+                except ConnectionClosed:
+                    # On an open stream it may have arrived: it is not sent
+                    # twice. During setup nothing attaches again.
+                    if not closing or self._closed or self._keepalive is None:
+                        raise
+
+    async def _write(self, payload: dict) -> None:
         if self._ws is None:
-            if self._closed:
-                raise ProviderError("Gemini Live WebSocket is not connected")
-            for _ in range(50):  # a reconnect is in progress
-                await asyncio.sleep(0.1)
-                if self._ws is not None or self._closed:
-                    break
-            if self._ws is None:
-                raise ProviderError("Gemini Live WebSocket is not connected")
-        async with self._lock:
-            await self._ws.send(json.dumps(payload, separators=(",", ":")))
+            raise ProviderError("Gemini Live WebSocket is not connected")
+        await self._ws.send(json.dumps(payload, separators=(",", ":")))
         self.last_send_at = self._clock()
+
+    async def _reconnected(self, old: Any) -> None:
+        """Wait until the socket `old` (None: none now) has been replaced."""
+        for _ in range(50):
+            if self._closed or (self._attached and self._ws is not None and self._ws is not old):
+                break
+            await asyncio.sleep(0.1)
+        if self._closed or not self._attached or self._ws is None or self._ws is old:
+            raise ProviderError("Gemini Live WebSocket is not connected")
 
     async def _keep_alive(self) -> None:
         silence = base64.b64encode(bytes(int(IN_RATE * KEEPALIVE_S) * 2)).decode()
@@ -283,7 +325,7 @@ class GeminiInteractionsBackend:
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         jpeg = fit_frame(frame)
-        await self._send(
+        sent = await self._send(
             {
                 "event_type": "input.video.append",
                 "mime_type": "image/jpeg",
@@ -291,8 +333,8 @@ class GeminiInteractionsBackend:
                 "data": base64.b64encode(jpeg).decode(),
             }
         )
-        self.frames_sent += 1
-        return True
+        self.frames_sent += sent
+        return sent
 
     async def send_text(self, text: str) -> None:
         if not text:
@@ -323,7 +365,8 @@ class GeminiInteractionsBackend:
                 try:
                     raw = await ws.recv()
                 except ConnectionClosed as exc:
-                    if not self._closed and await self._reconnect():
+                    gone = self._closed or (not self._announced and self._lost.too_many())
+                    if not gone and await self._reconnect():
                         continue
                     if not self._closed:
                         yield LiveEvent("error", text=str(self._closed_error(exc)))
@@ -332,6 +375,8 @@ class GeminiInteractionsBackend:
                 batch = self._decode(raw)
             for ev in batch:
                 for out in self._map(ev, sources):
+                    if out.kind == "turn_complete":
+                        self._lost.answered()
                     yield out
                     if out.kind == "closed":
                         return
@@ -404,6 +449,8 @@ class GeminiInteractionsBackend:
             return out
         if kind in ("interaction.cancelled", "interaction.canceled"):
             return [LiveEvent("closed")]
+        if kind == "interaction.requires_reconnection":
+            self._announced = True
         if kind == "error":
             return [LiveEvent("error", text=self._error_text(ev))]
         return []

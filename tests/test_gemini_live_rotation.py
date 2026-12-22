@@ -8,8 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from websockets.exceptions import ConnectionClosedOK
 from websockets.frames import Close
+from websockets.protocol import State
 
+from freefall.config import Config
+from freefall.live import LiveAgent
 from freefall.providers.gemini_live import GeminiLiveSession, ProviderError
+from freefall.server.session import Session
 from freefall.types import Frame
 
 SETUP = '{"setupComplete":{}}'
@@ -72,6 +76,99 @@ def test_live_rotation_waits_for_setup_before_sending_in_order(trigger):
         assert setup["setup"]["sessionResumption"] == {"handle": "h1"}
         assert result == {"toolResponse": {"functionResponses": [answer]}}
         assert text == {"realtimeInput": {"text": "next"}}
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("between", ["nothing", "an answer", "goAway", "five minutes"])
+def test_live_ends_when_every_new_connection_is_closed_too(between):
+    """A used-up quota does that. An answer, a change the server announced or
+    a connection that held shows that it still works."""
+    now = [0.0]
+    more = {"an answer": ['{"serverContent":{"turnComplete":true}}'], "goAway": [GO_AWAY]}.get(between, [])
+
+    def bye():
+        now[0] += 301 if between == "five minutes" else 1
+        return ConnectionClosedOK(Close(1000, "quota"), None)
+
+    async def run():
+        opened = []
+
+        def connect(*args, **kw):
+            assert len(opened) < 12  # or it goes on for ever
+            # goAway is sent while the model answers: the socket stays until it is closed.
+            not_now = ['{"sessionResumptionUpdate":{}}'] if between == "goAway" else []
+            script = [SETUP, RESUME, *not_now, *more]
+            cm = AsyncMock()
+
+            async def recv():
+                if script:
+                    return script.pop(0)
+                raise bye()
+
+            cm.__aenter__.return_value.recv.side_effect = recv
+            opened.append(cm)
+            return cm
+
+        session = GeminiLiveSession(
+            model="test",
+            api_key="fixture",
+            base_url="ws://example.invalid/BidiGenerateContent",
+            clock=lambda: now[0],
+        )
+        with patch("freefall.providers.gemini_live.connect", side_effect=connect):
+            async with session:
+                if between == "nothing":
+                    with pytest.raises(ProviderError, match="quota"):
+                        while True:
+                            await session.recv_message()
+                    with pytest.raises((ProviderError, ConnectionClosedOK)):
+                        opened[-1].__aenter__.return_value.send.side_effect = bye()
+                        await session.send_audio(b"\0\0")
+                else:
+                    while len(opened) < 9:
+                        await session.recv_message()
+        assert len(opened) == (4 if between == "nothing" else 9)
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize(
+    "not_now",
+    [
+        '{"sessionResumptionUpdate":{}}',  # default values are left out
+        '{"sessionResumptionUpdate":{"resumable":false}}',
+        '{"session_resumption_update":{"new_handle":"","resumable":false}}',
+    ],
+)
+@pytest.mark.parametrize("closes", [False, True])
+def test_goaway_during_an_answer_waits_for_its_end(not_now, closes):
+    """A resumed session does not know the turn it was in. The server still has
+    minutes after goAway; when it closes first, Live goes on without the turn."""
+    first, second = AsyncMock(), AsyncMock()
+    answer = [
+        '{"serverContent":{"outputTranscription":{"text":"Opening your mail."}}}',
+        '{"toolCall":{"functionCalls":[{"id":"c1","name":"act","args":{}}]}}',
+        '{"serverContent":{"turnComplete":true}}',
+    ]
+    rest = [ConnectionClosedOK(Close(1000, "bye"), None)] if closes else [*answer, RESUME.replace("h1", "h2")]
+    first.__aenter__.return_value.recv.side_effect = [SETUP, RESUME, not_now, GO_AWAY, *rest]
+    new = second.__aenter__.return_value
+    new.recv.side_effect = [SETUP, '{"serverContent":{"turnComplete":true,"interrupted":false}}']
+    session = GeminiLiveSession(model="test", api_key="fixture", base_url="ws://example.invalid/BidiGenerateContent")
+
+    async def run():
+        with patch("freefall.providers.gemini_live.connect", side_effect=[first, second]) as connect:
+            async with session:
+                for _ in range(3):
+                    await session.recv_message()
+                if not closes:
+                    assert [await session.recv_message() for _ in answer] == [json.loads(a) for a in answer]
+                    assert connect.call_count == 1
+                    await session.recv_message()  # it can go on now
+                assert "interrupted" in (await session.recv_message())["serverContent"]
+        setup = json.loads(new.send.await_args_list[0].args[0])["setup"]
+        assert setup["sessionResumption"] == {"handle": "h1" if closes else "h2"}
 
     asyncio.run(asyncio.wait_for(run(), 2))
 
@@ -256,6 +353,7 @@ def test_stalled_rotation_has_one_send_deadline_and_does_not_replay_timed_out_wr
             await waiting.wait()
             with patch("freefall.providers.gemini_live.asyncio", wraps=asyncio) as clock:
                 clock.timeout_at.side_effect = lambda deadline: asyncio.timeout(0)
+                await session.send_audio(b"\x01\x00" * 160)  # lost, and the microphone goes on
                 for text in ("first", "second"):
                     with pytest.raises(ProviderError, match="timed out"):
                         await session.send_text(text)
@@ -266,5 +364,126 @@ def test_stalled_rotation_has_one_send_deadline_and_does_not_replay_timed_out_wr
             await session.send_text("fresh")
         assert ws.send.await_count == 2
         assert json.loads(ws.send.await_args.args[0]) == {"realtimeInput": {"text": "fresh"}}
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+CLOSED = ConnectionClosedOK(Close(1001, "going away"), None)
+
+
+def _server_closes(first, *, handle=True):
+    """The server ends the first socket. Until `seen` is set the reader has not
+    noticed, as for one round trip on a real line; a send waits for the end of
+    the connection and then fails, as in websockets."""
+    old, seen = first.__aenter__.return_value, asyncio.Event()
+
+    async def receive():
+        await seen.wait()
+        raise CLOSED
+
+    async def send(payload):
+        await seen.wait()
+        raise CLOSED
+
+    old.state = State.CLOSING
+    old.send.side_effect = send
+    old.recv.side_effect = receive
+    return seen
+
+
+def test_what_is_said_while_the_server_closes_reaches_the_new_socket():
+    """The microphone worker used to end here, and Live went on without hearing."""
+
+    async def run():
+        async with _connected() as (session, first, second):
+            session.state.go_away_received = False  # it just closes
+            new = second.__aenter__.return_value
+            waiting, replies = _hold_setup(new)
+            seen = _server_closes(first)
+            read = asyncio.create_task(session.recv_message())
+            answer = {"id": "t1", "name": "task", "response": {"ok": True}}
+            sends = [
+                asyncio.create_task(session.send_audio(b"\x01\x00" * 160)),
+                asyncio.create_task(session.send_tool_response([answer])),
+            ]
+            await asyncio.sleep(0)
+            seen.set()
+            await waiting.wait()
+            assert [json.loads(c.args[0]).keys() for c in new.send.await_args_list] == [{"setup"}]
+            replies.put_nowait(SETUP)
+            replies.put_nowait('{"serverContent":{}}')
+            await asyncio.gather(read, *sends)
+            sent = [json.loads(c.args[0]) for c in new.send.await_args_list]
+        assert "audio" in sent[1]["realtimeInput"]
+        assert sent[2] == {"toolResponse": {"functionResponses": [answer]}}
+        assert len(sent) == 3
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_sound_lost_with_a_cut_line_does_not_end_the_microphone():
+    """A write that was under way may have arrived: a reply is not sent twice,
+    and a lost bit of sound or a picture is no error."""
+
+    async def run():
+        async with _connected() as (session, first, second):
+            old = first.__aenter__.return_value
+            session._renews = True
+            old.send.side_effect = CLOSED
+            await session.send_audio(b"\x01\x00" * 160)
+            picture = Frame(jpeg=b"\xff\xd8jpeg", width=2, height=2, t=0.0)
+            assert await session.send_frame(picture) is False  # so the agent sends it again
+            with pytest.raises(ConnectionClosedOK):
+                await session.send_tool_response([{"id": "t1", "name": "task", "response": {}}])
+            assert second.__aenter__.return_value.send.await_count == 0
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_a_closed_socket_that_is_not_replaced_fails_its_writer_at_once():
+    async def run():
+        async with _connected() as (session, first, _):
+            session.state.go_away_received = False
+            session.state.resumption_handle = None  # nothing to resume
+            seen = _server_closes(first)
+            read = asyncio.create_task(session.recv_message())
+            writer = asyncio.create_task(session.send_audio(b"\x01\x00" * 160))
+            await asyncio.sleep(0)
+            seen.set()
+            with pytest.raises(ProviderError):
+                await read
+            with pytest.raises(ConnectionClosedOK):
+                await writer
+            with pytest.raises(ConnectionClosedOK):  # nobody reads any more
+                await session.send_text("later")
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_speech_from_before_a_standstill_is_not_acted_on_late(monkeypatch):
+    monkeypatch.setattr("freefall.live.agent.STALLED_S", 0.05)
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""))
+        backend, heard = AsyncMock(), []
+        stall = asyncio.Event()
+
+        async def send_audio(pcm, rate):
+            heard.append(pcm[0])
+            if pcm[0] == 2:
+                await stall.wait()
+
+        backend.send_audio = send_audio
+        agent = LiveAgent(s, backend, None, None)
+        pump = asyncio.create_task(agent._audio())
+        for n in (1, 2, 3, 4):
+            agent.feed_audio(bytes([n, 0]))
+        await asyncio.sleep(0.1)
+        stall.set()
+        await asyncio.sleep(0.01)
+        agent.feed_audio(bytes([5, 0]))
+        await asyncio.sleep(0.01)
+        pump.cancel()
+        assert heard == [1, 2, 5]
 
     asyncio.run(asyncio.wait_for(run(), 2))
