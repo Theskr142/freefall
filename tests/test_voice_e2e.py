@@ -103,6 +103,14 @@ def test_noise_tags_are_not_a_request():
         "멈춰",
         "Стоп!",
         "रुको",
+        "עצור!",
+        "עצרי, בבקשה",
+        "תפסיק.",
+        "עצור, עצור",
+        "עצור עכשיו",
+        "הפסיקי",
+        "לא משנה",
+        "בטל",
     ],
 )
 def test_stop_words(text):
@@ -119,6 +127,8 @@ def test_stop_words(text):
         "para el correo",
         "arrête la musique",
         "توقف عن التشغيل الآن واغلق النافذة",
+        "עצור את המוזיקה",
+        "בטל את הפגישה",
         "[BLANK_AUDIO]",
         "",
         "Open the notes fixture",
