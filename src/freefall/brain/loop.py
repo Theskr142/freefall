@@ -1183,12 +1183,15 @@ class Brain:
             self._lands[id(cmd)] = at
             out += self._names_at(*at)
         targets = [e for e in out if e]
-        focused = self._focused()
+        # Read only for these lines: on Windows a line that read the focus is held
+        # to that field (act/win_keyboard_focus.py), and a click must not be.
+        deletes = self.gate.deletes_selection(cmd, held)
+        focused = self._focused() if deletes or (v == "press" and a["keys"] in EDIT_KEYS) else []
         in_field = bool(focused) and all(e.get("role") in TEXT_ROLES for e in focused)
         # A fresh report from the client says where focus is now.
         edits = in_field and (self._focus_edits or focused[-1] is not self._focus)
         plan = {"targets": targets, "held": held, "app": app}
-        if not edits and self.gate.deletes_selection(cmd, held):
+        if deletes and not edits:
             plan["selection"] = True
         # Planned state after this line.
         if v in ("move", "click", "double", "scroll") and "x" in a:
