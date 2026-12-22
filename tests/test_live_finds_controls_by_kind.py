@@ -158,6 +158,19 @@ def test_the_words_around_a_name_do_not_matter_on_the_mac():
     assert pressed(said, "Save As", "Save") is None  # like "Close button in the dialog"
 
 
+@pytest.mark.parametrize("mac", [False, True], ids=["short names", "mac"])
+def test_whether_a_tab_is_open_is_no_part_of_its_name(mac):
+    def row(role, title, value, y):
+        return dict(role=MAC[role] if mac else role, title=title, value=value, x=20, y=y, w=80, h=20)
+
+    tabs = [row("tab", "Inbox", "1", 10), row("checkbox", "Unread", "0", 40)]
+    page = row("link", "Page 1", None, 300)
+    assert match_ax("page 1", tabs) is None and match_ax("0", tabs) is None
+    assert match_ax("page 1", [*tabs, page])[0] is page
+    color = row("combobox", "Color", "Blue", 90)  # what a field shows still counts
+    assert match_ax("blue", [*tabs, color])[0] is color
+
+
 def test_a_kind_alone_never_presses_minimize_or_close():
     """The highest buttons of a window on Windows close it or make it go away.
     So a request without a name finds nothing there and the next step looks."""

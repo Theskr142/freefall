@@ -118,6 +118,9 @@ STOP = {
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
+# Their value says whether they are on ("1") or off ("0"). It is no word on
+# them: "page 1" is not the open tab.
+SWITCHES = {"AXCheckBox", "AXRadioButton", "AXTab", "AXButton", "AXMenuItem"}
 
 
 def words(text: str) -> list[str]:
@@ -185,7 +188,10 @@ def fits(toks: list[str], c: dict) -> bool:
 
 
 def candidate_text(c: dict) -> str:
-    return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
+    keys = ("title", "label", "placeholder", "id")
+    if role_of(c) not in SWITCHES:
+        keys += ("value",)
+    return " ".join(str(c.get(k) or "") for k in keys)
 
 
 def describe(c: dict) -> str:
