@@ -13,7 +13,7 @@ pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 /// a brain at this address.
 pub const BRAIN_ENV: &str = "FREEFALL_OWNER_BRAIN";
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use tungstenite::Message;
@@ -72,13 +72,21 @@ pub enum Listener {
     Freefall,
     /// Any other program (another app holding the port).
     Other,
+    /// Nobody answers, and nobody may listen there either. Windows keeps
+    /// blocks of ports like this for Hyper-V, WSL and Docker.
+    Kept,
 }
 
 /// Probe `addr`: the connect within `timeout`, then the handshake and the
 /// close within `timeout` more, however much the program there sends.
 pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
     let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return Listener::Nothing;
+        // Asked after the connect: on Windows a program on 0.0.0.0 leaves this
+        // address free to bind.
+        return match TcpListener::bind(addr) {
+            Ok(_) => Listener::Nothing,
+            Err(_) => Listener::Kept,
+        };
     };
     let deadline = Instant::now() + timeout;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -104,7 +112,7 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
     /// Start our brain here. `moved`: the asked port was held by another
-    /// program, and this note says so.
+    /// program or kept by the system, and this note says so.
     Start { addr: SocketAddr, moved: Option<String> },
     /// A Freefall brain someone else runs answers at the asked address: use
     /// it, unverified.
@@ -113,6 +121,11 @@ pub enum Place {
 
 /// The ports tried after the asked one, as the Mac app (8766 to 8775 for 8765).
 pub const MORE_PORTS: u16 = 10;
+
+/// A port nobody uses, picked by the system.
+fn any_free(asked: SocketAddr) -> std::io::Result<SocketAddr> {
+    TcpListener::bind(SocketAddr::new(asked.ip(), 0))?.local_addr()
+}
 
 /// Pick the place for `asked` with `probe` (`listener` outside tests).
 pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Result<Place, String> {
@@ -124,21 +137,34 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
             });
         }
         Listener::Freefall => return Ok(Place::Use(asked)),
+        // The ports after it are often in the same block: do not try each.
+        Listener::Kept => {
+            let p = asked.port();
+            let addr = any_free(asked).map_err(|e| format!("No port for Freefall's brain: {e}"))?;
+            return Ok(Place::Start {
+                addr,
+                moved: Some(format!(
+                    "Port {p} cannot be used on this computer right now, so Freefall's brain listens on {} this time.",
+                    addr.port()
+                )),
+            });
+        }
         Listener::Other => {}
     }
     let last = asked.port().saturating_add(MORE_PORTS);
-    for port in asked.port().saturating_add(1)..=last {
-        let addr = SocketAddr::new(asked.ip(), port);
-        if probe(addr) == Listener::Nothing {
-            let moved = format!(
-                "Port {} is used by another program (not a Freefall brain), so Freefall's brain listens on {port} this time.",
-                asked.port()
-            );
-            return Ok(Place::Start {
-                addr,
-                moved: Some(moved),
-            });
-        }
+    let next = (asked.port().saturating_add(1)..=last)
+        .map(|port| SocketAddr::new(asked.ip(), port))
+        .find(|addr| probe(*addr) == Listener::Nothing);
+    if let Some(addr) = next.or_else(|| any_free(asked).ok()) {
+        let moved = format!(
+            "Port {} is used by another program (not a Freefall brain), so Freefall's brain listens on {} this time.",
+            asked.port(),
+            addr.port()
+        );
+        return Ok(Place::Start {
+            addr,
+            moved: Some(moved),
+        });
     }
     let p = asked.port();
     let which = if cfg!(windows) {
@@ -333,20 +359,50 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let full = |_: SocketAddr| Listener::Other;
-        let err = place(addr(8765), &full).unwrap_err();
-        assert!(err.contains("8766 to 8775"), "{err}");
         assert_eq!(url(addr(8767)), "ws://127.0.0.1:8767/v1/session");
+    }
+
+    /// The ports after 8765 are taken or kept too: any free one will do.
+    #[test]
+    fn a_full_block_of_ports_does_not_stop_the_brain() {
+        for asked in [Listener::Other, Listener::Kept] {
+            let full = |a: SocketAddr| if a.port() == 8765 { asked } else { Listener::Kept };
+            match place(addr(8765), &full).unwrap() {
+                Place::Start {
+                    addr: a,
+                    moved: Some(note),
+                } => {
+                    assert!(!(8765..=8775).contains(&a.port()), "{a}");
+                    assert!(
+                        note.contains("ort 8765 ") && note.contains(&a.port().to_string()),
+                        "{note}"
+                    );
+                    assert!(TcpListener::bind(a).is_ok(), "the brain can listen there");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Our brain could not listen there and would stop at once. An IPv4
+    /// address on an IPv6 socket gets the answers of a port Windows keeps
+    /// (no connect, no bind), without reserving one.
+    #[cfg(windows)]
+    #[test]
+    fn a_port_nobody_may_listen_on_is_not_free() {
+        let kept: SocketAddr = "[::ffff:127.0.0.1]:8765".parse().unwrap();
+        assert!(TcpListener::bind(kept).is_err(), "nobody may listen there");
+        assert_eq!(listener(kept, Duration::from_secs(1)), Listener::Kept);
     }
 
     #[test]
     fn the_probe_tells_a_freefall_brain_from_another_program_and_an_empty_port() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
 
         let wait = Duration::from_secs(2);
         let empty = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         assert_eq!(listener(empty, wait), Listener::Nothing);
+        assert!(TcpListener::bind(empty).is_ok(), "the check gives the port back");
 
         // A program that answers HTTP but is no WebSocket brain.
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
