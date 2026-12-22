@@ -57,6 +57,8 @@ pub struct Answers {
     open: OpenAnswerMic,
     id: Option<String>,
     state: State,
+    /// The brain cannot hear answers: questions are only read.
+    unheard: bool,
 }
 
 impl Answers {
@@ -66,6 +68,7 @@ impl Answers {
             open,
             id: None,
             state: State::Off,
+            unheard: false,
         }
     }
 
@@ -98,6 +101,7 @@ impl Answers {
             State::Reading(since) => match self.reader.reading() {
                 Ok(true) if now.saturating_duration_since(*since) < MAX_READING => {}
                 Ok(true) => self.fail("the voice did not end.", &mut todo),
+                Ok(false) if self.unheard => self.state = State::Off,
                 Ok(false) => self.state = State::Pause(now + PAUSE),
                 Err(e) => self.fail(&e, &mut todo),
             },
@@ -125,16 +129,20 @@ impl Answers {
         todo
     }
 
-    /// No spoken answer to this question: `why`, said once.
+    /// The brain cannot hear answers, and says `why`: the microphone stays
+    /// closed from now on, for the later questions too.
     pub fn give_up(&mut self, why: &str) -> Vec<Do> {
         let mut todo = Vec::new();
+        self.unheard = true;
         self.quiet(&mut todo);
         todo.push(Do::Show(format!("answer: {why}")));
         todo
     }
 
+    /// No spoken answer to this question.
     fn fail(&mut self, why: &str, todo: &mut Vec<Do>) {
-        todo.extend(self.give_up(&format!("{why} Answer on the screen.")));
+        self.quiet(todo);
+        todo.push(Do::Show(format!("answer: {why} Answer on the screen.")));
     }
 
     fn read(&mut self, text: &str, now: Instant, todo: &mut Vec<Do>) {
@@ -377,10 +385,35 @@ mod tests {
         // The next question tries again.
         assert_eq!(a.step(Some(("k_2", "Go?")), None, now), []);
         assert_eq!(room.borrow().log.last().unwrap(), "read Go?");
-        assert_eq!(a.give_up("Type it."), [show("answer: Type it.")]);
-        assert!(!a.busy());
         drop(a);
         assert_eq!(room.borrow().log.last().unwrap(), "hush");
+    }
+
+    #[test]
+    fn a_brain_that_cannot_hear_gets_no_more_sound() {
+        let (mut a, room) = answers();
+        let now = listening(&mut a, &room, Instant::now());
+        let off = [Do::End, show(MICROPHONE_OFF), show("answer: Type it.")];
+        assert_eq!(a.give_up("Type it."), off);
+        for id in ["k_2", "k_3"] {
+            let next = Some((id, "Delete it?"));
+            assert_eq!(a.step(next, None, now), []);
+            room.borrow_mut().speaking = false;
+            for t in 1..5 {
+                assert_eq!(a.step(next, None, now + t * PAUSE), []);
+            }
+            assert!(!a.busy());
+        }
+        assert_eq!(
+            room.borrow().log,
+            [
+                "read Send it?",
+                "mic open",
+                "mic closed",
+                "read Delete it?",
+                "read Delete it?"
+            ]
+        );
     }
 
     #[test]

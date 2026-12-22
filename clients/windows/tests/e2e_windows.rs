@@ -538,6 +538,9 @@ fn the_voice_reads_a_line_and_ends() {
     }
     let long = "This line is stopped long before its end. ".repeat(20);
     if voice.read(&long).is_ok() {
+        // Still speaking, or it says that nobody can hear it: with `false` here
+        // the microphone would open into the question.
+        assert_ne!(voice.reading(), Ok(false), "it has only just begun");
         voice.hush();
         let start = Instant::now();
         while voice.reading() == Ok(true) {
