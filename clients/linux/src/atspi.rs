@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use freefall_client_core::privacy::{AxNode, MAX_VALUE_CHARS, ProcessProbe, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
 /// value is true for protected text, which is never listed.
@@ -183,7 +183,7 @@ pub trait Source {
 
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
-pub const MAX_TEXT: i32 = 500;
+pub const MAX_TEXT: i32 = MAX_VALUE_CHARS as i32;
 /// Actions tried in order for `press #N`.
 pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
 

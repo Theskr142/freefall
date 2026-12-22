@@ -5,7 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -17,7 +17,7 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding, WindowInfo};
+use crate::privacy::{self, CaptureScope, FrameGuard, MAX_VALUE_CHARS, TargetBinding, WindowInfo};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -108,6 +108,18 @@ const KEEP_FRAMES: usize = 128;
 /// A song or a call timer makes a new list every second, and a line names the
 /// one it was planned on. The app is read again before the line runs.
 const KEEP_TABLES: usize = 128;
+
+/// One line break is one character, however the app writes it.
+fn line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Whether the field still holds `before`. Only the start of a long text is read.
+fn holds(now: Option<&String>, before: &str) -> bool {
+    let Some(now) = now else { return false };
+    let (read, before) = (line_ends(now), line_ends(before));
+    read == before || now.chars().count() >= MAX_VALUE_CHARS && before.starts_with(&read)
+}
 /// Consecutive capture failures before the run ends: a capture that fails is
 /// reported and retried (a device reset, a window being redrawn), but one
 /// that never comes back ends the run with its reason instead of running out
@@ -176,6 +188,11 @@ pub struct Client<T: Transport> {
     capture_failures: u32,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
+    /// What a field holds after a `type #N`, by list and number, and the number of
+    /// that line in `lines`. The lines of one turn all carry the list from its
+    /// start, so the next one finds our own text.
+    typed: HashMap<(String, u32), (String, u64)>,
+    lines: u64,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     /// The picture (JPEG) the last table was read for.
     listed_for: Vec<u8>,
@@ -244,6 +261,8 @@ impl<T: Transport> Client<T> {
             capture_failures: 0,
             guard,
             tables: VecDeque::new(),
+            typed: HashMap::new(),
+            lines: 0,
             last_table: None,
             listed_for: Vec::new(),
             table_serial: 0,
@@ -572,6 +591,7 @@ impl<T: Transport> Client<T> {
         self.stale_through = Some(self.seq);
         // A returning window needs a fresh table ID even if all its controls look the same.
         self.tables.clear();
+        self.typed.clear();
         if !self.b.input.held().is_empty() {
             self.release_input();
         }
@@ -660,6 +680,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_unchanged(&mut self, table: String, frame_seq: u32, frame: [u32; 2]) -> Result<(), String> {
+        self.typed.retain(|(t, _), _| *t != table);
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -715,7 +736,9 @@ impl<T: Transport> Client<T> {
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));
         while self.tables.len() > KEEP_TABLES {
-            self.tables.pop_front();
+            if let Some((old, _)) = self.tables.pop_front() {
+                self.typed.retain(|(t, _), _| *t != old);
+            }
         }
         self.last_table = Some((elements.clone(), size));
         self.send(
@@ -1004,6 +1027,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        self.lines += 1;
         let outcome = self.run(c);
         self.result(c, outcome)
     }
@@ -1336,7 +1360,19 @@ impl<T: Transport> Client<T> {
             return Err("element_disabled".into());
         }
         // If the planner saw text, a missing read cannot confirm it is still safe to append.
-        if matches!(action, AxAction::Insert(_)) && el.value.is_some() && el.value != current.value {
+        let row = (r.table.clone(), n);
+        if matches!(action, AxAction::Insert(_))
+            && let Some(listed) = &el.value
+            && !match self.typed.get(&row) {
+                // Right behind our own text only that counts: a slow app may still
+                // show the old one. Another line may have emptied the field since.
+                Some((ours, line)) => {
+                    holds(current.value.as_ref(), ours)
+                        || (self.lines > line + 1 && holds(current.value.as_ref(), listed))
+                }
+                None => el.value == current.value,
+            }
+        {
             return Err("stale_target".into());
         }
         // Background mode must not steal foreground focus (#747): a Focus
@@ -1365,6 +1401,14 @@ impl<T: Transport> Client<T> {
         }
         self.b.input.before_action(target);
         let via = self.b.ax.act(target, &current, &action)?;
+        let text = match (&action, &current.value) {
+            (AxAction::Insert(text), Some(old)) => Some(old.clone() + text),
+            (AxAction::Replace(text), Some(_)) => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(text) = text {
+            self.typed.insert(row, (text, self.lines));
+        }
         self.record_action();
         if let Some(window) = current.window
             && let Ok(at) = m.to_global(current.x + current.w / 2, current.y + current.h / 2)
