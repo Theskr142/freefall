@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -21,7 +22,7 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import _norm, clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
@@ -123,6 +124,23 @@ def insert_text(text):
 def _fit(*lines: str) -> str:
     """The first line that fits the app's overlay (OVERLAY_CHARS)."""
     return next((line for line in lines if len(line) <= OVERLAY_CHARS), lines[-1][:OVERLAY_CHARS])
+
+
+_A_MOMENT = r"(?: (?:a|one) (?:second|sec|moment|minute))?"
+_WAIT = (
+    rf"(?:wait|hold on|hang on){_A_MOMENT}|pause|(?:that's |that is )?enough"
+    r"|stop(?: (?:it|that|this|everything|the task|what(?:ever)? (?:you're|you are) doing|doing (?:that|this|it)"
+    r"|typing|clicking|scrolling|writing|moving|there|right there|immediately))?"
+)
+_WAITS = re.compile(rf"\b(?:{_WAIT}|no no)\b")
+_ONLY_WAITS = re.compile(rf"(?:(?:{_WAIT}|no|oh|ok|okay|hey|please|just|now|freefall)(?: |$))+")
+
+
+def _means_stop_now(text: str) -> bool:
+    """True for "wait", "hold on" or "that's enough": a stop while a task runs,
+    when any other request is refused as busy. Whole utterances only, as in is_stop."""
+    s = _norm(text)
+    return bool(_WAITS.search(s) and _ONLY_WAITS.fullmatch(s))
 
 
 def _transcription_error(spec: str, exc: Exception) -> str:
@@ -667,7 +685,7 @@ class Session:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
             failure = "Speech recognized. Task did not start."
-            if is_stop(text):
+            if is_stop(text) or (self.turn_busy() and _means_stop_now(text)):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
