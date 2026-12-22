@@ -20,7 +20,7 @@ freefall-windows --list-apps     # local executable names for --private
   `whisper:small`, `freefall speech-model install whisper:small`) and starts
   the task, printed as `task: ...`. Only Enter sends it: 110 s without Enter,
   or a microphone that fails, starts nothing and says so. `--voice-file` sends
-  a WAV instead. A spoken "stop" stops like Esc twice.
+  a WAV shorter than 110 s instead. A spoken "stop" stops like Esc twice.
 - **Live** (`--live`): the screen and the microphone stream to the Live model
   (`--live-provider`, e.g. `gemini-live:gemini-live-1`; it needs its key),
   which talks back (`you:` and `live:` lines, its voice on the speaker with
