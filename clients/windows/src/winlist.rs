@@ -1296,7 +1296,7 @@ mod everyday_names {
         ("Documents - File Explorer", r"C:\Windows\explorer.exe", 10),
         (
             "app.py - Visual Studio Code",
-            r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
             11,
         ),
         ("Task Manager", r"C:\Windows\System32\Taskmgr.exe", 12),
