@@ -18,8 +18,9 @@ freefall-windows --list-apps     # local executable names for --private
   mono) streams to the brain until Enter; the brain transcribes it (a hosted
   speech-to-text you named, or a model on this computer such as
   `whisper:small`, `freefall speech-model install whisper:small`) and starts
-  the task, printed as `task: ...`. `--voice-file` sends a WAV instead. A
-  spoken "stop" stops like Esc twice.
+  the task, printed as `task: ...`. Only Enter sends it: 110 s without Enter,
+  or a microphone that fails, starts nothing and says so. `--voice-file` sends
+  a WAV instead. A spoken "stop" stops like Esc twice.
 - **Live** (`--live`): the screen and the microphone stream to the Live model
   (`--live-provider`, e.g. `gemini-live:gemini-live-1`; it needs its key),
   which talks back (`you:` and `live:` lines, its voice on the speaker with
@@ -116,10 +117,11 @@ minutes. Until it is ready no task starts: the clients it runs
 (`FREEFALL_RUNNING_BRAIN_ONLY`) never start a brain of their own, which
 would not have your planner. The log keeps the latest 150,000 to 200,000
 characters. Talk (or Ctrl+Alt+Space) records from the moment the status
-says Listening until it is pressed again; Live runs until it is pressed
-again; Drive is not offered; each confirmation the brain asks for
-is denied, as in the headless client. Settings also hold the Live
-model and its key, and the speech-to-text for Talk. The menu's "Start when
+says Listening until it is pressed again, which sends it. Nothing else
+sends it: after 110 s it is dropped. Live runs until it is pressed again;
+Drive is not offered; each confirmation the brain asks for is denied, as in
+the headless client. Settings also hold the Live model and its key, and the
+speech-to-text for Talk. The menu's "Start when
 I sign in" is off until you turn it on: it adds the tray to your own sign-in
 apps (your user's Run key, listed in Task Manager's Startup apps). At
 sign-in only the icon appears; click it for the task window. Uninstalling

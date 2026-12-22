@@ -225,6 +225,42 @@ fn a_microphone_that_fails_while_talking_starts_nothing_and_says_why() {
     assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
 }
 
+/// A talk that gets `line` on its input after 200 ms.
+fn talk_until(line: &str) -> Run {
+    let (tx, rx) = channel();
+    let (start, mut line) = (Instant::now(), Some(line.to_string()));
+    let source: voice::AudioSource = Box::new(move || {
+        if start.elapsed() >= Duration::from_millis(200)
+            && let Some(line) = line.take()
+        {
+            tx.send(line).unwrap();
+        }
+        let samples = vec![1000; 480];
+        Ok(voice::Chunk { samples, done: false })
+    });
+    let hooks = RunHooks {
+        mic: Some(Box::new(move || Ok(source))),
+        control: Some(voice::Control::from(rx)),
+        ..RunHooks::fake()
+    };
+    run(&["--voice", "--seconds", "5"], true, hooks)
+}
+
+#[test]
+fn a_talk_the_user_sends_starts_a_task() {
+    let run = talk_until("");
+    assert_eq!(run.result, Ok(()), "{:?}", run.lines);
+    assert!(run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+}
+
+#[test]
+fn a_talk_whose_launcher_went_away_starts_nothing_and_says_why() {
+    let run = talk_until(voice::END);
+    let error = run.result.unwrap_err();
+    assert!(error.contains("nothing was started"), "{error}");
+    assert!(!run.seen.contains(&Seen::AudioEnd), "{:?}", run.seen);
+}
+
 #[test]
 fn listening_is_said_only_once_the_microphone_is_on() {
     for (mode, listening) in [("--voice", TALK_LISTENING), ("--live", LIVE_LISTENING)] {
