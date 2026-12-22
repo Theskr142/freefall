@@ -4,7 +4,7 @@
 //! here, so the mapping and the privacy rules are tested on any OS.
 
 use freefall_client_core::backend::AxAction;
-use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::privacy::{AxNode, MAX_VALUE_CHARS, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
 /// UIA_*ControlTypeId values.
@@ -128,9 +128,6 @@ pub fn is_dialog(e: &UiaElement) -> bool {
 pub fn dialog_like(control_type: i32, class_name: &str, is_dialog: bool, is_modal: bool) -> bool {
     is_dialog || is_modal || (control_type == control::WINDOW && class_name == DIALOG_CLASS)
 }
-
-/// Longest field value put in an element table.
-pub const MAX_VALUE_CHARS: usize = 200;
 
 /// Is the value of this element read for the table? Text fields and combo
 /// boxes only, never a password field, never anything under one.
