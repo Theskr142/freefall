@@ -31,7 +31,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GW_OWNER, GetAncestor, GetMenu, GetWindow, GetWindowThreadProcessId,
+};
 use windows::core::{BSTR, Interface};
 
 use super::probe;
@@ -800,6 +802,22 @@ pub struct AtPoint {
     walker: IUIAutomationTreeWalker,
 }
 
+/// A menu bar of Windows' own. A window inside another has none: there GetMenu
+/// gives its number, as for the page in Edge.
+fn has_menu_bar(h: HWND) -> bool {
+    // SAFETY: plain queries; both give null for a stale handle.
+    unsafe { GetAncestor(h, GA_ROOT) == h && !GetMenu(h).is_invalid() }
+}
+
+/// An app says so for what it cannot do now, such as opening the menu bar of a
+/// window that is not in front (UIA_E_INVALIDOPERATION).
+fn cannot_now(e: String) -> String {
+    match e.ends_with("0x80131509") {
+        true => surface::refused("the control there cannot be used now"),
+        false => e,
+    }
+}
+
 impl AtPoint {
     pub fn new() -> Result<AtPoint, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
@@ -817,9 +835,9 @@ impl AtPoint {
     }
 
     /// Do the gesture through the control at its point. None: this surface
-    /// takes posted messages, or says nothing to UI Automation. The caller
-    /// has checked that the window under the point is the target's.
-    pub fn act(&self, gesture: Gesture, target: TargetBinding) -> Result<Option<&'static str>, String> {
+    /// takes posted messages, or says nothing to UI Automation. `window` is
+    /// the target's window at the point, checked by the caller.
+    pub fn act(&self, gesture: Gesture, window: HWND, target: TargetBinding) -> Result<Option<&'static str>, String> {
         let (x, y) = gesture.point();
         let point = POINT {
             x: x.floor() as i32,
@@ -830,7 +848,14 @@ impl AtPoint {
             let Ok(innermost) = self.uia.ElementFromPoint(point) else {
                 return Ok(None);
             };
-            if !innermost.CurrentFrameworkId().is_ok_and(|f| f == surface::FRAMEWORK) {
+            let framework = innermost.CurrentFrameworkId().map(|f| f.to_string());
+            let control_type = innermost.CurrentControlType().map(|c| c.0);
+            if !surface::ignores_mouse(
+                &framework.unwrap_or_default(),
+                control_type.unwrap_or_default(),
+                &probe::class_name(GetAncestor(window, GA_ROOT)),
+                has_menu_bar(window),
+            ) {
                 return Ok(None);
             }
             if innermost.CurrentProcessId().unwrap_or(0) as u32 != target.pid {
@@ -920,7 +945,7 @@ impl AtPoint {
                 ..Default::default()
             };
             let act = surface::click(&found, Self::expanded(e))?;
-            perform(e, &act, false, false)?;
+            perform(e, &act, false, false).map_err(cannot_now)?;
             Ok(Some(act.via()))
         }
     }

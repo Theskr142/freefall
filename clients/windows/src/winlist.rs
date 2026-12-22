@@ -262,6 +262,13 @@ pub fn opened(titled: &[(isize, isize)], seen: &[isize]) -> Vec<isize> {
     new.map(|(_, main)| *main).collect()
 }
 
+/// An open menu that is a window of its own and takes the keyboard, although it
+/// has no title bar: a right-click menu of Qt.
+pub fn is_open_menu(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class.starts_with("qt") && class.contains("popup")
+}
+
 /// The control of `window` that Background keys go to: the one with the
 /// focus; when Windows reports none (the app is in the background), the
 /// caret's, then `clicked` (where Freefall last clicked or typed), then the
@@ -982,6 +989,15 @@ mod tests {
             none,
             "a dialog of a window that was there"
         );
+    }
+
+    #[test]
+    fn an_open_menu_of_qt_is_told_by_its_window() {
+        assert!(is_open_menu("Qt6121QWindowPopupDropShadowSaveBits"));
+        assert!(is_open_menu("Qt5152QWindowPopupSaveBits"));
+        for other in ["Qt6121QWindowIcon", "Qt6121QWindowToolSaveBits", "Popup", ""] {
+            assert!(!is_open_menu(other), "{other}");
+        }
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! Background clicks and scrolls by position in Windows' newer (XAML) apps,
-//! pure. Settings, File Explorer's toolbar and most Store apps draw their
-//! controls themselves and take input from the system's pointer queue only: a
-//! posted WM_LBUTTONDOWN or WM_MOUSEWHEEL arrives and nothing happens. There
-//! the control at the point is used through UI Automation instead (`win::ax`),
-//! and what has no such control is refused, never reported as done.
+//! Background clicks and scrolls by position where posted mouse messages do
+//! nothing, pure. Settings, File Explorer's toolbar and most Store apps (XAML)
+//! draw their controls themselves and take input from the system's pointer
+//! queue only. WPF and the menus Windows draws go by the real pointer, which
+//! Background mode never moves. There the control at the point is used through
+//! UI Automation instead (`win::ax`), and what has no such control is refused,
+//! never reported as done.
 
 use freefall_client_core::backend::AxAction;
 use freefall_client_core::lines::Button;
@@ -11,8 +12,21 @@ use freefall_client_core::plan::PlannedEvent;
 
 use crate::uia::{self, UiaAct, UiaElement, control};
 
-/// UIA's FrameworkId of the surfaces that ignore posted mouse messages.
-pub const FRAMEWORK: &str = "XAML";
+/// The window of an open menu that Windows draws: a right-click menu or a menu
+/// bar's.
+const MENU: &str = "#32768";
+
+/// File Explorer's menus in Windows 11.
+const NEW_MENU: &str = "Microsoft.UI.Content.PopupWindowSiteBridge";
+
+/// Whether a posted click or scroll does nothing here. `framework` and
+/// `control_type`: the element at the point; `class`: its main window;
+/// `menu_bar`: the point is in a window with a menu bar of Windows' own.
+pub fn ignores_mouse(framework: &str, control_type: i32, class: &str, menu_bar: bool) -> bool {
+    ["XAML", "WPF"].contains(&framework)
+        || [MENU, NEW_MENU].contains(&class)
+        || (menu_bar && control_type == control::MENU_ITEM)
+}
 
 /// Frame pixels per scroll line: the brain's 120 px notch is three lines.
 const LINE_PX: f64 = 40.0;
@@ -188,6 +202,36 @@ mod tests {
             PlannedEvent::MouseUp { button },
         ];
         assert_eq!(gesture(&events), Some(Gesture::Click { x: 1.0, y: 2.0 }));
+    }
+
+    #[test]
+    fn menus_of_windows_and_the_newer_apps_ignore_the_mouse() {
+        let row = control::LIST_ITEM;
+        assert!(ignores_mouse("XAML", row, "Windows.UI.Core.CoreWindow", false));
+        assert!(ignores_mouse("WPF", row, "HwndWrapper[App;;1]", false));
+        assert!(ignores_mouse("Win32", control::MENU_ITEM, "#32768", false));
+        assert!(ignores_mouse(
+            "",
+            control::TEXT,
+            "Microsoft.UI.Content.PopupWindowSiteBridge",
+            false
+        ));
+        assert!(ignores_mouse("Win32", control::MENU_ITEM, "Notepad", true));
+        // The window under a menu bar, and menus an app draws itself.
+        assert!(!ignores_mouse("Win32", control::EDIT, "Edit", false));
+        assert!(!ignores_mouse("Win32", control::DOCUMENT, "Notepad", true));
+        assert!(!ignores_mouse(
+            "WinForm",
+            control::MENU_ITEM,
+            "WindowsForms10.Window.8.app",
+            false
+        ));
+        assert!(!ignores_mouse(
+            "Chrome",
+            control::MENU_ITEM,
+            "Chrome_WidgetWin_1",
+            false
+        ));
     }
 
     #[test]
