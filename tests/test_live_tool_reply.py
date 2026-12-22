@@ -14,8 +14,10 @@ from freefall.live.agent import LiveAgent
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.openai import OpenAIRealtimeBackend
+from freefall.safety.gate import SafetyGate, Verdict
+from freefall.types import Frame
 
-from test_live import local_session
+from test_live import jpeg, live_confirm_session, local_session
 
 
 class HeldSend(FakeLiveBackend):
@@ -203,6 +205,98 @@ def test_a_withdrawal_or_close_after_the_stop_still_stops_an_answer_in_flight(th
             await asyncio.sleep(0)
             expected = [("say", {"ok": True})] if "control" in then else []
             assert backend.results == expected
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+MESSAGE = {"lines": ['type "On my way"', "press return"]}
+
+
+@pytest.mark.parametrize("how", ["stop", "barge-in"])
+@pytest.mark.parametrize("where", ["with the app", "still a question"])
+def test_a_stopped_line_is_unsure_only_when_the_app_had_it(monkeypatch, where, how):
+    """The real session and gate path: a line the user was still being asked
+    about never left, so the model must not hear that it may have run."""
+
+    async def run():
+        s, sent = live_confirm_session(monkeypatch)
+        reached, client_got = asyncio.Event(), []
+
+        async def assess(self, cmd, *a, **k):
+            ask = where == "still a question" and cmd.verb == "press"
+            return Verdict("confirm", "risk", 0.9, 1.0) if ask else Verdict("allow", "", 0.0, 1.0)
+
+        async def client():
+            while True:
+                kind, data = await sent.get()
+                if kind == "confirm.request":
+                    reached.set()
+                for c in data["cmds"] if kind == "computer.commands" else ():
+                    client_got.append(c["line"])
+                    if c["line"].startswith("press"):
+                        reached.set()  # its answer is on the way
+                        continue
+                    ok = {"results": [{"cmd_id": c["cmd_id"], "at": 1, "ok": True}]}
+                    await s.receive(json.dumps({"type": "computer.command.results", "data": ok}))
+                    s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.1))
+
+        monkeypatch.setattr(SafetyGate, "assess", assess)
+        backend = FakeLiveBackend(script=[])
+        agent = s.live = LiveAgent(s, backend, None, None)
+        app = asyncio.create_task(client())
+        try:
+            await agent._on_event(LiveEvent("tool_call", name="act", args=MESSAGE, call_id="c1"))
+            (call,) = agent.tasks
+            await asyncio.wait_for(reached.wait(), 5)
+            await (s.stop() if how == "stop" else agent._barge_in())
+            await ended(call)
+            ((_, answer),) = backend.results
+            assert answer.pop("error").startswith("stopped") and not answer.pop("ok")
+            want = {"done": ['type "On my way" (ok)']}
+            if where == "with the app":
+                want["unsure"] = "press return: may have run, look first"
+            assert answer == want
+            assert len(client_got) == 1 + (where == "with the app")
+        finally:
+            app.cancel()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["talked over, then a stop", "an error"])
+def test_an_act_that_did_not_finish_says_what_ran(end):
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        backend = HeldSend()
+        agent = s.live = LiveAgent(s, backend, None, None)
+        at = asyncio.Event()
+
+        async def live_act(lines):
+            if lines == ["press return"]:
+                at.set()
+                if end == "an error":
+                    raise ValueError("waiting for a fresh frame")
+                await asyncio.Event().wait()
+            return [f"{lines[0]} (ok)"]
+
+        s.live_act = live_act
+        try:
+            await agent._on_event(LiveEvent("tool_call", name="act", args=MESSAGE, call_id="c1"))
+            (call,) = agent.tasks
+            await asyncio.wait_for(at.wait(), 2)
+            if end != "an error":
+                await agent._barge_in()
+                await asyncio.wait_for(backend.entered.wait(), 2)
+                await s.stop()  # while the first answer still waits
+            await asyncio.sleep(0.05)
+            backend.release.set()
+            await ended(call)
+            ((_, answer),) = backend.results
+            assert not answer["ok"] and answer["done"] == ['type "On my way" (ok)'] and "unsure" not in answer
         finally:
             await s.close()
 

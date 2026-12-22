@@ -41,7 +41,8 @@ def test_stop_during_direct_command(monkeypatch, during):
         try:
             await asyncio.wait_for(entered.wait(), 2)
             await asyncio.wait_for(session.stop(), 2)
-            assert agent._answered[event.call_id] == {"ok": False, "error": "stopped by the user"}
+            answer = agent._answered[event.call_id]
+            assert not answer["ok"] and answer["error"] == "stopped by the user"
             assert call.cancelled()
             if during != "dispatch":
                 release.assert_awaited_once()
