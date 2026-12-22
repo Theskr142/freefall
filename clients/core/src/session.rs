@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, NOT_RESPONDING};
 use crate::guide_apps::{self, GuideApps, OneApp};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -593,8 +593,17 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let (elements, truncated) = match self.b.ax.tree(target, region, size) {
+            Ok(tree) => privacy::element_table(&tree, target, size),
+            // Its last controls are still on the picture. A line for one of
+            // them is refused until the app answers.
+            Err(why) if why == NOT_RESPONDING => {
+                self.log.push(why);
+                let last = self.last_table.as_ref().filter(|(_, s)| *s == size);
+                (last.map(|(e, _)| e.clone()).unwrap_or_default(), false)
+            }
+            Err(why) => return Err(why),
+        };
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {

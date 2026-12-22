@@ -310,6 +310,32 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
 }
 
 #[test]
+fn a_frozen_app_keeps_its_controls_and_refuses_lines_until_it_answers() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    let table = |c: &mut _, brain: &mut Brain| {
+        assert!(Client::capture_once(c).unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements")
+    };
+    assert_eq!(table(&mut c, &mut brain)["elements"][0]["title"], json!("Search"));
+    let line = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+        "element": {"table": "t1", "n": 1}}]);
+
+    *h.frozen.borrow_mut() = true;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line.clone());
+    assert_eq!(r[0]["error"], json!("app_not_responding: the app does not answer"));
+    assert!(h.acted.borrow().is_empty());
+
+    *h.frozen.borrow_mut() = false;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it

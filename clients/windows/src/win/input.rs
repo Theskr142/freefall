@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, NOT_RESPONDING};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -224,8 +224,6 @@ const BUSY_LINE: Duration = Duration::from_secs(10);
 /// Windows itself calls an app that does not answer this long "Not Responding".
 const FROZEN: Duration = Duration::from_secs(5);
 
-const NOT_RESPONDING: &str = "app_not_responding: the app does not answer";
-
 /// Wait until the app answers. It does so between two messages, after
 /// everything that was sent to it before.
 fn answered(h: HWND) -> Result<(), String> {
@@ -397,6 +395,8 @@ fn background(
                 ]
                 .contains(&msg)
                 {
+                    // A frozen app would take every click once it comes back.
+                    answered(h)?;
                     input.before_action(target);
                     input.uses(h);
                 }

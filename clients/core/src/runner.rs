@@ -774,7 +774,7 @@ fn reached_the_app(r: &CommandResult) -> bool {
     let nothing = |o: &serde_json::Value| matches!(o["via"].as_str(), Some("noop" | "dry-run"));
     match &r.error {
         None => r.ok && !r.observed.as_ref().is_some_and(nothing),
-        Some(e) => e.starts_with("uia: act:"),
+        Some(e) => e.starts_with("uia: act:") || e.starts_with("click sent"),
     }
 }
 
