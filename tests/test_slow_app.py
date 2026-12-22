@@ -11,6 +11,7 @@ Fakes only: scripted planner, pictures pushed by the test, dry-run backend.
 
 import asyncio
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -107,9 +108,19 @@ def test_a_turn_that_only_waits_does_not_forget_the_press(line):
     assert len(pressed) == 1 and "did not run: the screen changed" in told(provider, 3)
 
 
-def test_an_answer_seen_while_waiting_holds_nothing_back():
+@pytest.mark.parametrize("more", [0, 20])
+def test_an_answer_seen_while_waiting_holds_nothing_back(more):
+    """Also when the ring has let go of the picture that showed it."""
     script = [PRESS, "wait 300\n", "click 500 400\n", 'done "ok"\n']
     brain, _, pressed = app(script, answers=0.35, app_response_timeout_s=0.3)
+    push = brain.ring.push
+
+    def and_the_same_again(frame):
+        push(frame)
+        for _ in range(more):
+            push(replace(frame, changed=False))
+
+    brain.ring.push = and_the_same_again
     asyncio.run(brain.run("next, then finish"))
     assert len(pressed) == 2 and pressed[1][1] - pressed[0][1] < 1.0  # held back it would be 1.2 s
 

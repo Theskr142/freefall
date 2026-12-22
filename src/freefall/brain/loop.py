@@ -713,7 +713,7 @@ class Brain:
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._quiet_since: float | None = None  # when the last press that changed nothing on screen went out
-        self._quiet_seq = 0  # the newest picture when that was judged
+        self._quiet_changes = 0  # the ring's change count when that was judged
         self._typed: list[str] = []  # what the lines of this turn typed
         # A press after typing, when it went out and the controls listed then.
         self._typed_press: tuple[Command, float, ElementTable | None] | None = None
@@ -2178,6 +2178,7 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool] | None:
         """Return (#commands, stopped_early), or None if capture invalidated the turn before planning."""
+        changes = getattr(self.ring, "changes", 0)  # first: the newest picture shows at least these
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
@@ -2211,7 +2212,7 @@ class Brain:
         if not frames or frames[-1] is not frame or (self.elements and self.frames_held and self.frames_held()):
             self.table = None
             return None
-        self._check_last_press(frame)
+        self._check_last_press(changes)
         self._lands.clear()
         self._names_from = frame
         self._names_due = (frame.seq, asyncio.get_running_loop().time() + NAMES_WAIT_S)
@@ -2997,29 +2998,28 @@ class Brain:
             if cmd is not None:  # a turn that only waits leaves it to _check_last_press
                 # A press after typing need not wait for the text to show.
                 self._quiet_since = self._last_dispatch_t if no_change and pressed else None
-                self._quiet_seq = self.ring.seq
+                self._quiet_changes = getattr(self.ring, "changes", 0)
             if pressed and self._typed and not no_change:
                 self._typed_press = cmd, self._last_dispatch_t, self.table
         return no_change
 
-    def _check_last_press(self, frame: Frame) -> None:
-        """At the start of a turn planned on `frame`: does the last press still
-        wait for its answer (`_quiet_since`)? Not once `frame` shows a change,
-        or its time is over.
+    def _check_last_press(self, changes: int) -> None:
+        """At the start of a turn whose picture shows `changes` of the ring's
+        changes: does the last press still wait for its answer
+        (`_quiet_since`)? Not once one came, or its time is over.
 
         The typed text shows at once, and that is no answer to the press after
         it. When the app still has the controls the last reply was written for,
         apart from the typed text, the press counts as one that showed nothing
         yet."""
         if self._quiet_since is not None and (
-            self.clock.now() > self._quiet_since + self._slow_app_s()
-            or any(f.changed and self._quiet_seq < f.seq <= frame.seq for f in self.ring.latest(sys.maxsize))
+            changes > self._quiet_changes or self.clock.now() > self._quiet_since + self._slow_app_s()
         ):
             self._quiet_since = None
         press, self._typed_press = self._typed_press, None
         typed, self._typed = self._typed, []
         if press and press[2] and self.table and _same_but_typed(press[2], self.table, typed):
-            self._quiet_since, self._quiet_seq = press[1], frame.seq
+            self._quiet_since, self._quiet_changes = press[1], changes
             self.feedback.append(
                 f"After {press[0].as_written} the listed controls are the same as before, apart from your text. If "
                 "the screenshot shows no result either, the app may only be slow: write wait 1000, do not do it "
