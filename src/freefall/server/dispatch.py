@@ -216,9 +216,12 @@ class WireGate(SafetyGate):
                 countdown_s=60,
                 **({"goes_ahead_s": asked.seconds} if asked else {}),
             )
-            # It may have gone ahead by itself: only while nothing has changed.
+            # It may have gone ahead by itself: only while nothing has changed and
+            # nobody speaks. The microphone is late, so listen until the very end.
             changed = (
-                asked and approved is True and (s.order is not order or await self.as_asked(cmd, verdict) != asked)
+                asked
+                and approved is True
+                and (await self.as_asked(cmd, verdict) != asked or s.order is not order or s.speaking())
             )
         finally:
             s.question = None
