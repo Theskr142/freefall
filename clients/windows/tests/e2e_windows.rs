@@ -816,12 +816,16 @@ fn a_slider_goes_to_the_typed_number() {
 
 /// A text set through UI Automation shows up in a drop-down and in a box with
 /// several lines, but their program is not told and goes on with the old one.
+/// Return after the text goes to the same box.
 #[test]
 fn a_program_hears_of_the_text_typed_by_number() {
     if !enabled() {
         return;
     }
+    use freefall_client_core::plan::PlannedEvent;
     const FORM: &str = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $y = 0; \
+        $key = { if ($_.KeyCode -eq 'Return') { $_.SuppressKeyPress = $true; \
+            [Console]::Out.WriteLine($this.AccessibleName + ': Return') } }; \
         $heard = { [Console]::Out.WriteLine($this.AccessibleName + ': ' + $this.Text.Replace([string][char]13, '')) }; \
         foreach ($n in 'Drop','Lines','Line','Short','Full','Number') { \
             $c = if ($n -eq 'Drop') { New-Object Windows.Forms.ComboBox } \
@@ -829,7 +833,7 @@ fn a_program_hears_of_the_text_typed_by_number() {
                 else { New-Object Windows.Forms.TextBox }; \
             if ($n -eq 'Lines') { $c.Multiline = $true; $c.Height = 50 }; \
             if ($n -in 'Short','Full') { $c.MaxLength = 4 }; if ($n -eq 'Full') { $c.Text = 'shopping' }; \
-            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $f.Controls.Add($c) }; \
+            $c.AccessibleName = $n; $c.Top = $y; $y += 60; $c.Add_TextChanged($heard); $c.Add_KeyDown($key); $f.Controls.Add($c) }; \
         $f.Height = 400; $f.Add_Shown({ [Console]::Out.WriteLine('ready') }); [Windows.Forms.Application]::Run($f)";
     win::init().unwrap();
     let mut child = Command::new("powershell")
@@ -873,6 +877,29 @@ fn a_program_hears_of_the_text_typed_by_number() {
         if said.as_deref().map_err(String::as_str) != says || heard.as_deref() != hears {
             wrong.push(format!("{name} ({}): said {said:?}, heard {heard:?}", e.role));
         }
+        let at = ((e.x + e.w / 2) as f64, (e.y + e.h / 2) as f64);
+        b.input.acted_in(e.window.expect("its window"), at);
+        let key = || "return".to_string();
+        let press = [PlannedEvent::KeyDown { key: key() }, PlannedEvent::KeyUp { key: key() }];
+        let posted = b.input.post(&press, Mode::Background, Some(target));
+        let heard = out.recv_timeout(Duration::from_secs(5)).ok();
+        if heard != Some(format!("{name}: Return")) {
+            wrong.push(format!("Return after {name}: posted {posted:?}, heard {heard:?}"));
+        }
+    }
+    // A dialog opens after the list was read and switches the form off: nothing
+    // is typed, and the task looks again.
+    let tree = b.ax.tree(target, screen, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let line = table.iter().find(|e| e.title.as_deref() == Some("Line")).unwrap();
+    let windows = win::probe::windows();
+    let form = windows.iter().find(|(_, w)| w.owner == target).unwrap().0;
+    // SAFETY: the test's own form.
+    let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::probe::hwnd(form), false) };
+    let said = b.ax.act(target, line, &AxAction::Insert("x".into()));
+    let heard = out.recv_timeout(Duration::from_secs(1)).ok();
+    if said != Err("stale_target".into()) || heard.is_some() {
+        wrong.push(format!("switched off: said {said:?}, heard {heard:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -1058,7 +1085,13 @@ fn the_picture_after_several_changes_shows_the_last_one() {
     if !enabled() {
         return;
     }
+    use windows::Win32::UI::WindowsAndMessaging::{GetCaretBlinkTime, SetCaretBlinkTime};
     let (_f, target, scope, mut running, first) = watched();
+    // The box has the keyboard while it gets text. Its caret must not blink:
+    // two pictures would differ, and each blink sends a new one.
+    // SAFETY: a setting of this session, given back below.
+    let blink = unsafe { GetCaretBlinkTime() };
+    unsafe { SetCaretBlinkTime(u32::MAX) }.unwrap();
     for _ in 0..5 {
         let tree = running
             .ax
@@ -1075,6 +1108,7 @@ fn the_picture_after_several_changes_shows_the_last_one() {
     std::thread::sleep(Duration::from_millis(700));
     let after = picture(&mut running, &scope);
     let fresh = picture(&mut win::backends(Some(target), true).unwrap(), &scope);
+    let _ = unsafe { SetCaretBlinkTime(blink) };
     assert!(first.jpeg != fresh.jpeg, "the typed words can be seen");
     assert!(
         after.jpeg == fresh.jpeg,
@@ -1363,10 +1397,7 @@ fn background_keys_stay_in_the_window_the_task_works_in() {
         .unwrap_or_else(|| panic!("no field of the task's window in {table:?}"));
     b.ax.act(target, field, &AxAction::Insert("d".into())).unwrap();
     b.input.acted_in(task.0 as i64, task_at);
-    eprintln!(
-        "the other app is still in front: {}",
-        unsafe { GetForegroundWindow() } == front
-    );
+    assert_eq!(unsafe { GetForegroundWindow() }, front, "it stays in front");
     post(&mut b, &enter).unwrap();
     assert_eq!((text(task), text(mine)), ("cd".into(), "a".into()));
     let got = fx.out.recv_timeout(Duration::from_secs(5)).expect("no Return arrived");
