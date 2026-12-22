@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from PIL import Image, ImageChops
 
@@ -70,6 +71,9 @@ NOT_PLAYING = float("-inf")
 STALLED_S = 2.0  # a send of sound that takes longer: the line stood still
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+# What a running act has done so far. The answer to a stop or an error says
+# it, or the model does it all again.
+RAN: WeakKeyDictionary[asyncio.Task, dict] = WeakKeyDictionary()
 
 TOOLS = [
     ToolSpec(
@@ -304,6 +308,10 @@ class LiveAgent:
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
         self.tasks: set[asyncio.Task] = set()
+        # Watchers of delegated tasks, kept out of `tasks`: a stop must not
+        # cancel them, or the promised "ended" note never goes out. Closing
+        # Live cancels them, and with them the delegated job.
+        self.delegates: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
@@ -342,6 +350,8 @@ class LiveAgent:
         ]
 
     async def close(self) -> None:
+        for watcher in list(self.delegates):
+            watcher.cancel()  # and with it the delegated job
         self.closed = True
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
@@ -398,7 +408,11 @@ class LiveAgent:
         if self.last_act_t is not None and now - self.last_act_t < self.burst_s:
             burst = getattr(self.backend, "burst_fps", self.backend.max_fps)
             return min(fast, 1.0 / max(0.05, burst))
-        busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
+        busy = (
+            now - self.last_voice_t < 1.0
+            or now - self.last_tool_t < self.busy_hold_s
+            or bool(self.tasks or self.delegates)
+        )
         return fast if busy else max(fast, self.idle_gap_s)
 
     def frame_held(self, f: Frame) -> bool:
@@ -621,8 +635,8 @@ class LiveAgent:
                 raise
             barged = ev.call_id in self._barged
             self._barged.discard(ev.call_id)
-            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"}
-            await self._reply(ev, result)
+            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user", **self._what_ran()}
+            await self._reply_in_full(ev, result)
             raise
         except TypeError as exc:
             result = {"ok": False, "error": f"bad arguments: {exc}"[:200]}
@@ -630,13 +644,47 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        if "error" in result:
+            result = {**self._what_ran(), **result}
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
         )
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
-        await self._reply(ev, result)
+        await self._reply_in_full(ev, result)
+
+    async def _reply_in_full(self, ev: LiveEvent, result: dict) -> None:
+        reply = asyncio.ensure_future(self._reply(ev, result))
+        try:
+            await asyncio.shield(reply)
+        except asyncio.CancelledError:
+            # A stop or barge-in landed while the answer was being sent (the
+            # backend waits on its send lock or a reconnect). The call ran,
+            # so the send goes on to the end, once: a backend that answers
+            # in two sends must not repeat the first. Not when the provider
+            # cancelled the call itself or Live is closing, also if that
+            # comes while the send is still going on.
+            while not reply.done():
+                if ev.call_id in self._cancelled_calls or self.closed:
+                    reply.cancel()
+                    break
+                try:
+                    await asyncio.shield(reply)
+                except asyncio.CancelledError:
+                    pass  # look again: a withdrawal or a close stops the send
+            raise
+
+    def _what_ran(self) -> dict:
+        """For the answer of an act that did not get to its end."""
+        ran = RAN.get(asyncio.current_task())
+        if ran is None:
+            return {}
+        line, before = ran.get("line", ("", None))
+        if line and getattr(self.s, "sent_cmd_id", None) != before:
+            # It went to the app, and the app has not answered yet.
+            return {"done": ran["done"], "unsure": f"{line}: may have run, look first"}
+        return {"done": ran["done"]}
 
     def _answer(self, ev: LiveEvent, result: dict) -> None:
         """A reply that runs nothing. In a task of its own: it may have to
@@ -748,11 +796,14 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                ran = RAN[asyncio.current_task()] = {"done": done}
                 for line in batch:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    ran["line"] = resolved, getattr(self.s, "sent_cmd_id", None)
                     out = await self.s.live_act([resolved])
+                    del ran["line"]
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
@@ -837,8 +888,8 @@ class LiveAgent:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
-            self.tasks.add(watcher)
-            watcher.add_done_callback(self.tasks.discard)
+            self.delegates.add(watcher)
+            watcher.add_done_callback(self.delegates.discard)
             return {
                 "ok": True,
                 "task_id": t["task_id"],
@@ -859,6 +910,8 @@ class LiveAgent:
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
+        if self.s.stopping and self.s.current == task_id:
+            d["state"] = "stopped"  # the stop closes the task after its job ends
         note = (d.get("notes") or [""])[-1]
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
 
