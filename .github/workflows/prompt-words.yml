@@ -1,0 +1,60 @@
+# Throwaway measurement, only on the windows-rc-try-prompt-words branch; never
+# merged. A small local model gets the words the Windows app sends and 22
+# made-up everyday requests, once with today's words and once without the lines
+# Background mode on Windows always refuses. No window, no input, no secrets, no cloud model.
+name: Words for the model
+
+on:
+  push:
+    branches: ["windows-rc-try-prompt-words"]
+
+permissions:
+  contents: read
+
+jobs:
+  ask:
+    name: Everyday requests, ${{ matrix.model }}
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: qwen3-vl:4b-instruct
+            blobs: 3a859c4dca6883593e389a08987f04762f2a374d475cabc1538360473a72b1da 70ac570fd36b65a64fbb99883c34d5196368c1cf8f63d8402802a34a0ed2b363
+          - model: qwen3-vl:8b-instruct
+            blobs: a0c1f7c1356ebc4135b6d12f726c18487669f1a7099156323d0f7b4ca91aca99 85aa79666ee786bcc4fe69ac343db5ad468b71ad6272c12bfd8dfb29a8bdf18a
+    env:
+      OLLAMA_VERSION: v0.40.25
+      OLLAMA_SHA256: cdc2e8b70f6550fc42979eafc2dc1b8d1d2ed9343f430660696bb0a81027c373
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: 60m
+      OLLAMA_CONTEXT_LENGTH: "8192"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false, path: try}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: 991eeb8a609154c5503efeee2350264da15f584b, persist-credentials: false, path: app}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "3.13"}
+      - run: python -m venv venv && ./venv/bin/pip install -q ./app
+      - name: Ollama and the model
+        env:
+          MODEL: ${{ matrix.model }}
+          BLOBS: ${{ matrix.blobs }}
+        run: |
+          curl -fsSL -o ollama.tar.zst "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-linux-arm64.tar.zst"
+          echo "$OLLAMA_SHA256  ollama.tar.zst" | sha256sum -c -
+          mkdir ollama && tar --zstd -xf ollama.tar.zst -C ollama && rm ollama.tar.zst
+          nohup ./ollama/bin/ollama serve > ollama.log 2>&1 &
+          for i in $(seq 30); do curl -fs http://127.0.0.1:11434/api/version && break; sleep 1; done
+          ./ollama/bin/ollama pull "$MODEL" 2>&1 | tail -1
+          for h in $BLOBS; do echo "$h  $HOME/.ollama/models/blobs/sha256-$h" | sha256sum -c -; done
+      - name: Ask
+        env:
+          MODEL: ${{ matrix.model }}
+        run: ./venv/bin/python try/scripts/acts/prompt-words/ask.py "ollama:$MODEL"
+      - name: What the server saw
+        if: always()
+        run: grep -E "new prompt|exceed|truncat|n_ctx_slot|default context" ollama.log | cut -c1-200 | tail -60 || true
