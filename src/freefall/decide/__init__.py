@@ -20,7 +20,7 @@ from __future__ import annotations
 import importlib
 
 from ..config import Config, ConfigError, split_spec
-from ..providers import instantiate
+from ..providers import VENDORS, instantiate, provider_spec_error
 from .base import Answer, Decider, Question
 
 __all__ = ["get_decider", "Answer", "Decider", "Question", "DECIDERS"]
@@ -41,6 +41,25 @@ DECIDERS: dict[str, str] = {
     "typesafe": "jev",
     "nemotron": "nemotron",
 }
+
+
+def unknown_decider(spec: str) -> str | None:
+    """What to tell the user about a safety checker name that cannot check:
+    how to write it when it names a model, or the names that exist. None for
+    one that can."""
+    kind, rest = split_spec(spec)
+    if kind == "structured":
+        return provider_spec_error(rest, "structured:")
+    if kind in DECIDERS:
+        try:
+            get_decider(spec, Config())  # makes no request
+            return None
+        except ValueError as exc:  # it exists, but not with this model
+            if kind not in VENDORS:
+                return f"{exc}."
+    if kind in VENDORS:
+        return f"To check with that model, write structured:{spec}."
+    return f"Unknown safety checker {kind!r}. Known: local, openai, gemini-decision, structured, jev, nemotron."
 
 
 def get_decider(spec: str, config: Config | None = None) -> Decider:

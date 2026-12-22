@@ -98,7 +98,7 @@ def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, 
         ("lmstudio", "needs a model"),
         ("vllm:   ", "needs a model"),
         ("openai:", "needs a model"),
-        ("olama:fixture", "unknown provider vendor"),
+        ("olama:fixture", "Unknown model provider"),
     ],
 )
 def test_doctor_reports_invalid_specs_even_when_servers_are_up(monkeypatch, capsys, tmp_path, spec, reason):

@@ -15,7 +15,7 @@ from freefall.providers import get_provider
 
 @pytest.mark.parametrize("spec", ["nonsense", ":", ":gpt", "open router:gpt"])
 def test_an_unknown_provider_vendor_is_a_config_error(spec):
-    with pytest.raises(ConfigError, match="unknown provider vendor"):
+    with pytest.raises(ConfigError, match="Unknown model provider"):
         get_provider(spec)
 
 

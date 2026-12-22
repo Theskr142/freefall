@@ -183,6 +183,8 @@ _ANSWERED_BY = re.compile(r"HTTP \d{3} from (\S+?)(?::\s|$)|(\S+) sent no stream
 def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
     """The network answered in the model's place: a sign-in page, a company
     filter or a proxy. The key and the model are not the cause."""
+    from urllib.request import getproxies
+
     import httpx
 
     from ..config import _is_loopback
@@ -203,9 +205,59 @@ def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
                 "http://NAME:PASSWORD@HOST:PORT and start Freefall again, or use another network."
             )
         return "Check your connection or proxy, then try again."
+    if isinstance(e, httpx.InvalidURL) and "Invalid port" in str(e) and getproxies():
+        return (
+            "The address of your proxy cannot be read. In its password in HTTPS_PROXY write # as %23, / as %2F "
+            "and ? as %3F, then start Freefall again."
+        )
     if isinstance(e, httpx.ConnectError) and "CERTIFICATE_VERIFY_FAILED" in str(e):
+        try:
+            if _is_loopback(e.request.url.host):
+                return None
+        except RuntimeError:  # raised without a request
+            pass
         return f"The secure connection could not be checked. {look}. Also check this computer's date."
     return None
+
+
+# How `_http._safe_error_text` starts when only a field of the reply, or the end of a long message, says which limit it is.
+DAILY = "daily limit"  # Gemini
+NOT_IN_PLAN = "not in this plan"  # Gemini
+SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the workspace
+IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
+_NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
+_BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
+_FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
+
+
+REFUSED = {
+    "credit": "Your account with this provider does not have enough credit. Add credit on its website or pick "
+    "another model.",
+    "budget": "The spending limit of this key is used up. Raise it on the provider's website or pick another model.",
+    "key": "Re-enter the key in Settings > Models (or check the key variable for the command line).",
+    "plan": "Your plan with this provider does not include this model. Pick another model or check the plan on its "
+    "website.",
+    "today": "Today's limit for this model is used up. Pick another model or try again tomorrow.",
+    "limit": "Wait a minute or pick another model.",
+}
+
+
+def refusal(e: BaseException) -> str | None:
+    """Why the provider refused this call (a key of REFUSED), None for any other failure."""
+    status, text = _status(e), str(e)
+    if status == 402 and IN_FLIGHT in text:
+        return "limit"
+    if status in (402, 403) and SPENT in text:
+        return "budget"
+    if status == 402 or (status in (400, 429) and _NO_CREDIT.search(text)):
+        return "credit"
+    if status in (401, 403) or (status == 400 and _BAD_KEY.search(text)):
+        return "key"
+    if status != 429:
+        return None
+    if NOT_IN_PLAN in text:
+        return "plan"
+    return "today" if _FOR_TODAY.search(text) else "limit"
 
 
 def next_step(exc: BaseException) -> str | None:
@@ -214,14 +266,12 @@ def next_step(exc: BaseException) -> str | None:
         status = _status(e)
         if step := _blocked_on_the_way(e, status):
             return step
-        if status in (401, 403):
+        if why := refusal(e):
             from ..config import from_tray
 
-            if from_tray():
+            if why == "key" and from_tray():
                 return "Enter the key again in Settings (Freefall tray icon) and press Save."
-            return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
-        if status == 429:
-            return "Wait a minute or pick another model."
+            return REFUSED[why]
         if status in BLIP_STATUS or _overloaded(e):
             return "Try again in a minute or pick another model."
         if _network(e):

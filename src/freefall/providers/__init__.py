@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from difflib import get_close_matches
 from typing import Any
 
 from ..config import Config, ConfigError, split_spec
@@ -64,14 +65,32 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     raise ValueError(f"{module.__name__} has no create() or *{suffix} class")
 
 
-def provider_spec_error(spec: str) -> str | None:
-    """Check the configured name without loading a provider or making a request."""
+def unknown_vendor(vendor: str) -> str | None:
+    """What to tell the user about a model provider that does not exist: the
+    closest name that does ("olama" -> ollama) and the whole list. None for a
+    known one."""
+    if vendor in VENDORS:
+        return None
+    names = [name for name in VENDORS if name != "fake"]
+    close = get_close_matches(vendor, names, 1)
+    hint = f"Did you mean {close[0]}? " if close else ""
+    return (
+        f"Unknown model provider {vendor!r}. {hint}Write the model as provider:model, with one of: {', '.join(names)}."
+    )
+
+
+def provider_spec_error(spec: str, before: str = "") -> str | None:
+    """Check the configured name without loading a provider or making a request.
+
+    What to tell the user about a `provider:model` that no request can use: a
+    provider that does not exist, or one without its model. `before` goes in
+    front of the spec in the advice."""
     vendor, model = split_spec(spec)
-    if vendor not in VENDORS:
-        return f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}"
-    if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
-        return f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>"
-    return None
+    if (why := unknown_vendor(vendor)) is not None:
+        return why
+    if model or vendor in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
+        return None
+    return f"The provider {vendor} needs a model too. Write {before}{vendor}:MODEL."
 
 
 def get_provider(spec: str, config: Config | None = None, platform: str | None = None) -> Provider:

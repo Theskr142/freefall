@@ -13,6 +13,7 @@ import pytest
 from freefall.config import Config
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError, blip_delay, next_step
+from freefall.redact import error_text, redact
 
 PAGE = b"\n<!DOCTYPE html><html><head><title>Blocked by your company</title></head></html>"
 SPECS = ["openai:gpt-6-luna", "openrouter:made-up", "anthropic:claude-haiku-5-5", "gemini:gemini-made-up"]
@@ -88,6 +89,45 @@ def test_a_certificate_that_cannot_be_checked(monkeypatch):
     assert step.startswith("The secure connection could not be checked.") and "computer's date" in step
     refused = failed(monkeypatch, SPECS[0], httpx.ConnectError("All connection attempts failed"))
     assert next_step(refused) == "Check your connection or proxy, then try again."
+
+
+def test_a_certificate_of_a_server_on_this_computer_is_not_the_network():
+    request = httpx.Request("POST", "https://localhost:1234/v1/chat/completions")
+    assert (
+        next_step(httpx.ConnectError(CERTIFICATE, request=request)) == "Check your connection or proxy, then try again."
+    )
+
+
+@pytest.mark.parametrize("mark", "#/?")
+def test_a_proxy_password_that_breaks_the_address_is_not_shown(monkeypatch, mark):
+    for name in ("NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://bob:hunter{mark}made-up@127.0.0.1:9")
+    exc = failed(monkeypatch, SPECS[0], (200, "text/html", PAGE))
+    assert isinstance(exc, httpx.InvalidURL)  # building the client failed: nothing was sent
+    assert next_step(exc).startswith("The address of your proxy cannot be read.")
+    assert error_text(exc) == redact(f"InvalidURL: {exc}") == "InvalidURL: Invalid port: [redacted]"
+
+
+@pytest.mark.parametrize(
+    "piece",
+    ["'made-up'", '"made\'up"', "'made", r"'made\'\"up'", "'made up, with: more'", "'made\\\\'", r"\"made'up\""],
+)
+def test_the_piece_of_an_address_is_hidden_however_it_is_quoted(piece):
+    assert "made" not in redact(f"cannot start: Invalid port: {piece}")
+    assert "made" not in error_text(ProviderError(f"Invalid port: {piece}"), limit=22)
+
+
+def test_an_ordinary_port_and_what_follows_stay():
+    for text in ("no answer from 127.0.0.1:8080", "Invalid port: '8080'", "Invalid port: 8080 (config)"):
+        assert redact(text) == text
+    assert redact("Invalid port: 'made-up'\nnext line") == "Invalid port: [redacted]\nnext line"
+    assert redact("Invalid port: 'made-up' (try again)") == "Invalid port: [redacted] (try again)"
+
+
+def test_another_address_that_cannot_be_read_is_not_blamed_on_the_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    assert next_step(httpx.InvalidURL("Invalid non-printable ASCII character in URL, '\\x01' at position 9.")) is None
 
 
 def test_a_model_that_mentions_html_is_not_a_page():
