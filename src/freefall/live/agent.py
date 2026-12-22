@@ -683,13 +683,15 @@ class LiveAgent:
         return key
 
     def _screen_version(self) -> tuple[int, int, int, str, str, str]:
-        ring = self.s.ring
-        frame = ring.newest()
+        # Pictures that differ, not frames: a client sends the same picture
+        # again and again while nothing happens.
+        changes = int(getattr(self.s.ring, "changes", 0))
+        frame = self.s.ring.newest()
         if frame is None:
-            return int(getattr(ring, "seq", 0)), 0, 0, "", "", ""
+            return changes, 0, 0, "", "", ""
         meta = frame.meta or {}
         return (
-            int(getattr(ring, "seq", frame.seq)),
+            changes,
             frame.width,
             frame.height,
             repr(meta.get("display")),
@@ -718,6 +720,9 @@ class LiveAgent:
         current = self._screen_version()
         if current == state.screen_version:
             return found, None
+        # The second look below is as fresh as the first look for a name. Only a
+        # window that moved meanwhile makes it wrong ([1:]), not a clock or a
+        # video in the picture.
         identity = state.identity
         if identity is None:
             if not found.via.startswith("grounder:") or not state.query:
@@ -726,8 +731,8 @@ class LiveAgent:
                 fresh = await self.resolver.find(state.query)
             except Exception:
                 fresh = None
-            if self._screen_version() != current:
-                return None, f"stale ref {key}: screen changed while verifying; find the target again"
+            if self._screen_version()[1:] != current[1:]:
+                return None, f"stale ref {key}: window moved while verifying; find the target again"
             if fresh is None or fresh.via.startswith("ax"):
                 return None, f"stale ref {key}: cannot verify the target on the current screen"
             self.refs[key] = fresh
@@ -740,14 +745,16 @@ class LiveAgent:
             candidates = await ax_query()
         except Exception:
             return None, f"stale ref {key}: cannot verify the target right now"
-        if self._screen_version() != current:
-            return None, f"stale ref {key}: screen changed while verifying; find the target again"
+        if self._screen_version()[1:] != current[1:]:
+            return None, f"stale ref {key}: window moved while verifying; find the target again"
         if candidates is None:
             return None, f"stale ref {key}: cannot verify the target right now"
         if not candidates:
             return None, f"stale ref {key}: target is no longer on screen"
         if identity.element_id:
             by_id = [c for c in candidates if str(c.get("id") or "") == identity.element_id]
+            if len(by_id) > 1:  # rows added since can use the same id
+                by_id = [c for c in by_id if _candidate_name(c) == identity.name] or by_id
             if len(by_id) == 1:
                 c = by_id[0]
                 if str(c.get("role") or "") != identity.role:
