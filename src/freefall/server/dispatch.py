@@ -516,6 +516,9 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "web_page": "the app shows a web page in that place, which Background mode cannot click, scroll or type into. "
+    "Use the listed elements (press #N, type #N) if one of them does the job. If not, tell the user with say what "
+    "to click or type there themselves.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {

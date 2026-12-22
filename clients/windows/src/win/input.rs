@@ -149,6 +149,9 @@ const NO_TEXT_FIELD: &str = "no_text_field";
 /// The same after a Tab inside a text: what stands before it is typed.
 const CUT_SHORT: &str = "text_cut_short: after the Tab no text field has the keyboard";
 
+/// The page is another program's window, which gets no messages from Freefall.
+const WEB_PAGE: &str = "web_page: the app shows a web page there, which Background mode cannot click or scroll";
+
 /// Text sent to `h` arrives: its app has the keyboard in a control, or it is a
 /// window that takes text all the same.
 fn takes_text(h: HWND) -> bool {
@@ -437,7 +440,11 @@ fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT), Str
     // SAFETY: a plain query; the result is checked before use.
     let h = unsafe { WindowFromPoint(screen) };
     if !owned_by(h, target) {
-        return Err("off_target_window".into());
+        // Another program's window inside the app's own, such as a web page.
+        // SAFETY: a plain query; a stale handle gives null.
+        let top = unsafe { GetAncestor(h, GA_ROOT) };
+        let page = top != h && owned_by(top, target);
+        return Err(if page { WEB_PAGE } else { "off_target_window" }.into());
     }
     Ok((h, screen))
 }
