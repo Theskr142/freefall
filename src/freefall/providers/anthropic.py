@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Sequence
 
-from ._http import sse_json
+from ._http import read_to_end, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
@@ -55,14 +55,15 @@ class AnthropicProvider:
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens)
-        async for ev in sse_json(
+        events = sse_json(
             f"{self.base_url}/messages",
             headers=headers,
             payload=payload,
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
-        ):
+        )
+        async for ev in events:
             kind = ev.get("type")
             if kind == "content_block_delta":
                 delta = ev.get("delta")
@@ -87,6 +88,7 @@ class AnthropicProvider:
                 raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
             elif kind == "message_stop":
                 self.timing.mark_done()
+                await read_to_end(events, self.base_url)
                 return
         raise ProviderError("Anthropic stream ended before message_stop")
 
