@@ -200,6 +200,11 @@ def clean_key(value: str) -> str:
     return value.strip(_AROUND_KEY)
 
 
+def env_key(*names: str) -> str | None:
+    """The first of these environment variables that holds a key."""
+    return next((key for name in names if (key := clean_key(os.environ.get(name, "")))), None)
+
+
 @dataclass
 class Config:
     provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
@@ -326,15 +331,12 @@ class Config:
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
-        for name in self.key_envs.get(vendor, []):
-            if value := clean_key(os.environ.get(name, "")):
-                return value
-        return None
+        return env_key(*self.key_envs.get(vendor, []))
 
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if clean_key(os.environ.get(name, "")):
+            if env_key(name):
                 return name
         return None
 
