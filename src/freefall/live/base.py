@@ -68,6 +68,9 @@ class LiveEvent:
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
           interrupted | activity | turn_complete | usage | error | closed
+    An error with args["reason"] ended an answer before its end; Live goes on.
+    Its args["why"] has the service's own words for the app, "" for none: text
+    goes to the run notes.
     """
 
     kind: str
