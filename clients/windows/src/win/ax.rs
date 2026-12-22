@@ -14,14 +14,14 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, NOT_RESPONDING};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
@@ -31,7 +31,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, GetWindowThreadProcessId};
 use windows::core::{BSTR, Interface};
 
 use super::probe;
@@ -113,6 +113,16 @@ fn click_forms_button(live: &IUIAutomationElement) -> Option<Result<(), String>>
 }
 /// How far around its chosen entry a closed drop-down is looked for.
 const CLOSED_LIST_DEPTH: usize = 4;
+
+/// The thread that answers for a window.
+fn thread(hwnd: isize) -> u32 {
+    // SAFETY: a window handle; one that is gone gives 0.
+    unsafe { GetWindowThreadProcessId(probe::hwnd(hwnd), None) }
+}
+
+fn timed_out(e: &windows::core::Error) -> bool {
+    e.code().0 as u32 == UIA_E_TIMEOUT
+}
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -315,8 +325,10 @@ impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
+            // Gives up on a frozen app after 2 s, and on an action after 20 s.
+            // The older CUIAutomation waits for minutes.
             let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation8"))?;
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -408,7 +420,7 @@ impl WinAx {
 }
 
 /// Do one chosen action on a live element of the bound target.
-unsafe fn perform(live: &IUIAutomationElement, act: &UiaAct, slider: bool) -> Result<(), String> {
+unsafe fn perform(live: &IUIAutomationElement, act: &UiaAct, slider: bool, adds: bool) -> Result<(), String> {
     // SAFETY: pattern calls on a live element; the caller checked whose it is.
     unsafe {
         match act {
@@ -438,11 +450,14 @@ unsafe fn perform(live: &IUIAutomationElement, act: &UiaAct, slider: bool) -> Re
         }
     }
     .map_err(|e| match act {
-        UiaAct::Focus | UiaAct::SetValue(_) => err("act")(e),
-        // It may still happen: nobody must press a second time.
-        _ if e.code().0 as u32 == UIA_E_TIMEOUT => {
-            "click sent, effect unknown: the app has not answered for 20 seconds".into()
+        // It may still happen. A number or a whole text set twice does no
+        // harm; text put in a second time, or a second press, does.
+        UiaAct::Focus | UiaAct::SetRange(_) if timed_out(&e) => NOT_RESPONDING.into(),
+        UiaAct::SetValue(_) if timed_out(&e) && !adds => NOT_RESPONDING.into(),
+        UiaAct::SetValue(_) if timed_out(&e) => {
+            "text sent, effect unknown: the app has not answered for 20 seconds".into()
         }
+        _ if timed_out(&e) => "click sent, effect unknown: the app has not answered for 20 seconds".into(),
         _ => err("act")(e),
     })
 }
@@ -473,6 +488,7 @@ impl Accessibility for WinAx {
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        let mut frozen = Vec::new();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -480,9 +496,17 @@ impl Accessibility for WinAx {
             if pid != target.pid {
                 continue; // changed owner between the list and the read
             }
+            // One answer a thread: its other windows are frozen with it.
+            if frozen.contains(&thread(hwnd)) {
+                continue;
+            }
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
+                Err(e) if timed_out(&e) => {
+                    frozen.push(thread(hwnd));
+                    continue;
+                }
                 Err(_) => continue, // closed between the list and the read
             };
             let mut read = |e: &CachedElement, under_password| self.read(e, under_password);
@@ -497,9 +521,13 @@ impl Accessibility for WinAx {
                 self.last.push(e);
             }
         }
+        if !frozen.is_empty() && self.last.is_empty() {
+            return Err(NOT_RESPONDING.into());
+        }
         // An owned dialog can also be listed under its owner: read it once.
         uia::drop_nested_windows(&mut self.last, frame);
-        self.cut = budget.cut;
+        // File Explorer can freeze in one window and answer in the others.
+        self.cut = budget.cut || !frozen.is_empty();
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
@@ -541,7 +569,8 @@ impl Accessibility for WinAx {
             return clicked.map(|()| act.via());
         }
         // SAFETY: a live element of the bound target.
-        unsafe { perform(&live, &act, e.control_type == uia::control::SLIDER) }?;
+        let adds = matches!(action, AxAction::Insert(_));
+        unsafe { perform(&live, &act, e.control_type == uia::control::SLIDER, adds) }?;
         Ok(act.via())
     }
 }
@@ -673,7 +702,7 @@ impl AtPoint {
                 ..Default::default()
             };
             let act = surface::click(&found, Self::expanded(e))?;
-            perform(e, &act, false)?;
+            perform(e, &act, false, false)?;
             Ok(Some(act.via()))
         }
     }
@@ -708,5 +737,21 @@ impl AtPoint {
             p.SetScrollPercent(h, v).map_err(err("scroll"))?;
             Ok(Some("ax-value"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frozen_app_holds_up_a_read_for_seconds_only() {
+        super::super::init().unwrap();
+        let limits: IUIAutomation2 = WinAx::new(false).unwrap().uia.cast().unwrap();
+        // SAFETY: plain reads of this client's own settings.
+        let (connection, action) = unsafe { (limits.ConnectionTimeout(), limits.TransactionTimeout()) };
+        assert!(connection.unwrap() <= 5_000);
+        // The brain gives a line 30 s.
+        assert!(action.unwrap() < 30_000);
     }
 }

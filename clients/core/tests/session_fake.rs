@@ -810,6 +810,51 @@ fn a_press_planned_on_an_old_list_still_lands_while_a_song_plays() {
 }
 
 #[test]
+fn a_frozen_app_keeps_its_controls_for_the_same_picture_only() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    let look = |c: &mut _, brain: &mut Brain| {
+        assert!(Client::capture_once(c).unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    };
+    let table = |c: &mut _, brain: &mut Brain| {
+        look(c, brain);
+        brain.expect("ax.elements")
+    };
+    // Frozen from the start: no list, which is not the same as no controls.
+    *h.frozen.borrow_mut() = true;
+    look(&mut c, &mut brain);
+    assert!(brain.idle());
+    *h.frozen.borrow_mut() = false;
+    assert_eq!(table(&mut c, &mut brain)["elements"][0]["title"], json!("Search"));
+    let line = json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
+        "element": {"table": "t1", "n": 1}}]);
+
+    *h.frozen.borrow_mut() = true;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line.clone());
+    assert_eq!(r[0]["error"], json!("app_not_responding: the app does not answer"));
+    assert!(h.acted.borrow().is_empty());
+    // Live asks for the controls of a spoken target: none, and the session goes on.
+    brain.say("ax.query", json!({"query_id": "q1"}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["elements"], json!([]));
+
+    // It still paints: the old names must not lie on the new picture.
+    let old = std::mem::replace(&mut *h.jpeg.borrow_mut(), b"another picture".to_vec());
+    look(&mut c, &mut brain);
+    assert!(brain.idle());
+    *h.jpeg.borrow_mut() = old;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+
+    *h.frozen.borrow_mut() = false;
+    assert_eq!(table(&mut c, &mut brain)["unchanged"], json!(true));
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it

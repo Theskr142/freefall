@@ -40,6 +40,10 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// The error of an app that is frozen or too busy to answer. Nothing was done;
+/// it may come back, so the session goes on.
+pub const NOT_RESPONDING: &str = "app_not_responding: the app does not answer";
+
 pub trait Accessibility {
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.

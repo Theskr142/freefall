@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, NOT_RESPONDING};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -139,8 +139,6 @@ const FROZEN: Duration = Duration::from_secs(5);
 
 /// How long an app gets after a click or press to put the keyboard in a control.
 const AFTER_CLICK: Duration = Duration::from_millis(500);
-
-const NOT_RESPONDING: &str = "app_not_responding: the app does not answer";
 
 /// Wait until the app answers. It does so between two messages, after
 /// everything that was sent to it before.
@@ -297,6 +295,17 @@ extern "system" fn done(_: HWND, _: u32, n: usize, _: LRESULT) {
     DONE.set(n.max(DONE.get()));
 }
 
+/// The window that takes a click or a scroll, once its app answers. A frozen
+/// app would take every click once it comes back, one for each try of the
+/// planner. The wait gives another window time to come in between, so `window`
+/// is asked again.
+fn takes_mouse(window: &mut MouseWindow, go_on: &GoOn) -> Result<(HWND, POINT), String> {
+    answered(window()?.0)?;
+    go_on()?;
+    window()
+}
+
+type MouseWindow<'a> = dyn FnMut() -> Result<(HWND, POINT), String> + 'a;
 type Window<'a> = dyn FnMut() -> Result<HWND, String> + 'a;
 type GoOn<'a> = dyn Fn() -> Result<(), String> + 'a;
 
@@ -352,10 +361,19 @@ fn background(events: &[PlannedEvent], target: TargetBinding, t: &mut Typist) ->
         // Before the first character, so a refusal means that nothing was typed.
         focus = Some(text_goes_to(target, t, &go_on)?);
     }
+    // The app is asked once: the second half of a double click must not wait.
+    let mut asked = false;
+    let mut mouse = |x, y| {
+        if std::mem::replace(&mut asked, true) {
+            window_at(x, y, target)
+        } else {
+            takes_mouse(&mut || window_at(x, y, target), &go_on)
+        }
+    };
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
-                let (h, screen) = window_at(x, y, target)?;
+                let (h, screen) = mouse(x, y)?;
                 let mut client = screen;
                 // SAFETY: valid window and out pointer.
                 unsafe {
@@ -365,7 +383,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding, t: &mut Typist) ->
                 t.posted = Some(Instant::now());
             }
             Msg::Wheel { msg, x, y, delta } => {
-                let (h, screen) = window_at(x, y, target)?;
+                let (h, screen) = mouse(x, y)?;
                 post(
                     h,
                     msg,
@@ -726,9 +744,17 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(try_lines(&mut t, h, &["b"]), Err(NOT_RESPONDING.into()));
         }
+        let at = Ok((h, POINT::default()));
+        assert_eq!(takes_mouse(&mut || at.clone(), &|| Ok(())), Err(NOT_RESPONDING.into()));
         drop(held);
         try_lines(&mut t, h, &["b"]).unwrap();
         assert_eq!(arrived(h, 3), "a\nb");
+        // Another window came in front, or Esc twice, during the wait.
+        let mut windows = vec![Err("off_target_window".to_string()), at.clone()];
+        let covered = takes_mouse(&mut || windows.pop().unwrap(), &|| Ok(()));
+        assert_eq!(covered, Err("off_target_window".into()));
+        let stop = || Err("interrupted".to_string());
+        assert_eq!(takes_mouse(&mut || at.clone(), &stop), Err("interrupted".into()));
     }
 
     #[test]

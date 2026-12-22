@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, NOT_RESPONDING};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -182,6 +182,8 @@ pub struct Client<T: Transport> {
     /// start, so the next one finds our own text.
     typed: HashMap<(String, u32), (String, u64)>,
     lines: u64,
+    /// The picture (JPEG) the last table was read for.
+    listed_for: Vec<u8>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -243,6 +245,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             typed: HashMap::new(),
             lines: 0,
+            listed_for: Vec::new(),
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -497,6 +500,8 @@ impl<T: Transport> Client<T> {
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
+        // The copy is kept: the original has room for the header.
+        let picture = frame.jpeg.clone();
         self.t
             .send_binary(media::encode_owned(MediaKind::ScreenFrame, self.now(), seq, frame.jpeg))?;
         let private = plan.keep.is_some();
@@ -526,7 +531,7 @@ impl<T: Transport> Client<T> {
             self.frame_bounds.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, plan.region, size, picture)?;
         }
         Ok(true)
     }
@@ -593,8 +598,46 @@ impl<T: Transport> Client<T> {
         self.hidden && !self.app_closed()
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+    fn send_unchanged(&mut self, table: String, frame_seq: u32, frame: [u32; 2]) -> Result<(), String> {
+        self.typed.retain(|(t, _), _| *t != table);
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table,
+                frame_seq,
+                frame,
+                elements: None,
+                truncated: None,
+                unchanged: Some(true),
+            },
+        )
+    }
+
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+        picture: Vec<u8>,
+    ) -> Result<(), String> {
+        let tree = match self.b.ax.tree(target, region, size) {
+            // The last list still fits the same picture; a line for one of its
+            // controls is refused until the app answers. Another picture gets
+            // no list: old names could lie on new places.
+            Err(why) if why == NOT_RESPONDING => {
+                self.log.push(why);
+                return match self.tables.back() {
+                    Some(last) if self.listed_for == picture => {
+                        let table = last.id.clone();
+                        self.send_unchanged(table, seq, size)
+                    }
+                    _ => Ok(()),
+                };
+            }
+            tree => tree?,
+        };
+        self.listed_for = picture;
         let (entries, truncated) = privacy::table_entries(&tree, target, size);
         // A read that stopped early lists a part too: the planner and a saved
         // routine must not take it for all there is.
@@ -605,18 +648,7 @@ impl<T: Transport> Client<T> {
             && last.entries == entries
         {
             let table = last.id.clone();
-            self.typed.retain(|(t, _), _| *t != table);
-            return self.send(
-                ev::AX_ELEMENTS,
-                &AxElements {
-                    table,
-                    frame_seq: seq,
-                    frame: size,
-                    elements: None,
-                    truncated: None,
-                    unchanged: Some(true),
-                },
-            );
+            return self.send_unchanged(table, seq, size);
         }
         self.table_serial += 1;
         let id = format!("t{}", self.table_serial);
@@ -815,10 +847,15 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
+                    (Some(target), Some(m)) => match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
+                        // No elements is an answer; the session goes on.
+                        Err(why) if why == NOT_RESPONDING => {
+                            self.log.push(why);
+                            (Vec::new(), Some(m.frame))
+                        }
+                        Err(why) => return Err(why),
+                    },
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {
