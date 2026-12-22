@@ -10,7 +10,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import DAILY, IN_FLIGHT, NOT_IN_PLAN, SPENT, WEB_PAGE, ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -70,10 +70,28 @@ async def aclose_all() -> None:
         await _clients.pop(key)[1].aclose()
 
 
+def _kind_of_limit(err: dict, text: str) -> str | None:
+    """Which limit refused the call, when the message does not say it plainly or
+    says it too late: next_step reads this from the front of the cut text."""
+    if ", limit: 0," in text:  # Gemini
+        return NOT_IN_PLAN
+    if "PerDay" in json.dumps(err.get("details")):  # Gemini: only the id of the quota says so
+        return DAILY
+    metadata = err.get("metadata")  # OpenRouter
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    if source == "openrouter_in_flight_budget":
+        return IN_FLIGHT
+    if source in ("openrouter_key_limit", "openrouter_guardrail_budget", "openrouter_workspace_budget"):
+        return SPENT
+    return None
+
+
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
     """Error message only, with credentials scrubbed. Drops account ids and
     other echoed fields; keeps the error code when the body has one."""
-    text = body.decode("utf-8", "replace")
+    text, tail = body.decode("utf-8", "replace"), ""
+    if text.lstrip("\ufeff \t\r\n").lower().startswith(("<!doctype html", "<html")):
+        return WEB_PAGE
     try:
         data = json.loads(text)
         err = data.get("error", data) if isinstance(data, dict) else data
@@ -85,13 +103,18 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
             if isinstance(code, (str, int)) and str(code) not in text:
                 # After the message, not before: "invalid_api_key: Incorrect..."
                 # reads to redact() as "api_key: <value>" and loses a word.
-                text = f"{text} ({code})"
+                tail = f" ({redact_provider_text(str(code))[:60]})"
+            if kind := _kind_of_limit(err, text):
+                text = f"{kind}: {text}"
         else:
             text = str(err)
     except (ValueError, AttributeError):
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
-    return redact_provider_text(text)[:limit]
+    text = redact_provider_text(text + tail)
+    if len(text) > limit and text.endswith(tail):  # the code says what a long message is about
+        return text[: limit - len(tail)] + tail
+    return text[:limit]
 
 
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:

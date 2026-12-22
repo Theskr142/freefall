@@ -105,6 +105,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
+    # A piece of an address that httpx could not read: it can belong to a proxy's password.
+    (re.compile(r"(\bInvalid port: )(?!['\"]\d+['\"])\\?(['\"])(?:\\.|(?!\2)[^\\\n])*\2?"), r"\1" + MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
 ]

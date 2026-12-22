@@ -131,12 +131,81 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+# What `_http._safe_error_text` says for an error body that is a web page.
+WEB_PAGE = "a web page, not a model's reply"
+_ANSWERED_BY = re.compile(r"HTTP \d{3} from (\S+?)(?::\s|$)|(\S+) sent no stream events")
+
+
+def _blocked_on_the_way(e: BaseException, status: int | None) -> str | None:
+    """The network answered in the model's place: a sign-in page, a company
+    filter or a proxy. The key and the model are not the cause."""
+    from urllib.request import getproxies
+
+    import httpx
+
+    from ..config import _is_loopback
+
+    look = "Open any website in your browser: this network may want you to sign in"
+    if isinstance(e, ProviderError):
+        redirected = status is not None and 300 <= status < 400
+        page = status in (401, 403, 451, 511) and WEB_PAGE in str(e)
+        page = page or (status is None and "(reply type text/html)" in str(e))
+        host = _ANSWERED_BY.match(str(e))
+        here = host and _is_loopback(host[1] or host[2])  # a model server on this computer
+        if (redirected or page) and not here:
+            return f"A web page answered instead of the model. {look}, or it may block this service."
+    if isinstance(e, httpx.ProxyError):
+        if "407" in str(e):
+            return (
+                "Your network's proxy wants a name and password. Set HTTPS_PROXY to "
+                "http://NAME:PASSWORD@HOST:PORT and start Freefall again, or use another network."
+            )
+        return "Check your connection or proxy, then try again."
+    if isinstance(e, httpx.InvalidURL) and "Invalid port" in str(e) and getproxies():
+        return (
+            "The address of your proxy cannot be read. In its password in HTTPS_PROXY write # as %23, / as %2F "
+            "and ? as %3F, then start Freefall again."
+        )
+    if isinstance(e, httpx.ConnectError) and "CERTIFICATE_VERIFY_FAILED" in str(e):
+        try:
+            if _is_loopback(e.request.url.host):
+                return None
+        except RuntimeError:  # raised without a request
+            pass
+        return f"The secure connection could not be checked. {look}. Also check this computer's date."
+    return None
+
+
+# How `_http._safe_error_text` starts when only a field of the reply, or the end of a long message, says which limit it is.
+DAILY = "daily limit"  # Gemini
+NOT_IN_PLAN = "not in this plan"  # Gemini
+SPENT = "spending limit"  # OpenRouter: one set for the key, the member or the workspace
+IN_FLIGHT = "requests still running"  # OpenRouter: over in a moment
+_NO_CREDIT = re.compile(r"credit balance is too low|insufficient_quota", re.I)  # Anthropic (400), OpenAI (429)
+_BAD_KEY = re.compile(r"API key (?:not valid|expired)", re.I)  # Gemini (400)
+_FOR_TODAY = re.compile(DAILY + r"|\bper-day\b", re.I)  # Gemini, OpenRouter's free models
+
+
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
         status = _status(e)
-        if status in (401, 403):
+        if step := _blocked_on_the_way(e, status):
+            return step
+        if status == 402 and IN_FLIGHT in str(e):
+            return "Wait a minute or pick another model."
+        if status in (402, 403) and SPENT in str(e):
+            return (
+                "The spending limit of this key is used up. Raise it on the provider's website or pick another model."
+            )
+        if status == 402 or (status in (400, 429) and _NO_CREDIT.search(str(e))):
+            return "Your account with this provider does not have enough credit. Add credit on its website or pick another model."
+        if status in (401, 403) or (status == 400 and _BAD_KEY.search(str(e))):
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
+        if status == 429 and NOT_IN_PLAN in str(e):
+            return "Your plan with this provider does not include this model. Pick another model or check the plan on its website."
+        if status == 429 and _FOR_TODAY.search(str(e)):
+            return "Today's limit for this model is used up. Pick another model or try again tomorrow."
         if status == 429:
             return "Wait a minute or pick another model."
         if status in BLIP_STATUS:
