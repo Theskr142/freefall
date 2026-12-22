@@ -67,6 +67,11 @@ def test_transcription_failure_and_retry(session, monkeypatch, failure, reason):
     [
         (401, dict(message="Incorrect API key provided", code="invalid_api_key"), "Speech key refused. See Settings."),
         (400, dict(message="API key not valid. Please pass a valid API key."), "Speech key refused. See Settings."),
+        (
+            403,
+            dict(message="Project `proj_made_up` does not have access to model `gpt-4o-transcribe`"),
+            "Your plan has no such speech model.",
+        ),
         (402, dict(message="Insufficient credits"), "Your speech account needs credit."),
         (
             429,

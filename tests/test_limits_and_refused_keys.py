@@ -72,6 +72,12 @@ ANSWERS = {
         dict(message="Rate limit reached for gpt-6-luna on tokens per min (TPM).", code="rate_limit_exceeded"),
         MINUTE,
     ),
+    "OpenAI, a model the project may not use": (
+        OPENAI,
+        403,
+        dict(message="Project `proj_made_up` does not have access to model `gpt-6-luna`", code="model_not_found"),
+        PLAN,
+    ),
     "Anthropic, no credit": (
         ANTHROPIC,
         400,
