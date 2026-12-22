@@ -661,6 +661,12 @@ class CodexClient:
 # One app-server per command line, on the event loop that started it.
 _CLIENTS: dict[tuple[str, ...], CodexClient] = {}
 _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+# Clients handed out no more, and the task that ends each once nobody uses it.
+_RETIRED: dict[CodexClient, asyncio.Task] = {}
+# `codexErrorInfo` of a turn that failed because of the account: at its usage
+# limit, signed out, or signed in elsewhere. Other errors carry other names,
+# some as an object.
+ACCOUNT_ERRORS = ("usageLimitExceeded", "unauthorized")
 
 
 async def shared_client(
@@ -697,8 +703,31 @@ async def shared_client(
         return client
 
 
+def retire(client: CodexClient) -> None:
+    """Hand this app-server out no more. Codex reads the login only when it
+    starts, so after `codex login` (another account, or the same one again) the
+    next request needs a new one. Steps that still run on this one finish."""
+    for key in [k for k, kept in _CLIENTS.items() if kept is client]:
+        del _CLIENTS[key]
+        _RETIRED[client] = asyncio.create_task(_close_when_idle(client))
+
+
+async def _close_when_idle(client: CodexClient) -> None:
+    idle = 0
+    while idle < 2 and not client.closed:  # twice: a step may be between its thread/start and its thread
+        await asyncio.sleep(0.1)
+        idle = 0 if client._threads or client._pending else idle + 1
+    await client.close()
+    _RETIRED.pop(client, None)
+
+
 async def close_all() -> None:
     """Stop every app-server this process started (tests, shutdown)."""
+    for client, task in list(_RETIRED.items()):
+        _RETIRED.pop(client, None)
+        if not task.done():
+            task.cancel()
+        await client.close()
     for key, client in list(_CLIENTS.items()):
         _CLIENTS.pop(key, None)
         await client.close()
@@ -788,6 +817,11 @@ class ChatGPTProvider:
         about the screen), so the first request does not wait for it. A
         failure here changes nothing: the first request reports it as before."""
         await self._client()
+
+    def _failed(self, client: CodexClient, prefix: str, err: Any) -> ProviderError:
+        if isinstance(err, dict) and err.get("codexErrorInfo") in ACCOUNT_ERRORS:
+            retire(client)
+        return ProviderError(codex_error(prefix, err, self.model))
 
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
@@ -914,7 +948,7 @@ class ChatGPTProvider:
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(codex_error("Codex error", err, self.model))
+                    raise self._failed(client, "Codex error", err)
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -929,7 +963,7 @@ class ChatGPTProvider:
                     t = params.get("turn")
                     status = t.get("status") if isinstance(t, dict) else None
                     if status == "failed":
-                        raise ProviderError(codex_error("Codex turn failed", t.get("error"), self.model))
+                        raise self._failed(client, "Codex turn failed", t.get("error"))
                     if status == "interrupted":
                         # Never release the chat text an interrupted turn wrote.
                         raise ProviderError("Codex turn was interrupted")
