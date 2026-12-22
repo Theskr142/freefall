@@ -15,6 +15,7 @@ import pytest
 
 from freefall import app_status, cli
 from freefall.config import Config
+from freefall.types import DisplayGeometry
 
 NOW = 1_800_000_000.0  # 2027-01-15
 
@@ -143,7 +144,7 @@ def run_doctor(monkeypatch, capsys, tmp_path, app_status_data, perms):
         monkeypatch.setattr(cli, check, lambda cfg: ("ok", None))
     from freefall.capture import displays
 
-    monkeypatch.setattr(displays, "list_displays", lambda: [])
+    monkeypatch.setattr(displays, "list_displays", lambda: [DisplayGeometry(1, 0, 0, 1920, 1080, 1)])
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     assert cli.main(["doctor"]) == 0
     return capsys.readouterr().out
