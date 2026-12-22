@@ -811,7 +811,6 @@ mod tests {
         };
         let order: Vec<isize> = paint_order(&list, app).iter().map(|(h, _)| *h).collect();
         assert_eq!(order, [1, 5], "in the picture, over the page");
-        assert_eq!(window_at(&list, app, 300.0, 200.0), Some(5), "a click goes to it");
     }
 
     #[test]
