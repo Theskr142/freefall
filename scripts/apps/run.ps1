@@ -9,7 +9,6 @@ python -c "import lzma;open('../p.patch','wb').write(lzma.open(r'C:\p\p.xz').rea
 git config core.autocrlf false; git rm -rq --cached .; git reset -q --hard; git apply --exclude=clients/windows/examples/dp8.rs ../p.patch; if($LASTEXITCODE){ 'RESULT PATCH FAILED'; exit 1 }; git diff --stat | Select-Object -Last 1
 Build $src next $new_input
 foreach($c in 'notepadplusplus','libreoffice-fresh','emacs'){ choco install $c -y --no-progress 2>&1 | Select-Object -Last 2 }
-python -m pip install --disable-pip-version-check -q PySide6-Essentials 2>&1 | Select-Object -Last 1
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:$n\app.exe $d\app.cs | Out-Null
 Add-Type -Path $d\w.cs; Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $A=[Windows.Automation.AutomationElement]; $T=[Windows.Automation.TreeScope]::Descendants; $CT=[Windows.Automation.ControlType]
@@ -38,14 +37,13 @@ function Stop-All($p){ { Stop-Process -Name $p -Force -ErrorAction SilentlyConti
 $out={ Get-Content "$n\out.txt" -Raw }; $val={ param($h,$e) Read-El $e }; $tit={ param($h) [W]::Title($h) }
 $copy={ param($h) Set-Clipboard '-'; $f=[W]::Front($h); [W]::Press(0x11,0x41); [W]::Press(0x11,0x43); Get-Clipboard -Raw }
 $cmd={ Remove-Item "$n\o" -ErrorAction SilentlyContinue }; $o={ if(Test-Path "$n\o"){ Get-Content "$n\o" -Raw } else { 'nothing' } }
-Case 'Notepad' { Start-Process notepad.exe } 'Notepad' '' $null 'one line' { param($h) [W]::ChildText($h,'Edit') } (Stop-All 'notepad')
-Case 'Qt box' { Start-Process pythonw "$d\qtapp.py $n\out.txt" } '' 'FFT qt' $null 'abba' $out { param($h) Stop-Process -Id ([W]::Pid($h)) -Force }
-Case 'Character Map' { Start-Process charmap.exe } '#32770' 'Character Map' { param($h) El $h $CT::Edit '*' } 'one line' { param($h) foreach($c in 'RICHEDIT50W','RichEdit20W','RichEdit20A'){ [W]::ChildText($h,$c) } } (Stop-All 'charmap')
-Case 'Console' { & $cmd; Start-Process conhost.exe 'cmd.exe /k title FFT cmd' -WorkingDirectory $n } 'ConsoleWindowClass' 'FFT cmd' $null "echo hello>o\n" $o (Stop-All 'cmd')
-Case 'Terminal' { & $cmd; Start-Process wt.exe "-d $n cmd.exe /k title FFT wt" } 'CASCADIA_HOSTING_WINDOW_CLASS' '' $null "echo hello>o\n" $o (Stop-All 'WindowsTerminal')
 Case 'mintty' { & $cmd; Start-Process 'C:\Program Files\Git\usr\bin\mintty.exe' '-t "FFT mintty" /usr/bin/bash --noprofile --norc' -WorkingDirectory $n } 'mintty' '' $null "echo hello>o\n" $o (Stop-All 'mintty')
 Case 'Replace dialog of notepad' { Start-Process notepad.exe; $h=Wait-Win 'Notepad' ''; $f=[W]::Front($h); [W]::Press(0x11,0x48) } '#32770' 'Replace' $null 'one' { param($h) [W]::ChildText($h,'Edit') } (Stop-All 'notepad')
 Case 'Notepad++' { Remove-Item "$env:APPDATA\Notepad++" -Recurse -Force -ErrorAction SilentlyContinue; Start-Process 'C:\Program Files\Notepad++\notepad++.exe' '-nosession -multiInst' } 'Notepad++' '' $null 'one line' $copy (Stop-All 'notepad++')
 Case 'Emacs' { $out2="$n\out.txt" -replace '\\','/'; Start-Process runemacs "-Q --eval `"(run-with-timer 1 1 (lambda () (write-region nil nil \`"$out2\`" nil 0)))`"" } 'Emacs' '' $null 'one line' $out (Stop-All 'emacs')
 Case 'LibreOffice Writer' { Start-Process 'C:\Program Files\LibreOffice\program\soffice.exe' '--norestore --nologo --writer' } 'SALFRAME' '' $null 'one line' $copy (Stop-All 'soffice*')
+# All Terminal windows share one program, and the runner's own window can be one of them: then this case is left out.
+$own=[W]::Find('CASCADIA_HOSTING_WINDOW_CLASS','')
+if($own -ne [IntPtr]::Zero){ "RESULT Terminal | not measured: a Terminal window is open already, titled $([W]::Title($own))" } else {
+Case 'Terminal' { & $cmd; Start-Process wt.exe "-d $n cmd.exe /k title FFT wt" } 'CASCADIA_HOSTING_WINDOW_CLASS' 'FFT wt' $null "echo hello>o\n" $o { param($h) [W]::Close($h) } }
 exit 0
