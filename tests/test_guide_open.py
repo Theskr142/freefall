@@ -166,7 +166,7 @@ def wire(*lines, request=ASKED, local=False):
     s = SimpleNamespace(
         mode="guide", local=local, cmd_id="c_1", scripted_ok=lambda mode: True, validate_mode=lambda mode: None,
         ring=SimpleNamespace(newest=lambda: None), clock=now, label=label, frame_hold=lambda f: None, request=ask,
-        acted=[], action_times=[],
+        acted=[], action_times=[], unanswered=[],
     )  # fmt: skip
     sink = WireSink.__new__(WireSink)
     sink.s, sink.scripted, sink.stopping, sink.releasing = s, False, lambda: False, lambda: False
