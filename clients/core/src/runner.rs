@@ -580,7 +580,7 @@ fn report<T: Transport>(
         ))?;
     }
     for s in &said {
-        output(format!("say: {s}"))?;
+        output(say_line(s))?;
     }
     if let Some(line) = stopped {
         output(line)?;
@@ -595,6 +595,16 @@ fn report<T: Transport>(
         output(line)?;
     }
     Ok(())
+}
+
+/// What stands before every further line of an answer, so that the tray knows
+/// where the answer ends.
+pub const MORE_OF_IT: &str = "     ";
+
+/// An answer as the client prints it.
+pub(crate) fn say_line(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    format!("say: {}", lines.join(&format!("\n{MORE_OF_IT}")))
 }
 
 /// The exit line for a run that Esc twice or a lost input monitor stopped.
@@ -793,7 +803,7 @@ fn live<T: Transport>(
             Some(BrainEvent::Say(_)) => {
                 // Shown now, so not again with the results at the end.
                 for text in c.said.drain(..) {
-                    output(format!("say: {text}"));
+                    output(say_line(&text));
                 }
             }
             Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
@@ -991,7 +1001,7 @@ fn reached_the_app(r: &CommandResult) -> bool {
 /// a reply writer (a spoken request) both wait for the report at the end.
 fn tell<T: Transport>(c: &mut Client<T>, words: &str) {
     if c.reply_tx.is_some() {
-        c.queue_line(format!("say: {words}"));
+        c.queue_line(say_line(words));
     } else {
         c.said.push(words.into());
     }
@@ -1842,6 +1852,13 @@ mod tests {
         }
         // What `report` prints as "say: ".
         (outcome, c.said.clone())
+    }
+
+    #[test]
+    fn every_line_of_an_answer_shows_that_it_belongs_to_it() {
+        let list = "Which one?\n\n1. March\r\n2. April\n";
+        assert_eq!(say_line(list), "say: Which one?\n     1. March\n     2. April");
+        assert_eq!(say_line("Done."), "say: Done.");
     }
 
     #[test]

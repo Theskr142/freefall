@@ -807,7 +807,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Say(s) => {
                 if self.reply_tx.is_some() {
-                    self.queue_line(format!("say: {}", s.text));
+                    self.queue_line(crate::runner::say_line(&s.text));
                 } else {
                     self.said.push(s.text.clone());
                 }
