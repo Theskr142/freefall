@@ -1,0 +1,48 @@
+# Throwaway check, only on the windows-rc-try-next-* branches; never merged.
+# A quick look at the next draft on Ubuntu: clippy for Windows and Linux, the
+# client tests and the whole Python suite. Read-only token, no secrets,
+# actions pinned by commit.
+name: Next draft
+
+on:
+  push:
+    branches: ["windows-rc-try-next-*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+          rustup run "$RUST_TOOLCHAIN" cargo fmt --manifest-path clients/Cargo.toml --all --check || echo "RESULT fmt differs"
+          make ci-rust
+  python:
+    if: github.repository_owner != 'walidboulanouar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --disable-pip-version-check -q -e ".[dev]"
+          python -m pytest -p no:cacheprovider -q
