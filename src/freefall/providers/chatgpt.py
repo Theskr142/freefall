@@ -600,7 +600,10 @@ class CodexClient:
         finally:
             self.closed = True
             gone = ProviderError(
-                "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
+                "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else ""),
+                # Ended while it was starting (no account read yet): a setup
+                # problem, which a second try would only repeat.
+                status=GONE if self.account else None,
             )
             for fut in self._pending.values():
                 if not fut.done():
@@ -612,14 +615,22 @@ class CodexClient:
     async def _refuse(self, msg: dict) -> None:
         await self.reply(msg, error={"code": -32601, "message": "not supported by Freefall"})
 
-    async def request(self, method: str, params: dict, timeout: float = 60) -> Any:
+    async def request(self, method: str, params: dict, timeout: float | None = None) -> Any:
         if self.closed:
-            raise ProviderError("the Codex CLI is not running")
+            raise ProviderError("the Codex CLI is not running", status=GONE)
+        timeout = REQUEST_TIMEOUT_S if timeout is None else timeout
         self._next += 1
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"method": method, "id": rid, "params": params})
+        try:
+            await self.t.send({"method": method, "id": rid, "params": params})
+        except ProviderError as exc:
+            self._pending.pop(rid, None)
+            if self.account:  # it ended, and the reader has not seen that yet
+                retire(self)
+                exc.status = GONE
+            raise
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the reply arrives (see stream()).
@@ -627,7 +638,14 @@ class CodexClient:
                 msg = await fut
         except TimeoutError as exc:
             self._pending.pop(rid, None)
-            raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+            # Codex answers these two before the model starts, so no answer
+            # means it is stuck: the next request gets a new one.
+            stuck = method in ("thread/start", "turn/start")
+            if stuck:
+                retire(self)
+            raise ProviderError(
+                f"the Codex CLI did not answer {method} in {timeout:.0f} s", status=SILENT if stuck else None
+            ) from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(codex_error(f"Codex {method} failed", err, None))
@@ -667,6 +685,10 @@ _RETIRED: dict[CodexClient, asyncio.Task] = {}
 # limit, signed out, or signed in elsewhere. Other errors carry other names,
 # some as an object.
 ACCOUNT_ERRORS = ("usageLimitExceeded", "unauthorized")
+# Codex ended, or runs and answers nothing. As HTTP statuses, so the brain
+# plans the step once more when nothing of it ran (base.blip_delay).
+GONE, SILENT = 502, 504
+REQUEST_TIMEOUT_S = 60
 
 
 async def shared_client(
@@ -713,10 +735,15 @@ def retire(client: CodexClient) -> None:
 
 
 async def _close_when_idle(client: CodexClient) -> None:
+    loop = asyncio.get_running_loop()
+    # No request waits longer than this. One that was cancelled (a stop) keeps
+    # its place until Codex answers it, and a stuck Codex never does.
+    until = loop.time() + REQUEST_TIMEOUT_S
     idle = 0
     while idle < 2 and not client.closed:  # twice: a step may be between its thread/start and its thread
         await asyncio.sleep(0.1)
-        idle = 0 if client._threads or client._pending else idle + 1
+        waiting = client._pending and loop.time() < until
+        idle = 0 if client._threads or waiting else idle + 1
     await client.close()
     _RETIRED.pop(client, None)
 
@@ -898,7 +925,8 @@ class ChatGPTProvider:
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
-                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else "")
+                        + (f": {client.t.stderr_tail()}" if client.t.stderr_tail() else ""),
+                        status=GONE,
                     )
                 method = msg.get("method")
                 params = msg.get("params") or {}
